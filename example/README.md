@@ -4,6 +4,10 @@ This directory owns the sample scene registry, scene-switching driver, settings
 panel and sample-specific tests. It is optional; production forks can remove it.
 Initially, the root `index.html` selects `example/app.js` as its application entry.
 
+In interactive samples, use **Scene settings** to adjust the active directional
+light. Press **H** to hide the entire panel or bring it back without losing its
+expanded or collapsed state.
+
 ```sh
 npm run smoke:example -- --list
 npm run smoke:example -- --scene-switching

@@ -13,12 +13,12 @@ export class SCGI {
 
   config = {
     surface_cache_size: 262144,
-    rays_per_patch: 32,
+    rays_per_patch: 128,
     cache_entry_lifetime: 1,
     hash_search_count: 4,
     cache_pixel_footprint: 16.0,
     cache_normal_bias: 0.005,
-    history_hysteresis: 0.95,
+    history_hysteresis: 0.99,
     max_history_samples: 256,
     maximum_ray_count_per_frame: 131072,
     temporal_response: 0.001,
@@ -134,6 +134,8 @@ export class SCGI {
     this.debug_context.inputs.gbuffer_normal = gbuffer_normal;
     this.debug_context.inputs.depth_texture = depth_texture;
     this.debug_context.inputs.scene_color = scene_color;
+    this.debug_context.inputs.gbuffer_motion_emissive =
+      this.frame_context.inputs.gbuffer_motion_emissive;
 
     this.debug_texture = this.radiance_cache.add_debug_passes(render_graph, this.debug_context);
 

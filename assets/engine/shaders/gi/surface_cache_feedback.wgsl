@@ -1,5 +1,6 @@
 #include "common.wgsl"
 #include "gi/surface_cache_common.wgsl"
+#include "visibility/visibility_position_correction.wgsl"
 
 @group(1) @binding(0) var<uniform> surface_cache_params: SurfaceCacheParams;
 @group(1) @binding(1) var<storage, read_write> surface_cache: array<SurfacePatch>;
@@ -8,10 +9,11 @@
 @group(1) @binding(4) var depth_texture: texture_2d<f32>;
 @group(1) @binding(5) var gbuffer_normal: texture_2d<f32>;
 @group(1) @binding(6) var<storage, read_write> surface_cache_hashmap: array<atomic<u32>>;
+@group(1) @binding(7) var motion_texture: texture_2d<f32>;
 
 fn append_patch(patch_index: u32) {
     let update_index = atomicAdd(&counters.update_patch_count, 1u);
-    if (update_index < arrayLength(&update_indices)) {
+    if update_index < arrayLength(&update_indices) {
         update_indices[update_index] = patch_index;
     }
 }
@@ -50,7 +52,7 @@ fn feedback_surface_patch(
         lifetime
     );
 
-    if (result.status == HASHMAP_RESULT_CLAIMED) {
+    if result.status == HASHMAP_RESULT_CLAIMED {
         surface_cache[result.index].position_frame = vec4<f32>(
             position,
             surface_cache_params.frame_index
@@ -73,7 +75,7 @@ fn feedback_surface_patch(
         surface_cache[result.index].history = vec4<f32>(0.0);
         append_active_patch(result.index);
         return;
-    } else if (result.status == HASHMAP_RESULT_FOUND) {
+    } else if result.status == HASHMAP_RESULT_FOUND {
         let metadata = surface_cache[result.index].metadata;
         let sample_count = metadata.w;
         surface_cache[result.index].metadata = vec4<f32>(
@@ -84,7 +86,7 @@ fn feedback_surface_patch(
         );
         append_active_patch(result.index);
         return;
-    } else if (result.status == HASHMAP_RESULT_ALREADY_UPDATED) {
+    } else if result.status == HASHMAP_RESULT_ALREADY_UPDATED {
         return;
     }
     atomicAdd(&counters.feedback_miss_count, 1u);
@@ -93,26 +95,25 @@ fn feedback_surface_patch(
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let full_resolution = surface_cache_full_resolution(surface_cache_params);
-    if (gid.x >= full_resolution.x || gid.y >= full_resolution.y) {
-        return;
-    } 
-
-    let normal_data = textureLoad(
-        gbuffer_normal,
-        vec2<i32>(gid.xy),
-        0
-    );
-    if (dot(normal_data.xyz, normal_data.xyz) <= 1e-8) {
+    if gid.x >= full_resolution.x || gid.y >= full_resolution.y {
         return;
     }
 
-    let normal = safe_normalize(normal_data.xyz);
+    let pixel_coord = vec2<i32>(gid.xy);
+    let normal_data = textureLoad(gbuffer_normal, pixel_coord, 0).xyz;
+    let depth = textureLoad(depth_texture, pixel_coord, 0).r;
+    if depth >= 1.0 || dot(normal_data, normal_data) <= 1e-8 {
+        return;
+    }
+
+    let normal = safe_normalize(normal_data);
     let directional_bin = surface_cache_directional_bin(
         normal
     );
-    let position = reconstruct_world_position(
-        coord_to_uv(vec2<i32>(gid.xy), full_resolution),
-        textureLoad(depth_texture, vec2<i32>(gid.xy), 0).r,
+    let position = visibility_reconstruct_corrected_position(
+        coord_to_uv(pixel_coord, full_resolution),
+        depth,
+        textureLoad(motion_texture, pixel_coord, 0).z,
         u32(frame_info.view_index)
     );
 
