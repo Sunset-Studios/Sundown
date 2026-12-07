@@ -116,12 +116,6 @@ entities in this capture.
 
 ![Red, green, and white meshes painted into dense ribbons, with the entity count displayed](docs/images/showcase/object-painting.webp)
 
-### Videos
-
-https://github.com/user-attachments/assets/3671857c-6eab-422b-81d8-8d6095874c5a
-
-https://github.com/user-attachments/assets/2925ccb8-4484-48e6-a049-143ed0b5c944
-
 ## Packaging
 
 | Command | Output |
