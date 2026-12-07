@@ -100,13 +100,23 @@ and report details.
 
 ## Showcase
 
-![sundown_demo](https://github.com/user-attachments/assets/fb001dca-66dd-4ba5-b307-428cad52e441)
+Three scenes from the [sample application](example/README.md), highlighting
+Sundown's lighting, materials, and GPU-driven rendering.
 
-<img width="1587" height="883" alt="Screenshot 2025-11-18 140745" src="https://github.com/user-attachments/assets/c3083a5f-aec8-42ca-bcd1-c32702930670" />
+**Sponza** · Direct sunlight and indirect lighting across a stone atrium.
 
-<img width="1583" height="885" alt="Screenshot 2025-11-18 132838" src="https://github.com/user-attachments/assets/9131c374-b200-49c0-940a-ad52afdacda4" />
+![Sponza's stone arches and colorful banners, with sunlight across the atrium floor](docs/images/showcase/sponza.webp)
 
-<img width="1582" height="897" alt="Screenshot 2025-11-18 133035" src="https://github.com/user-attachments/assets/30e32ad7-1714-4aa1-8e38-667f0eee3aab" />
+**Voxel Terrain** · Textured terrain blocks under directional lighting and shadows.
+
+![Stepped voxel terrain surrounding a shaded basin under a clear sky](docs/images/showcase/voxel-terrain.webp)
+
+**Object Painting** · Interactive placement of instanced meshes, with 27,137
+entities in this capture.
+
+![Red, green, and white meshes painted into dense ribbons, with the entity count displayed](docs/images/showcase/object-painting.webp)
+
+### Videos
 
 https://github.com/user-attachments/assets/3671857c-6eab-422b-81d8-8d6095874c5a
 
