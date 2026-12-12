@@ -16,18 +16,15 @@ npm install
 ### Start your own application
 
 ```sh
-npm run app:init -- --name my-game --dry-run
 npm run app:init -- --name my-game
 npm run dev
 ```
 
-The dry run is an optional preview. Setup creates `app/app.js`, a lit cube and sky
+Setup creates `app/app.js`, a lit cube and sky
 in `app/main_scene.js`, a smoke catalog in `app/smoke.config.js`, and an
 `assets/app/` directory for your assets. It switches `index.html` from the sample
-app to your starter and adds `npm run smoke:app`. It keeps the samples by default
-and refuses to overwrite existing starter paths or an existing `smoke:app` script.
-`--name` sets the engine project name (default: `my-app`), not packaging metadata
-or window titles. Start the name with a lowercase letter and use only lowercase
+app to your starter and adds `npm run smoke:app`.
+`--name` sets the engine project name (default: `my-app`). Start the name with a lowercase letter and use only lowercase
 letters, digits, and hyphens.
 
 Open the local URL printed by `npm run dev` to see the starter. To run it in
@@ -42,7 +39,7 @@ The first command lists `MainScene`. The second cooks assets, builds the app, an
 runs that scene in Electron. A successful run exits with code `0` and writes
 `diagnostics.json` with `status: "passed"`, ready assets, and at least five
 completed GPU frames. Runtime warnings or errors fail the run. The starter
-supports isolated smoke runs, not `--scene-switching`.
+supports isolated smoke runs.
 
 To omit the samples from your fork at setup time, preview with
 `npm run app:init -- --name my-game --remove-example --dry-run`. Running without
@@ -128,7 +125,7 @@ For web deployment, serve the entire contents of `dist/` over HTTPS and configur
 the cross-origin isolation headers used in [`vite.config.mjs`](vite.config.mjs).
 
 Desktop builds bundle [Electron](https://www.electronjs.org/) and use Chromium's
-WebGPU implementation, not WKWebView. Sundown checks required GPU capabilities at
+WebGPU implementation. Sundown checks required GPU capabilities at
 startup. The desktop renderer is sandboxed with Node integration disabled and uses
 the same WebGPU API as the web build. Build on the target OS for distribution;
 configure electron-builder for Apple code signing and notarization for public
