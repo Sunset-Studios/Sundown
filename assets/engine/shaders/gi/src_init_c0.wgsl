@@ -20,8 +20,15 @@ fn src_insert_c0(grid: vec3<i32>, lod: u32) {
             if idx < SRC_MAX_PROBES_0 {
                 probes[SRC_PROBE_OFFSET_0 + idx] = SrcProbe(grid, lod);
                 atomicStore(&hashmaps[slot].probe_index, idx + 1u);
-                atomicMax(&counter_0.thread_dispatch_x, (idx >> 6u) + 1u);
-                atomicMax(&counter_0.probe_dispatch_x, idx + 1u);
+                if idx % 64u == 0u {
+                    atomicAdd(&counter_0.thread_dispatch_x, 1u);
+                }
+                if idx == 0u {
+                    counter_0.probe_dispatch_y = 2u;
+                }
+                if idx % 2u == 0u {
+                    atomicAdd(&counter_0.probe_dispatch_x, 1u);
+                }
             }
             return;
         }
@@ -34,10 +41,10 @@ fn src_insert_c0(grid: vec3<i32>, lod: u32) {
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = textureDimensions(depth_texture);
-    if any(gid.xy >= size) {
+    let pixel = src_sample_pixel(gid.x, gid.y, u32(frame_info.frame_index));
+    if any(vec2<u32>(pixel) >= size) {
         return;
     }
-    let pixel = vec2<i32>(gid.xy);
     let depth = textureLoad(depth_texture, pixel, 0).r;
     let normal_data = textureLoad(normal_texture, pixel, 0);
     if depth >= 1.0 || normal_data.w <= 0.0 || dot(normal_data.xyz, normal_data.xyz) <= 1e-8 {

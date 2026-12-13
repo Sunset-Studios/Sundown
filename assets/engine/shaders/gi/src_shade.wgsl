@@ -11,6 +11,53 @@
 @group(1) @binding(5) var<storage, read> probes: array<SrcProbe>;
 @group(1) @binding(6) var irradiance_atlas: texture_2d<f32>;
 @group(1) @binding(7) var diffuse_output: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(8) var history_texture: texture_2d<f32>;
+@group(1) @binding(9) var prev_depth_texture: texture_2d<f32>;
+@group(1) @binding(10) var prev_normal_texture: texture_2d<f32>;
+
+// Validate the four history taps independently so a bilinear footprint cannot cross a silhouette.
+fn src_stabilize(uv: vec2<f32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, current: vec3<f32>, valid: bool) -> vec3<f32> {
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) {
+        return current;
+    }
+    let texel = uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(texel));
+    let f = fract(texel);
+    let view = u32(frame_info.view_index);
+    let tolerance = max(0.01, 0.002 * distance(position, view_buffer[view].view_position.xyz));
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let offset = vec2<i32>(i & 1, i >> 1);
+        let coord = base + offset;
+        if any(vec2<u32>(coord) >= size) {
+            continue;
+        }
+        let depth = textureLoad(prev_depth_texture, coord, 0).r;
+        let prev_normal = textureLoad(prev_normal_texture, coord, 0);
+        if depth >= 1.0 || prev_normal.w <= 0.0 || dot(prev_normal.xyz, normal) < 0.94 {
+            continue;
+        }
+        let delta = reconstruct_prev_world_position(coord_to_uv(coord, size), depth, view) - position;
+        if abs(dot(delta, normal)) > tolerance || length(delta) > 12.0 * tolerance {
+            continue;
+        }
+        let history = textureLoad(history_texture, coord, 0);
+        let weights = select(vec2<f32>(1.0) - f, f, offset != vec2<i32>(0));
+        let w = weights.x * weights.y * history.w;
+        sum   += history.rgb * w;
+        weight   += w;
+    }
+    if weight < 0.25 {
+        return current;
+    }
+    let history = sum / weight;
+    if !valid {
+        return history;
+    }
+    let difference = length(current - history) / (0.02 + length(current + history));
+    return mix(history, current, mix(0.10, 1.0, smoothstep(0.55, 0.98, difference)));
+}
 
 fn src_lookup_c0(grid: vec3<i32>, lod: u32) -> u32 {
     let kh = src_probe_key_hash(grid, lod);
@@ -76,31 +123,32 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let depth = textureLoad(depth_texture, pixel, 0).r;
     let normal_data = textureLoad(normal_texture, pixel, 0);
     if depth >= 1.0 || normal_data.w <= 0.0 || dot(normal_data.xyz, normal_data.xyz) <= 1e-8 {
-        textureStore(diffuse_output, pixel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        textureStore(diffuse_output, pixel, vec4<f32>(0.0));
         return;
     }
 
     let normal = safe_normalize(normal_data.xyz);
     let geom_normal = src_geometric_normal(pixel, size, normal, depth, depth_texture);
-    let position = visibility_reconstruct_corrected_position(
-        coord_to_uv(pixel, size),
-        depth,
-        textureLoad(motion_texture, pixel, 0).z,
-        u32(frame_info.view_index)
-    );
+    let uv = coord_to_uv(pixel, size);
+    let motion = textureLoad(motion_texture, pixel, 0);
+    let position = visibility_reconstruct_corrected_position(uv, depth, motion.z, u32(frame_info.view_index));
     let oct_local = vec2<f32>(1.0) + encode_octahedral_normalized(normal) * 6.0;
     let lod = src_select_lod(position);
     let lo = src_sample_lod(position, geom_normal, oct_local, lod.base);
     var irr = lo.rgb;
+    var valid = lo.w > 0.0;
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
         let hi = src_sample_lod(position, geom_normal, oct_local, lod.base + 1u);
         if hi.w > 0.0 && lo.w > 0.0 {
             irr = mix(lo.rgb, hi.rgb, lod.blend);
         } else if hi.w > 0.0 {
             irr = hi.rgb;
+            valid = true;
         }
     }
     let metallic = saturate(textureLoad(smra_texture, pixel, 0).b);
     let diffuse = min(irr * (1.0 - metallic), vec3<f32>(65504.0));
-    textureStore(diffuse_output, pixel, vec4<f32>(diffuse, 1.0));
+    let prev_uv = uv + motion.xy * vec2<f32>(-0.5, 0.5);
+    let stabilized = src_stabilize(prev_uv, size, position, normal, diffuse, valid);
+    textureStore(diffuse_output, pixel, vec4<f32>(stabilized, f32(valid)));
 }

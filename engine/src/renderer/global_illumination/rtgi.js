@@ -20,7 +20,7 @@ const merge_shader = { pipeline_shaders: { compute: { path: "gi/src_merge.wgsl" 
 const merge_c0_shader = { pipeline_shaders: { compute: { path: "gi/src_merge_c0.wgsl" } } };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/src_shade.wgsl" } } };
 
-/** World-space Split Radiance Cascades (1spp + recurrent surface cache for multibounce). */
+/** Checkerboard world-space Split Radiance Cascades with a recurrent multibounce cache. */
 export class RTGI {
   constructor() {
     this.radiance_cache = new SurfaceRadianceCache();
@@ -29,7 +29,21 @@ export class RTGI {
     this.output_config = {
       name: "rtgi_indirect_diffuse",
       format: "rgba16float",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      usage:
+        GPUTextureUsage.STORAGE_BINDING |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC,
+    };
+    this.history_config = {
+      name: "rtgi_diffuse_history",
+      format: "rgba16float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    };
+    this.history_pass = { inputs: Array(1), outputs: Array(1) };
+    this.store_history = (graph, _frame_data, encoder) => {
+      graph
+        .get_physical_image(this.frame.history)
+        .copy_texture(encoder, graph.get_physical_image(this.frame.output));
     };
     this.atlas_config = {
       name: "rtgi_src_irradiance_atlas",
@@ -81,7 +95,7 @@ export class RTGI {
     this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(6), outputs: Array(3) };
     this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(10), outputs: Array(4) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(6), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(8), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(11), outputs: Array(1) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
@@ -111,6 +125,14 @@ export class RTGI {
           ),
     }));
 
+    this.dispatch_samples = (graph, frame_data) =>
+      graph
+        .get_physical_pass(frame_data.current_pass)
+        .dispatch(
+          Math.ceil(this.output_config.width / 16),
+          Math.ceil(this.output_config.height / 8),
+          1
+        );
     this.dispatch_screen = (graph, frame_data) =>
       graph
         .get_physical_pass(frame_data.current_pass)
@@ -140,9 +162,9 @@ export class RTGI {
     width,
     height,
     depth,
-    _prev_depth,
+    prev_depth,
     normal,
-    _prev_normal,
+    prev_normal,
     _albedo,
     smra,
     motion,
@@ -164,12 +186,19 @@ export class RTGI {
       return;
     }
 
+    force_recreate ||= width !== this.output_config.width || height !== this.output_config.height;
     this.output_config.width = width;
     this.output_config.height = height;
     this.output_config.force = force_recreate;
 
     const frame = this.frame;
     frame.output = graph.create_image(this.output_config);
+    this.history_config.force = force_recreate || this.final_gi_texture_indirect_diffuse == null;
+    this.history_config.width = width;
+    this.history_config.height = height;
+    frame.history = graph.create_image(this.history_config);
+    frame.prev_depth = prev_depth;
+    frame.prev_normal = prev_normal;
     frame.force_recreate = force_recreate;
     frame.depth = depth;
     frame.normal = normal;
@@ -184,8 +213,8 @@ export class RTGI {
 
     this.add_probe_init(graph, frame);
 
-    this.radiance_cache.begin_frame(graph, width, height);
-    const pixel_count = width * height;
+    const pixel_count = Math.ceil(width / 2) * height;
+    this.radiance_cache.begin_frame(graph, width, height, pixel_count);
     const batch_count = Math.ceil(pixel_count / RTGI_PIXEL_BATCH_SIZE);
     for (let index = 0; index < batch_count; ++index) {
       const start = index * RTGI_PIXEL_BATCH_SIZE;
@@ -231,7 +260,7 @@ export class RTGI {
       "rtgi_src_init_c0",
       RenderPassFlags.Compute,
       this.init_c0_pass,
-      this.dispatch_screen
+      this.dispatch_samples
     );
 
     for (let level = 0; level < 3; ++level) {
@@ -261,7 +290,7 @@ export class RTGI {
       "rtgi_src_deposit",
       RenderPassFlags.Compute,
       this.deposit_pass,
-      this.dispatch_screen
+      this.dispatch_samples
     );
 
     for (let i = 0; i < this.merge_passes.length; ++i) {
@@ -299,11 +328,22 @@ export class RTGI {
     shade[5] = this.probes;
     shade[6] = this.atlas;
     shade[7] = this.shade_pass.outputs[0] = frame.output;
+    shade[8] = frame.history;
+    shade[9] = frame.prev_depth;
+    shade[10] = frame.prev_normal;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,
       this.shade_pass,
       this.dispatch_screen
+    );
+    this.history_pass.inputs[0] = frame.output;
+    this.history_pass.outputs[0] = frame.history;
+    graph.add_pass(
+      "rtgi_store_history",
+      RenderPassFlags.GraphLocal,
+      this.history_pass,
+      this.store_history
     );
   }
 

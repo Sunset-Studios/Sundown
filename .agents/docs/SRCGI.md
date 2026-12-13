@@ -44,18 +44,18 @@ Each `(probe, direction bin)` stores two quantities:
 - $\beta_c \in [0, 1]$: **transmittance** (visibility) through cascade $c$'s interval — the fraction of rays that passed cleanly through interval $c$ without hitting geometry.
 
 Full-range radiance is reconstructed by **merging coarse-to-fine** ($C_3 \to C_2 \to C_1 \to C_0$):
-$$I_c(\mathbf{p}, \omega) = J_c(\mathbf{p}, \omega) + \beta_c(\mathbf{p}, \omega) \cdot \text{Trilinear}(I_{c+1})(\mathbf{p}, \omega)$$
+$$I_c(\mathbf{p}, \omega) = J_c(\mathbf{p}, \omega) + \beta_c(\mathbf{p}, \omega) \cdot \text{ParentGather}(I_{c+1})(\mathbf{p}, \omega)$$
 
 A ray hitting a nearby wall in $C_0$ drives $\beta_0 \to 0$ (blocking distant light cleanly with accurate contact occlusion); an unobstructed ray drives $\beta_0 \to 1$ (pulling sharp, high-angular-resolution distant illumination from $C_1..C_3$).
 
 ### What Makes It **Split** Radiance Cascades (SRC)
 Classic RC traces rays from every probe for every direction bin. **Split RC** inverts the work:
-1. Trace only **1 full-length ray per visible screen pixel** (1 spp).
+1. Trace one full-length ray per visible pixel on alternating checkerboard halves (0.5 spp on average).
 2. **Split** each pixel's ray across $C_0..C_3$ based on its `hit_distance`:
    - Every cascade whose interval the ray passes completely through receives a pass-through vote (increasing $\beta_c$).
    - The single cascade whose interval contains the hit receives the ray's shaded radiance (and a hit vote with $\beta = 0$).
 3. Pixels falling inside the same probe pool their rays via atomics, naturally populating the cascade hierarchy without tracing unused empty-space probes.
-4. Merge $C_3 \to C_2 \to C_1 \to C_0$, convolve $C_0$ into an octahedral irradiance atlas, and shade the screen directly—**with no temporal screen-space denoiser needed**.
+4. Merge $C_3 \to C_2 \to C_1 \to C_0$, convolve $C_0$ into an octahedral irradiance atlas, and shade every pixel with reprojected diffuse history.
 
 ---
 
@@ -69,7 +69,7 @@ In `deferred_shading.js`, `this.gi.add_passes(...)` calls `RTGI.add_passes(...)`
 - `rtgi_src_probes`: dense array of `SrcProbe(grid: vec3<i32>, lod: u32)` (`88,064` max probes × 16 B = 1.41 MB).
 - `rtgi_src_counter_0..3`: 48-byte (`12 u32`) buffers holding `probe_count` plus two indirect dispatch structs:
   - `THREAD_DISPATCH_OFFSET = 16`: `(thread_dispatch_x, 1, 1)` for 64-thread workgroups.
-  - `PROBE_DISPATCH_OFFSET = 32`: `(probe_dispatch_x, 1, 1)` for 1-workgroup-per-probe dispatches.
+  - `PROBE_DISPATCH_OFFSET = 32`: one workgroup per probe. Upper cascades dispatch `(count, 1, 1)`. Nonempty $C_0$ dispatches `(ceil(count / 2), 2, 1)` with index `2*x + y` to fit all 65,536 probes within WebGPU's 65,535 per-axis limit.
 - `rtgi_src_cascade_0..3`: `vec4` slot buffers (~16 MB each for $C_0..C_2$, ~32 MB for $C_3$).
 - `rtgi_src_irradiance_atlas`: `2048 × 2048` `rgba16float` texture holding $256 \times 256 = 65,536$ probe tiles of $8 \times 8$ texels (exact 1:1 match with `SRC_MAX_PROBES_0`).
 
@@ -80,7 +80,8 @@ In `deferred_shading.js`, `this.gi.add_passes(...)` calls `RTGI.add_passes(...)`
 ### Stage 1: Sparse Probe Hierarchy Allocation
 Probes are allocated **only where visible geometry exists**, organized in camera-centered LOD shells.
 
-1. **`rtgi_src_init_c0` (`src_init_c0.wgsl`, full-res `8×8`):**
+1. **`rtgi_src_init_c0` (`src_init_c0.wgsl`, checkerboard `8×8`):**
+   - Initialization, tracing, ray shading and deposition use the same `ceil(width / 2) × height` domain. `src_sample_pixel` maps `(x, y)` to `(2*x + ((y ^ frame) & 1), y)`. Discard out-of-bounds lanes on odd widths.
    - Skips sky/invalid pixels (`depth >= 1.0` or invalid normal).
    - Computes the geometric triangle normal (`src_geometric_normal`) from closest depth neighbors (falling back to `shading_normal` on sky silhouettes) so normal maps do not destabilize probe cells or ray directions.
    - Reconstructs corrected world position (`visibility_reconstruct_corrected_position`).
@@ -92,8 +93,8 @@ Probes are allocated **only where visible geometry exists**, organized in camera
 
 ---
 
-### Stage 2: 1spp Per-Pixel Wavefront Ray Tracing & Shading
-Visible pixels are processed in bounded wavefront batches of `RTGI_PIXEL_BATCH_SIZE = 524,288` (`SurfaceCacheTraceBatch` in `surface_cache.js`, `cache_mode = 0`) reusing a single `rtgi_ray_work` buffer (`32 B/ray`).
+### Stage 2: Checkerboard Wavefront Ray Tracing & Shading
+Selected pixels are processed in bounded wavefront batches of `RTGI_PIXEL_BATCH_SIZE = 524,288` (`SurfaceCacheTraceBatch` in `surface_cache.js`, `cache_mode = 0`) reusing a single `rtgi_ray_work` buffer (`32 B/ray`).
 
 1. **`rtgi_pixels_*_trace` (`rtgi_trace.wgsl`, `cache_mode = 0`):**
    - Reconstructs identical `normal`, `lod`, `ds0`, and `stable_pos` as `src_init_c0`.
@@ -124,7 +125,7 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
 ---
 
 ### Stage 4: Ray Splitting / Deposition (`rtgi_src_deposit`)
-`src_deposit.wgsl` runs at full resolution (`8×8`), reading `(radiance.rgb, hit_distance)` from temporary `frame.output`:
+`src_deposit.wgsl` runs on the current checkerboard half (`8×8`), reading only the `(radiance.rgb, hit_distance)` entries written this frame in `frame.output`:
 
 1. Skips pixels with `ray.w < 0.0`.
 2. Recomputes identical `stable_pos`, `lod`, and `oct_uv = encode_octahedral_normalized(src_world_ray_dir(...))`.
@@ -139,8 +140,8 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
 ### Stage 5: Coarse-to-Fine Cascade Merging (`rtgi_src_merge_3`, `2`, `1`)
 `src_merge.wgsl` runs for `level = 3`, then `2`, then `1`, dispatched indirectly with **1 workgroup of 64 threads per allocated probe** (`PROBE_DISPATCH_OFFSET`):
 
-1. **Trilinear parent lookup (lanes 0–7, `level < 3`):** maps child cell center into parent dual grid `u = vec3(p.grid) * 0.5 - 0.25`, looks up all 8 surrounding `level + 1` probes into workgroup memory (`shared_neighbor[8]`, `shared_weight[8]`).
-2. **Merge in 64-direction chunks:** unpacks `count`, `j_rad = rgb / (count * 1024)`, and `beta = (beta_count >> 16) / count`. For `level < 3 && beta > 0`, trilinearly gathers `cascade_upper[nidx * upper_stride + d]` and computes `merged = j_rad + beta * (upper_rad / upper_w)` (marking unresolved if `upper_w == 0 && beta > 0.5`).
+1. **Parent lookup (lanes 0–26, `level < 3`):** share a 3×3×3 neighborhood around `p.grid >> 1` across all directions. On each axis weight the center 4, the neighbor toward the child 3, and the other neighbor 1. Multiply the three axis weights. On a complete grid the weighted center is `(3 - 1) / 8 = 0.25` parent cells toward the child, matching `u = 0.5 * grid - 0.25`. This distributes sparse emitter hits over more probes without filtering the local hit term.
+2. **Merge in 64-direction chunks:** unpack `count`, `j_rad = rgb / (count * 1024)`, and `beta = (beta_count >> 16) / count`. For `level < 3 && beta > 0`, gather `cascade_upper[nidx * upper_stride + d]` and compute `merged = j_rad + beta * (upper_rad / upper_w)`. Normalize over valid neighbors only; mark unresolved if `upper_w == 0 && beta > 0.5`.
 3. **In-place 4:1 Morton angular collapse (lanes 0–15):** because direction bins are Morton-ordered, 4 consecutive lanes `[4k..4k+3]` are the exact $2\times 2$ octahedral sub-directions of bin `k` at `level - 1`. Lanes `0..15` average each valid group of 4 and write `vec4<f32>(avg, 1.0)` **in-place** to `probe_base + (base_d >> 2) + lane` (always strictly behind read cursor `base_d`), cutting the next level's memory reads by $4\times$.
 
 ---
@@ -148,7 +149,7 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
 ### Stage 6: Base Cascade Merge & Irradiance Atlas Baking (`rtgi_src_merge_c0`)
 `src_merge_c0.wgsl` runs indirectly with **1 workgroup of 64 threads per $C_0$ probe**:
 
-1. **Merge $C_0$ with $C_1$ (lanes 0–15):** computes $I_0 = J_0 + \beta_0 \cdot \text{Trilinear}(I_1)$ into `shared_i0[16]`, precomputing the 16 octahedral unit vectors and solid-angle Jacobians (`src_oct_solid_angle`).
+1. **Merge $C_0$ with $C_1$ (lanes 0–15):** compute $I_0 = J_0 + \beta_0 \cdot \text{ParentGather}(I_1)$ into `shared_i0[16]` with the same parent weights as Stage 5. For each octahedral bin use the direction before normalization to compute its solid-angle weight `1 / length(v)^3`. Fold XY for negative Z exactly as in `decode_octahedral`; otherwise opposite hemispheres receive unequal weights.
 2. **Hemisphere gap filling:** lane 0 computes the ray-count-weighted average observed direction (`shared_hemisphere`); unobserved bins (`count == 0`) in that forward hemisphere borrow valid radiance from $C_1$.
 3. **Confidence ramp:** `confidence = smoothstep(0.0, 24.0, total_rays)`.
 4. **Cosine-weighted irradiance convolution (lanes 0–35):** integrates the 16 merged directions weighted by `max(dot(n_oct, dir), 0) * solid_angle` into a $6\times 6$ octahedral grid (`oct_uv = (ix + 0.5) / 6.0`), storing premultiplied `vec4((sum / w_sum) * confidence, confidence)` (in $E / \pi$ units).
@@ -164,7 +165,7 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
    - Evaluates the 8 surrounding $C_0$ probes around `position / ds0 - 0.5` with hardware bilinear atlas filtering.
    - Weights each probe by `trilinear * front^2`, where `front = max(0.05, saturate(dot(probe_pos - pos, geom_normal) / (ds0 * 1.2) + 0.6))` rejects probes behind the surface to prevent wall light leaks.
    - Normalizes by `sum(w * s.w)` so low-confidence probes smoothly yield to well-sampled neighbors.
-3. Multiplies by `(1.0 - metallic)` and writes to `rtgi_indirect_diffuse`.
+3. Multiplies by `(1.0 - metallic)` and reprojects the previous diffuse estimate using motion vectors. Each bilinear tap must match the normal and reconstructed surface position. With at least 25% valid weight, blend in 10% current lighting, increasing to 100% for large changes. A missing atlas estimate can borrow history for one frame but cannot propagate it further. `rtgi_store_history` copies the resolved image to a persistent full-resolution `rgba16float` texture (8 bytes/pixel), recreated on reset or resize.
 4. Downstream in `deferred_lighting.wgsl`, `GI_INCLUDES_AO` is set when RTGI is active: `calculate_indirect_brdf` multiplies `albedo * irradiance` by material micro-AO (`tex_smra.a`) rather than screen-space `ao` (avoiding double-darkening crevices already occluded by $C_0$), while keeping full `ao` for specular occlusion.
 
 ---
@@ -180,7 +181,7 @@ G-Buffer (Depth, Normal, Motion)
    ├─► [1] src_init_c0 ─► src_init_parent (0→1→2)
    │         Allocates sparse 4-level LOD probe hashmaps + indirect dispatch counters
    │
-   ├─► [2] Pixel Wavefront Batches (524k pixels/batch, 1spp, cache_mode=0):
+   ├─► [2] Pixel Wavefront Batches (524k rays/batch, checkerboard, cache_mode=0):
    │         rtgi_trace (world-locked Morton-R2 dir + BVH + normal-biased 1-light shadow)
    │           └─► rtgi_shade (direct + surface_cache_lookup ─► temp frame.output = (rgb, hit_dist))
    │                 └─► surface_cache_feedback (allocates/refreshes hit cells in 262k cache)
@@ -192,13 +193,13 @@ G-Buffer (Depth, Normal, Motion)
    │         Reads temp frame.output, splits each ray across C0..C3 by hit_dist (capped atomics)
    │
    ├─► [5] src_merge (C3 → C2 → C1, indirect 1 wg/probe)
-   │         Trilinear upper merge (J + beta * I_upper) + in-place 4:1 Morton angular collapse
+   │         Weighted upper merge (J + beta * I_upper) + in-place 4:1 Morton angular collapse
    │
    ├─► [6] src_merge_c0 (indirect 1 wg/probe)
    │         Merges C0 + C1, fills hemisphere gaps, convolves 16 dirs → 6×6 oct + 8×8 padded tile
    │
    └─► [7] src_shade
-             Trilinear + front-facing weighted atlas gather (with LOD blend) ─► final rtgi_indirect_diffuse
+             Atlas gather + LOD blend + validated reprojection ─► rtgi_indirect_diffuse ─► rtgi_store_history
 ```
 
 ---
@@ -213,7 +214,7 @@ G-Buffer (Depth, Normal, Motion)
 5. **No per-frame JS allocations:** Reuse persistent pass descriptors, typed arrays, and `SurfaceCacheTraceBatch` instances inside `RTGI` and `SurfaceRadianceCache`.
 
 ### 5.2 Resource Aliasing & Pass Contracts
-1. **`frame.output` (`rtgi_indirect_diffuse`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, hit_distance)`, read by `rtgi_src_deposit`, then overwritten by `rtgi_src_shade` with final `(diffuse.rgb, 1.0)`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
+1. **`frame.output` (`rtgi_indirect_diffuse`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, hit_distance)`, read by `rtgi_src_deposit`, then overwritten by `rtgi_src_shade` with final `(diffuse.rgb, current_atlas_valid)`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
 2. **No atlas clear required:** `irradiance_atlas` is not cleared because `hashmaps` is cleared every frame and `src_merge_c0` writes all 64 texels of every allocated $C_0$ probe. Never index `irradiance_atlas` without a valid lookup in the current frame's `hashmaps`.
 3. **Dummy upper binding on $C_3$:** `rtgi_src_merge_3` binds `cascades[0]` as `cascade_upper`; `src_merge.wgsl` must guard all `cascade_upper` reads with `if level < 3u`.
 4. **Hashmap overflow safety:** When `probe_count >= max_probes`, `hashmaps[slot].probe_index` must stay `0u` and indirect dispatch counters must not advance. All consumers clamp `min(counter.probe_count, src_max_probes(level))` and require `entry.probe_index != 0u`.

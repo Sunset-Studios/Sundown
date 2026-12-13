@@ -8,8 +8,8 @@
 @group(1) @binding(4) var<storage, read> cascade_upper: array<vec4<f32>>;
 @group(1) @binding(5) var<storage, read_write> cascade_curr: array<vec4<u32>>;
 
-var<workgroup> shared_neighbor: array<u32, 8>;
-var<workgroup> shared_weight: array<f32, 8>;
+var<workgroup> shared_neighbor: array<u32, SRC_PARENT_TAPS>;
+var<workgroup> shared_weight: array<f32, SRC_PARENT_TAPS>;
 var<workgroup> shared_chunk: array<vec4<f32>, 64>;
 
 fn src_lookup_upper(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
@@ -46,17 +46,12 @@ fn cs(
 
     let dirs = stage.dirs;
     let upper_stride = dirs << 2u;
-    if level < 3u && lane < 8u {
+    if level < 3u && lane < SRC_PARENT_TAPS {
         let p = probes[src_probe_offset(level) + probe_idx];
-        let u = vec3<f32>(p.grid) * 0.5 - 0.25;
-        let base = vec3<i32>(floor(u));
-        let f = u - vec3<f32>(base);
-        let corner = base + vec3<i32>(i32(lane & 1u), i32((lane >> 1u) & 1u), i32(lane >> 2u));
-        let wx = select(1.0 - f.x, f.x, (lane & 1u) != 0u);
-        let wy = select(1.0 - f.y, f.y, (lane & 2u) != 0u);
-        let wz = select(1.0 - f.z, f.z, (lane & 4u) != 0u);
+        let offset = src_parent_offset(lane);
+        let corner = (p.grid >> vec3<u32>(1u)) + offset;
         shared_neighbor[lane] = src_lookup_upper(level + 1u, corner, p.lod);
-        shared_weight[lane] = wx * wy * wz;
+        shared_weight[lane] = src_parent_weight(p.grid, offset);
     }
     workgroupBarrier();
 
@@ -75,7 +70,7 @@ fn cs(
             if level < 3u && beta > 0.0 {
                 var upper_rad = vec3<f32>(0.0);
                 var upper_w = 0.0;
-                for (var k = 0u; k < 8u; k++) {
+                for (var k = 0u; k < SRC_PARENT_TAPS; k++) {
                     let nidx = shared_neighbor[k];
                     if nidx != INVALID_IDX {
                         let entry = cascade_upper[nidx * upper_stride + d];

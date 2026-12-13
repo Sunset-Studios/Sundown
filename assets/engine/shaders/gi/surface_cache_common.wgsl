@@ -103,7 +103,3 @@ fn surface_cache_probe(hash_value: u32, probe: u32, cell_count: u32) -> u32 {
 fn surface_cache_update_index(local_index: u32, params: SurfaceCacheParams) -> u32 {
     return (local_index * SURFACE_CACHE_UPDATE_SLICES) + (params.frame % SURFACE_CACHE_UPDATE_SLICES);
 }
-
-fn rtgi_pixel(index: u32, params: SurfaceCacheParams) -> vec2<i32> {
-    return vec2<i32>(i32(index % params.resolution.x), i32(index / params.resolution.x));
-}

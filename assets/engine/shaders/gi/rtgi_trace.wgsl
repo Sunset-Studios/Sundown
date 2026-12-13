@@ -67,6 +67,7 @@ fn cs(
     var position: vec3<f32>;
     var normal: vec3<f32>;
     var pixel_depth = 1.0;
+    var pixel: vec2<i32>;
     var lease = params.frame;
     if batch.cache_mode != 0u {
         source_index = surface_cache_update_index(local_index, params);
@@ -79,7 +80,11 @@ fn cs(
         position = bitcast<vec3<f32>>(prepared.xyz);
         normal = surface_cache_normal(ray_work[local_index].b.x);
     } else {
-        let pixel = rtgi_pixel(source_index, params);
+        pixel = src_ray_pixel(source_index, params.resolution.x);
+        if u32(pixel.x) >= params.resolution.x {
+            ray_work[local_index].a.x = RTGI_INACTIVE;
+            return;
+        }
         pixel_depth = textureLoad(depth_texture, pixel, 0).r;
         let normal_data = textureLoad(normal_texture, pixel, 0);
         if pixel_depth >= 1.0 || normal_data.w <= 0.0 || dot(normal_data.xyz, normal_data.xyz) <= 1e-8 {
@@ -108,7 +113,6 @@ fn cs(
     var direction: vec3<f32>;
     var ray_bias = RTGI_RAY_BIAS;
     if batch.cache_mode == 0u {
-        let pixel = rtgi_pixel(source_index, params);
         let lod = src_select_lod(position);
         let ds0 = src_spacing(0u, lod.base);
         position = src_unjittered_position(pixel, params.resolution, position, normal, ds0);

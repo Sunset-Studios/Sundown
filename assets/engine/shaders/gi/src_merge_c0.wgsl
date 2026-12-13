@@ -9,8 +9,8 @@
 @group(1) @binding(4) var<storage, read> cascade_0: array<vec4<u32>>;
 @group(1) @binding(5) var irradiance_atlas: texture_storage_2d<rgba16float, write>;
 
-var<workgroup> shared_neighbor: array<u32, 8>;
-var<workgroup> shared_weight: array<f32, 8>;
+var<workgroup> shared_neighbor: array<u32, SRC_PARENT_TAPS>;
+var<workgroup> shared_weight: array<f32, SRC_PARENT_TAPS>;
 var<workgroup> shared_i0: array<vec4<f32>, 16>;
 var<workgroup> shared_dirs: array<vec4<f32>, 16>;
 var<workgroup> shared_counts: array<f32, 16>;
@@ -41,22 +41,17 @@ fn cs(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    let probe_idx = wg_id.x;
+    let probe_idx = wg_id.x * 2u + wg_id.y;
     if probe_idx >= min(counter_0.probe_count, SRC_MAX_PROBES_0) {
         return;
     }
 
-    if lane < 8u {
+    if lane < SRC_PARENT_TAPS {
         let p = probes[SRC_PROBE_OFFSET_0 + probe_idx];
-        let u = vec3<f32>(p.grid) * 0.5 - 0.25;
-        let base = vec3<i32>(floor(u));
-        let f = u - vec3<f32>(base);
-        let corner = base + vec3<i32>(i32(lane & 1u), i32((lane >> 1u) & 1u), i32(lane >> 2u));
-        let wx = select(1.0 - f.x, f.x, (lane & 1u) != 0u);
-        let wy = select(1.0 - f.y, f.y, (lane & 2u) != 0u);
-        let wz = select(1.0 - f.z, f.z, (lane & 4u) != 0u);
+        let offset = src_parent_offset(lane);
+        let corner = (p.grid >> vec3<u32>(1u)) + offset;
         shared_neighbor[lane] = src_lookup_c1(corner, p.lod);
-        shared_weight[lane] = wx * wy * wz;
+        shared_weight[lane] = src_parent_weight(p.grid, offset);
     }
     if lane < 16u {
         let oct_uv = src_c0_oct_uv(lane);
@@ -73,7 +68,7 @@ fn cs(
         let inv_count = select(0.0, 1.0 / f32(count), count > 0u);
         let beta = select(1.0, f32(raw.w >> 16u) * inv_count, count > 0u);
         if beta > 0.0 {
-            for (var k = 0u; k < 8u; k++) {
+            for (var k = 0u; k < SRC_PARENT_TAPS; k++) {
                 let nidx = shared_neighbor[k];
                 if nidx != INVALID_IDX {
                     let entry = cascade_1[nidx * 64u + lane];

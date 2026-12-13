@@ -3,6 +3,7 @@
 #include "postprocess_common.wgsl"
 #include "sky_common.wgsl"
 #include "gi/surface_cache_common.wgsl"
+#include "gi/src_common.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
@@ -107,9 +108,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Keep directional radiance unweighted until cascade integration.
     // Deferred lighting applies the visible pixel's albedo.
     if batch.cache_mode == 0u {
-        let pixel = rtgi_pixel(batch.start + local_index, params);
-        let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
-        textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
+        let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
+        if u32(pixel.x) < params.resolution.x {
+            let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
+            textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
+        }
     }
     ray_work[local_index] = shaded;
 }

@@ -170,7 +170,7 @@ export class SurfaceRadianceCache {
     this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
   }
 
-  begin_frame(graph, width, height) {
+  begin_frame(graph, width, height, pixel_count) {
     this.params_data[0] = width;
     this.params_data[1] = height;
     this.params_data[2] = (SharedFrameInfoBuffer.get_frame_index() % 0x7fffffff) + 1;
@@ -181,7 +181,7 @@ export class SurfaceRadianceCache {
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
     const ray_capacity = Math.max(
       this.update_batch.data[1],
-      Math.min(width * height, RTGI_PIXEL_BATCH_SIZE)
+      Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
     );
     const work_size = ray_capacity * RAY_WORDS;
     this.work_config.force = work_size > this.work_config.size;

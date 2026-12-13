@@ -121,10 +121,10 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = textureDimensions(ray_radiance);
-    if any(gid.xy >= size) {
+    let pixel = src_sample_pixel(gid.x, gid.y, u32(frame_info.frame_index));
+    if any(vec2<u32>(pixel) >= size) {
         return;
     }
-    let pixel = vec2<i32>(gid.xy);
     let ray = textureLoad(ray_radiance, pixel, 0);
     if ray.w < 0.0 {
         return;

@@ -96,6 +96,29 @@ struct SrcLod {
     blend: f32,
 };
 
+// Three parent taps per axis preserve the child center at +/- 1/4 of a parent cell.
+const SRC_PARENT_TAPS = 27u;
+
+fn src_parent_offset(lane: u32) -> vec3<i32> {
+    return vec3<i32>(i32(lane % 3u), i32(lane / 3u % 3u), i32(lane / 9u)) - vec3<i32>(1);
+}
+
+fn src_parent_weight(grid: vec3<i32>, offset: vec3<i32>) -> f32 {
+    let side = (grid & vec3<i32>(1)) * 2 - vec3<i32>(1);
+    let weights = vec3<i32>(4) - 2 * abs(offset) + side * offset;
+    return f32(weights.x * weights.y * weights.z);
+}
+
+// Trace and deposit the same checkerboard half; the last lane may be outside an odd width.
+fn src_sample_pixel(x: u32, y: u32, frame: u32) -> vec2<i32> {
+    return vec2<i32>(i32(x * 2u + ((y ^ frame) & 1u)), i32(y));
+}
+
+fn src_ray_pixel(index: u32, width: u32) -> vec2<i32> {
+    let stride = (width + 1u) >> 1u;
+    return src_sample_pixel(index % stride, index / stride, u32(frame_info.frame_index));
+}
+
 fn src_max_probes(level: u32) -> u32 {
     if level == 0u {
         return SRC_MAX_PROBES_0;
@@ -211,7 +234,8 @@ fn src_c0_oct_uv(d: u32) -> vec2<f32> {
 fn src_oct_solid_angle(oct_uv: vec2<f32>) -> f32 {
     let f = oct_uv * 2.0 - 1.0;
     let z = 1.0 - abs(f.x) - abs(f.y);
-    let r2 = dot(f, f) + z * z;
+    let xy = select(abs(f), vec2<f32>(1.0) - abs(f.yx), z < 0.0);
+    let r2 = dot(xy, xy) + z * z;
     return 1.0 / (r2 * sqrt(r2));
 }
 
