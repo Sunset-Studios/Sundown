@@ -8,8 +8,10 @@
 @group(1) @binding(4) var<storage, read> cascade_upper: array<vec4<f32>>;
 @group(1) @binding(5) var<storage, read_write> cascade_curr: array<vec4<u32>>;
 
-var<workgroup> shared_neighbor: array<u32, SRC_PARENT_TAPS>;
-var<workgroup> shared_weight: array<f32, SRC_PARENT_TAPS>;
+// Only the open-ended interval needs a wide gather to distribute sparse distant emitter hits.
+const SRC_DISTANT_TAPS = 27u;
+var<workgroup> shared_neighbor: array<u32, SRC_DISTANT_TAPS>;
+var<workgroup> shared_weight: array<f32, SRC_DISTANT_TAPS>;
 var<workgroup> shared_chunk: array<vec4<f32>, 64>;
 
 fn src_lookup_upper(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
@@ -46,12 +48,21 @@ fn cs(
 
     let dirs = stage.dirs;
     let upper_stride = dirs << 2u;
-    if level < 3u && lane < SRC_PARENT_TAPS {
+    let taps = select(SRC_PARENT_TAPS, SRC_DISTANT_TAPS, level == 2u);
+    if level < 3u && lane < taps {
         let p = probes[src_probe_offset(level) + probe_idx];
-        let offset = src_parent_offset(lane);
+        var offset: vec3<i32>;
+        if level == 2u {
+            offset = vec3<i32>(i32(lane % 3u), i32(lane / 3u % 3u), i32(lane / 9u)) - vec3<i32>(1);
+            let side = (p.grid & vec3<i32>(1)) * 2 - vec3<i32>(1);
+            let weights = vec3<i32>(4) - 2 * abs(offset) + side * offset;
+            shared_weight[lane] = f32(weights.x * weights.y * weights.z);
+        } else {
+            offset = src_parent_offset(p.grid, lane);
+            shared_weight[lane] = src_parent_weight(offset);
+        }
         let corner = (p.grid >> vec3<u32>(1u)) + offset;
         shared_neighbor[lane] = src_lookup_upper(level + 1u, corner, p.lod);
-        shared_weight[lane] = src_parent_weight(p.grid, offset);
     }
     workgroupBarrier();
 
@@ -70,7 +81,7 @@ fn cs(
             if level < 3u && beta > 0.0 {
                 var upper_rad = vec3<f32>(0.0);
                 var upper_w = 0.0;
-                for (var k = 0u; k < SRC_PARENT_TAPS; k++) {
+                for (var k = 0u; k < taps; k++) {
                     let nidx = shared_neighbor[k];
                     if nidx != INVALID_IDX {
                         let entry = cascade_upper[nidx * upper_stride + d];
@@ -93,6 +104,7 @@ fn cs(
         }
 
         shared_chunk[lane] = val;
+        storageBarrier();
         workgroupBarrier();
 
         if lane < 16u {

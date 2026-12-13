@@ -23,7 +23,7 @@ const SRC_HASH_OFFSET_3: u32 = 344064u;
 const SRC_HASH_PROBES: u32 = 32u;
 const SRC_BASE_SPACING: f32 = 0.075;
 const SRC_LOD0_DIST: f32 = 6.0;
-const SRC_T0_RATIO: f32 = 1.13;
+const SRC_T0_RATIO: f32 = 1.6;
 const SRC_MAX_LOD: u32 = 15u;
 const SRC_RADIANCE_SCALE: f32 = 1024.0;
 const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / 1024.0;
@@ -96,22 +96,30 @@ struct SrcLod {
     blend: f32,
 };
 
-// Three parent taps per axis preserve the child center at +/- 1/4 of a parent cell.
-const SRC_PARENT_TAPS = 27u;
+struct SrcReceiver {
+    normal: vec3<f32>,
+    planar: bool,
+};
 
-fn src_parent_offset(lane: u32) -> vec3<i32> {
-    return vec3<i32>(i32(lane % 3u), i32(lane / 3u % 3u), i32(lane / 9u)) - vec3<i32>(1);
+// Sparse trilinear gather: a child center lies one quarter parent cell from its parent.
+const SRC_PARENT_TAPS = 8u;
+
+fn src_parent_offset(grid: vec3<i32>, lane: u32) -> vec3<i32> {
+    let side = (grid & vec3<i32>(1)) * 2 - vec3<i32>(1);
+    return side * vec3<i32>(i32(lane & 1u), i32((lane >> 1u) & 1u), i32(lane >> 2u));
 }
 
-fn src_parent_weight(grid: vec3<i32>, offset: vec3<i32>) -> f32 {
-    let side = (grid & vec3<i32>(1)) * 2 - vec3<i32>(1);
-    let weights = vec3<i32>(4) - 2 * abs(offset) + side * offset;
+fn src_parent_weight(offset: vec3<i32>) -> f32 {
+    let weights = vec3<i32>(3) - 2 * abs(offset);
     return f32(weights.x * weights.y * weights.z);
 }
 
-// Trace and deposit the same checkerboard half; the last lane may be outside an odd width.
+// Stagger adjacent 2x2 tiles and visit opposite corners first over four frames.
 fn src_sample_pixel(x: u32, y: u32, frame: u32) -> vec2<i32> {
-    return vec2<i32>(i32(x * 2u + ((y ^ frame) & 1u)), i32(y));
+    let phase = frame ^ hash(x + y * 0x9e3779b9u);
+    let px = x * 2u + (phase & 1u);
+    let py = y * 2u + ((phase ^ (phase >> 1u)) & 1u);
+    return vec2<i32>(i32(px), i32(py));
 }
 
 fn src_ray_pixel(index: u32, width: u32) -> vec2<i32> {
@@ -175,12 +183,27 @@ fn src_spacing(level: u32, lod: u32) -> f32 {
     return SRC_BASE_SPACING * exp2(f32(level + lod));
 }
 
-// Selects camera-distance LOD using Chebyshev distance to align shells with the probe grid.
-fn src_select_lod(position: vec3<f32>) -> SrcLod {
-    let cam = view_buffer[u32(frame_info.view_index)].view_position.xyz;
-    let delta = abs(position - cam);
+// Perspective pixel width at the receiver's axial depth and projected surface cosine.
+fn src_pixel_footprint(relative: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
+    let view = view_buffer[u32(frame_info.view_index)];
+    let depth = abs(dot(relative, view.view_direction.xyz));
+    let span = 2.0 * depth / (frame_info.resolution.y * abs(view.projection_matrix[1].y));
+    let incidence = abs(dot(normal, relative)) / max(depth, 1e-5);
+    return vec2<f32>(span, max(incidence, 0.025));
+}
+
+// Preserve the distance shells, but coarsen foreshortened cells that project to fewer than four rays.
+fn src_select_lod(position: vec3<f32>, receiver: SrcReceiver) -> SrcLod {
+    let view = view_buffer[u32(frame_info.view_index)];
+    let relative = position - view.view_position.xyz;
+    let delta = abs(relative);
     let dist = max(delta.x, max(delta.y, delta.z));
-    let ratio = dist / SRC_LOD0_DIST;
+    var ratio = dist / SRC_LOD0_DIST;
+    if receiver.planar && abs(view.projection_matrix[3][3]) < 0.5 {
+        let footprint = src_pixel_footprint(relative, receiver.normal);
+        let min_spacing = 4.0 * footprint.x * inverseSqrt(footprint.y);
+        ratio = max(ratio, min(min_spacing / SRC_BASE_SPACING, ratio * 4.0));
+    }
     var lod = 0u;
     if ratio >= 1.0 {
         lod = min(u32(floor(log2(ratio))) + 1u, SRC_MAX_LOD);
@@ -261,77 +284,7 @@ fn src_r2(index: u32) -> vec2<f32> {
     return vec2<f32>(f32(x), f32(y)) * (1.0 / 4294967296.0);
 }
 
-// Reconstructs the triangle geometric normal from neighboring depth samples to avoid normal-map jitter.
-fn src_geometric_normal(
-    pixel: vec2<i32>,
-    size: vec2<u32>,
-    shading_normal: vec3<f32>,
-    depth: f32,
-    depth_tex: texture_2d<f32>,
-) -> vec3<f32> {
-    let view_idx = u32(frame_info.view_index);
-    let px_l = max(pixel.x - 1, 0);
-    let px_r = min(pixel.x + 1, i32(size.x) - 1);
-    let py_u = max(pixel.y - 1, 0);
-    let py_d = min(pixel.y + 1, i32(size.y) - 1);
-    let dl = textureLoad(depth_tex, vec2<i32>(px_l, pixel.y), 0).r;
-    let dr = textureLoad(depth_tex, vec2<i32>(px_r, pixel.y), 0).r;
-    let du = textureLoad(depth_tex, vec2<i32>(pixel.x, py_u), 0).r;
-    let dd = textureLoad(depth_tex, vec2<i32>(pixel.x, py_d), 0).r;
-    let use_l = abs(dl - depth) < abs(dr - depth);
-    let use_u = abs(du - depth) < abs(dd - depth);
-    let dh = select(dr, dl, use_l);
-    let dv = select(dd, du, use_u);
-    if dh >= 1.0 || dv >= 1.0 {
-        return shading_normal;
-    }
-    let p_c = reconstruct_world_position(coord_to_uv(pixel, size), depth, view_idx);
-    let p_h = reconstruct_world_position(
-        coord_to_uv(vec2<i32>(select(px_r, px_l, use_l), pixel.y), size),
-        dh,
-        view_idx
-    );
-    let p_v = reconstruct_world_position(
-        coord_to_uv(vec2<i32>(pixel.x, select(py_d, py_u, use_u)), size),
-        dv,
-        view_idx
-    );
-    let gn = cross(p_h - p_c, p_v - p_c);
-    let len2 = dot(gn, gn);
-    if len2 <= 1e-12 {
-        return shading_normal;
-    }
-    var n = gn * inverseSqrt(len2);
-    if dot(n, shading_normal) < 0.0 {
-        n = -n;
-    }
-    return n;
-}
-
-// Projects the unjittered pixel-center ray onto the receiver plane so TAA jitter does not shift ray hashes.
-fn src_unjittered_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> vec3<f32> {
-    let view = view_buffer[u32(frame_info.view_index)];
-    if abs(view.projection_matrix[3][3]) >= 0.5 {
-        return position;
-    }
-    let jitter_ndc = -vec2<f32>(view.projection_matrix[2][0], view.projection_matrix[2][1]);
-    let uv = coord_to_uv(pixel, size);
-    let clip = vec4<f32>(uv.x * 2.0 - 1.0 + jitter_ndc.x, (1.0 - uv.y) * 2.0 - 1.0 + jitter_ndc.y, 0.5, 1.0);
-    let world_pt = view.inverse_view_projection_matrix * clip;
-    let ray_dir = world_pt.xyz / world_pt.w - view.view_position.xyz;
-    let denom = dot(ray_dir, normal);
-    if abs(denom) < 1e-4 {
-        return position;
-    }
-    let t = dot(position - view.view_position.xyz, normal) / denom;
-    let projected = view.view_position.xyz + ray_dir * t;
-    if t <= 0.0 || length(projected - position) > ds0 {
-        return position;
-    }
-    return projected;
-}
-
-// World-locked tri-planar Morton index so ray directions stay stationary under camera motion.
+// Advance the world-space R2 sequence so revisiting a pixel adds a new direction.
 fn src_world_ray_index(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> u32 {
     let an = abs(normal);
     var p2: vec2<f32>;
@@ -351,8 +304,8 @@ fn src_world_ray_index(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> u32 
         axis = 2u;
     }
     let sub = vec2<u32>(bitcast<vec2<u32>>(vec2<i32>(floor(p2 * (32.0 / ds0)))));
-    let layer = bitcast<u32>(i32(floor(depth_coord / (8.0 * ds0))));
-    return src_morton_2d_u16(sub.x, sub.y) + hash(layer ^ (axis * 0x9e3779b9u));
+    let layer = bitcast<u32>(i32(round(depth_coord / (8.0 * ds0))));
+    return src_morton_2d_u16(sub.x, sub.y) + hash(layer ^ (axis * 0x9e3779b9u)) + u32(frame_info.frame_index);
 }
 
 // Deterministic outward world-space ray direction locked to the receiver's world surface.

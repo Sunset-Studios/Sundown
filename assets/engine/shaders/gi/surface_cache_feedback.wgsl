@@ -23,6 +23,10 @@ fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
         let live = surface_cache_is_live(observed, params);
         let checksum = atomicLoad(&cells[index].checksum);
         if live && checksum == key_hash.checksum && all(cells[index].key == key) {
+            let delta = cells[index].position - position;
+            if !surface_cache_matches(delta, packed_normal, cells[index].packed_normal, params.cell_size) {
+                continue;
+            }
             // Refresh only the stamp. Geometry and history are immutable during
             // refresh, including when this batch writes the cell's new sample.
             let observed_age = (params.frame - observed) & SURFACE_CACHE_FRAME_MASK;

@@ -1,6 +1,7 @@
 #include "common.wgsl"
 #include "gi/surface_cache_common.wgsl"
-#include "visibility/visibility_position_correction.wgsl"
+#include "gi/src_common.wgsl"
+#include "gi/src_receiver.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<storage, read> cells: array<SurfaceCacheCell>;
@@ -30,6 +31,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureLoad(motion_texture, pixel, 0).z,
         u32(frame_info.view_index)
     );
-    let radiance = surface_cache_lookup(position, surface_cache_pack_normal(safe_normalize(normal.xyz)));
+    let geometric = src_receiver(pixel, params.resolution, safe_normalize(normal.xyz), depth, position, depth_texture, motion_texture).normal;
+    let stable = src_unjittered_position(pixel, params.resolution, position, geometric, params.cell_size);
+    let radiance = surface_cache_lookup(stable, surface_cache_pack_normal(geometric));
     textureStore(debug_output, pixel, vec4<f32>(radiance, 1.0));
 }

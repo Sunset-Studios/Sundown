@@ -1,0 +1,74 @@
+#include "visibility/visibility_position_correction.wgsl"
+
+// Device depth is affine across a triangle. Allow a few rounding steps in the second difference.
+const SRC_DEPTH_CURVATURE_LIMIT = 2.4e-7;
+
+// Near a depth break the closest neighbors may still span two faces. Trust that plane only
+// when it agrees with the receiver; on continuous surfaces prefer geometry over normal maps.
+fn src_receiver(
+    pixel: vec2<i32>,
+    size: vec2<u32>,
+    shading_normal: vec3<f32>,
+    depth: f32,
+    position: vec3<f32>,
+    depth_tex: texture_2d<f32>,
+    motion_tex: texture_2d<f32>,
+) -> SrcReceiver {
+    let view_idx = u32(frame_info.view_index);
+    let px_l = max(pixel.x - 1, 0);
+    let px_r = min(pixel.x + 1, i32(size.x) - 1);
+    let py_u = max(pixel.y - 1, 0);
+    let py_d = min(pixel.y + 1, i32(size.y) - 1);
+    let dl = textureLoad(depth_tex, vec2<i32>(px_l, pixel.y), 0).r;
+    let dr = textureLoad(depth_tex, vec2<i32>(px_r, pixel.y), 0).r;
+    let du = textureLoad(depth_tex, vec2<i32>(pixel.x, py_u), 0).r;
+    let dd = textureLoad(depth_tex, vec2<i32>(pixel.x, py_d), 0).r;
+    let use_l = px_r == pixel.x || (px_l != pixel.x && abs(dl - depth) < abs(dr - depth));
+    let use_u = py_d == pixel.y || (py_u != pixel.y && abs(du - depth) < abs(dd - depth));
+    let dh = select(dr, dl, use_l);
+    let dv = select(dd, du, use_u);
+    if dh >= 1.0 || dv >= 1.0 {
+        return SrcReceiver(shading_normal, false);
+    }
+    let horizontal = vec2<i32>(select(px_r, px_l, use_l), pixel.y);
+    let vertical = vec2<i32>(pixel.x, select(py_d, py_u, use_u));
+    let p_h = visibility_reconstruct_corrected_position(
+        coord_to_uv(horizontal, size), dh, textureLoad(motion_tex, horizontal, 0).z, view_idx
+    );
+    let p_v = visibility_reconstruct_corrected_position(
+        coord_to_uv(vertical, size), dv, textureLoad(motion_tex, vertical, 0).z, view_idx
+    );
+    let gn = cross(p_h - position, p_v - position);
+    let len2 = dot(gn, gn);
+    if len2 <= 1e-12 {
+        return SrcReceiver(shading_normal, false);
+    }
+    let n = gn * inverseSqrt(len2);
+    let view = view_buffer[view_idx];
+    let to_camera = select(view.view_position.xyz - position, -view.view_direction.xyz, abs(view.projection_matrix[3][3]) >= 0.5);
+    let visible_normal = select(n, -n, dot(n, to_camera) < 0.0);
+    let curvature = abs(vec2<f32>(dl - depth, du - depth) + vec2<f32>(dr - depth, dd - depth));
+    let discontinuity = max(curvature.x, curvature.y) > SRC_DEPTH_CURVATURE_LIMIT;
+    let agreement = dot(visible_normal, shading_normal);
+    let reliable = agreement > select(0.25, 0.995, discontinuity);
+    return SrcReceiver(select(shading_normal, visible_normal, reliable), reliable && !discontinuity);
+}
+
+// Projects the unjittered pixel-center ray onto the receiver plane so TAA jitter does not shift ray hashes.
+fn src_unjittered_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> vec3<f32> {
+    let view = view_buffer[u32(frame_info.view_index)];
+    if abs(view.projection_matrix[3][3]) >= 0.5 {
+        return position;
+    }
+    let ray_dir = visibility_camera_ray(coord_to_uv(pixel, size), vec2<f32>(0.0), u32(frame_info.view_index));
+    let denom = dot(ray_dir, normal);
+    if abs(denom) < 1e-4 {
+        return position;
+    }
+    let t = dot(position - view.view_position.xyz, normal) / denom;
+    let projected = view.view_position.xyz + ray_dir * t;
+    if t <= 0.0 || length(projected - position) > ds0 {
+        return position;
+    }
+    return projected;
+}

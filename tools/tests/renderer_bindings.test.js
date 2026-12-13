@@ -65,7 +65,7 @@ test("material pipeline layouts use each reflected binding's stage mask", () => 
   );
 });
 
-test("visibility position correction survives the half-float motion channel", () => {
+test("visibility corrects lateral and depth error through the half-float motion channel", () => {
   const helper = readFileSync(
     new URL(
       "../../assets/engine/shaders/visibility/visibility_position_correction.wgsl",
@@ -78,6 +78,7 @@ test("visibility position correction survives the half-float motion channel", ()
         projection_matrix: mat4x4<f32>,
         view_position: vec4<f32>,
         view_direction: vec4<f32>,
+        view_matrix: mat4x4<f32>,
     };
     @group(0) @binding(0) var<storage, read_write> results: array<vec4<f32>>;
     @group(0) @binding(1) var<storage, read> view_buffer: array<TestView>;
@@ -86,9 +87,9 @@ test("visibility position correction survives the half-float motion channel", ()
         return normalize(value);
     }
 
-    // A distant off-axis pixel whose depth reconstruction lies below the floor.
+    // Depth reconstruction below the floor, with additional lateral error in perspective.
     fn reconstruct_world_position(uv: vec2<f32>, depth: f32, view_index: u32) -> vec3<f32> {
-        return vec3<f32>(600.0, -0.05, 800.0);
+        return vec3<f32>(select(600.04, 600.0, view_index == 1u), -0.05, 800.0);
     }
 
     ${helper}
@@ -99,16 +100,20 @@ test("visibility position correction survives the half-float motion channel", ()
         let orthographic_position = vec3<f32>(600.0, 0.0, 800.0);
         for (var i = 0u; i < 2u; i = i + 1u) {
             let position = select(perspective_position, orthographic_position, i == 1u);
-            let residual = visibility_encode_position_correction(position, vec2<f32>(0.5), 0.99, i);
+            let uv = vec2<f32>(0.1245, 0.52478125);
+            let residual = visibility_encode_position_correction(position, uv, 0.99, i);
             let stored = unpack2x16float(pack2x16float(vec2<f32>(residual, 0.0))).x;
-            let corrected = visibility_reconstruct_corrected_position(vec2<f32>(0.5), 0.99, stored, i);
+            let corrected = visibility_reconstruct_corrected_position(uv, 0.99, stored, i);
             results[i] = vec4<f32>(corrected - position, stored);
         }
     }
   `;
   const results = new Float32Array(8);
-  const view_stride = 24;
+  const view_stride = 40;
   const views = new Float32Array(view_stride * 2);
+  views[0] = views[5] = 1;
+  views.set([0.001, -0.0005], 8);
+  views.set([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, -40, 0, 1], 24);
   views.set([0, 40, 0, 1], 16); // Perspective camera position.
   views[view_stride + 15] = 1; // Orthographic projection's bottom-right element.
   views.set([0, -1, 0, 0], view_stride + 20);
@@ -166,4 +171,92 @@ test("RTGI cache slices visit every slot once and ignore expired observations", 
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
   assert.deepEqual([...result.subarray(0, 16)], Array(16).fill(1));
   assert.deepEqual([...result.subarray(16)], [0, 0, 1, 1]);
+});
+
+test("RTGI rejects separated surfaces even when just one plane detects the gap", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    fn decode_octahedral(uv: vec2<f32>) -> vec3<f32> {
+        return normalize(vec3<f32>(uv.x, 0.0, 1.0));
+    }
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn cs() {
+        let tangent = vec3<f32>(0.3, 0.0, 0.0);
+        let gap = vec3<f32>(0.0, 0.0, 0.03);
+        let tilted = 0x4000u;
+        result[0] = u32(surface_cache_matches(tangent, 0u, 0u, 0.5));
+        result[1] = u32(surface_cache_matches(gap, 0u, 0u, 0.5));
+        result[2] = u32(surface_cache_matches(tangent, tilted, 0u, 0.5));
+        result[3] = u32(surface_cache_matches(tangent, 0u, tilted, 0.5));
+        result[4] = u32(surface_cache_matches(vec3<f32>(0.0), 0u, 0xffffu, 0.5));
+    }
+  `;
+  const result = new Uint32Array(5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [1, 0, 0, 0, 0]);
+});
+
+const src_common = readFileSync(
+  new URL("../../assets/engine/shaders/gi/src_common.wgsl", import.meta.url),
+  "utf8"
+);
+
+test("RTGI samples new directions on successive visits to the same receiver", () => {
+  const source = `
+    struct Frame { frame_index: f32, };
+    var<private> frame_info: Frame;
+    fn hash(x: u32) -> u32 { return x; }
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> indices: array<u32>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        frame_info.frame_index = f32(id.x * 4u);
+        indices[id.x] = src_world_ray_index(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.075);
+    }
+  `;
+  const indices = new Uint32Array(16);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 16, { 0: { 0: indices } });
+  assert.equal(new Set(indices).size, indices.length);
+});
+
+test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> centers: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        let grid = vec3<i32>(i32(id.x) - 4, 1, -2);
+        var sum = vec4<f32>(0.0);
+        for (var i = 0u; i < SRC_PARENT_TAPS; i++) {
+            let offset = src_parent_offset(grid, i);
+            let parent = floor(vec3<f32>(grid) * 0.5) + vec3<f32>(offset) + 0.5;
+            sum = sum + vec4<f32>(parent, 1.0) * src_parent_weight(offset);
+        }
+        centers[id.x] = sum / sum.w;
+    }
+  `;
+  const centers = new Float32Array(32);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 8, { 0: { 0: centers } });
+  for (let i = 0; i < 8; i++) {
+    assert.deepEqual([...centers.subarray(i * 4, i * 4 + 3)], [(i - 3.5) / 2, 0.75, -0.75]);
+  }
+});
+
+test("RTGI visits each pixel exactly once per cycle, including partial edge tiles", () => {
+  const source = `
+    fn hash(x: u32) -> u32 { return x; }
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> visits: array<u32>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        let pixel = src_sample_pixel(id.x, id.y, id.z);
+        if pixel.x < 7 && pixel.y < 5 {
+            let index = pixel.y * 7 + pixel.x;
+            visits[index] = visits[index] + 1u;
+        }
+    }
+  `;
+  const visits = new Uint32Array(35);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [4, 3, 4], {
+    0: { 0: visits },
+  });
+  assert.deepEqual([...visits], Array(35).fill(1));
 });

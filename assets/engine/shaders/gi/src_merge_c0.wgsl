@@ -48,10 +48,10 @@ fn cs(
 
     if lane < SRC_PARENT_TAPS {
         let p = probes[SRC_PROBE_OFFSET_0 + probe_idx];
-        let offset = src_parent_offset(lane);
+        let offset = src_parent_offset(p.grid, lane);
         let corner = (p.grid >> vec3<u32>(1u)) + offset;
         shared_neighbor[lane] = src_lookup_c1(corner, p.lod);
-        shared_weight[lane] = src_parent_weight(p.grid, offset);
+        shared_weight[lane] = src_parent_weight(offset);
     }
     if lane < 16u {
         let oct_uv = src_c0_oct_uv(lane);
@@ -117,12 +117,12 @@ fn cs(
 
     if lane < 16u && count == 0u && shared_hemisphere.w > 0.0 && upper_w > 0.0 {
         if dot(shared_dirs[lane].xyz, shared_hemisphere.xyz) > 0.0 {
-            shared_i0[lane] = vec4<f32>(upper_rad / upper_w, 1.0);
+            shared_i0[lane] = vec4<f32>(upper_rad / upper_w, 0.5);
         }
     }
     workgroupBarrier();
 
-    let confidence = smoothstep(0.0, 24.0, shared_hemisphere.w);
+    let confidence = smoothstep(0.0, 12.0, shared_hemisphere.w);
     if lane < 36u {
         let ix = lane % 6u;
         let iy = lane / 6u;
@@ -134,7 +134,7 @@ fn cs(
             let s = shared_i0[d];
             if s.w > 0.0 {
                 let d_info = shared_dirs[d];
-                let ndotl = max(dot(n_oct, d_info.xyz), 0.0) * d_info.w;
+                let ndotl = max(dot(n_oct, d_info.xyz), 0.0) * d_info.w * s.w;
                 sum = sum + s.rgb * ndotl;
                 w_sum = w_sum + ndotl;
             }

@@ -85,6 +85,14 @@ fn surface_cache_key(position: vec3<f32>, packed_normal: u32, cell_size: f32) ->
     return vec4<i32>(grid_position, surface_cache_normal_bin(normal));
 }
 
+// Both planes must agree before a hit can borrow or renew a cache entry.
+fn surface_cache_matches(delta: vec3<f32>, packed_normal: u32, cell_packed_normal: u32, cell_size: f32) -> bool {
+    let normal = surface_cache_normal(packed_normal);
+    let cell_normal = surface_cache_normal(cell_packed_normal);
+    let gap = max(abs(dot(normal, delta)), abs(dot(cell_normal, delta)));
+    return dot(normal, cell_normal) >= 0.9 && gap <= cell_size * 0.04;
+}
+
 fn surface_cache_hash(key: vec4<i32>) -> HashMapKey {
     let words = bitcast<vec4<u32>>(key);
     var location = hashmap_pcg(words.w);

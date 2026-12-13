@@ -86,9 +86,11 @@ and report details.
   dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
   ray casting. GI is off by default. Set `renderer.gi.enabled=true` to enable
   the default strategy (`renderer.gi.strategy=rtgi`).
-  RTGI traces alternating checkerboard pixels into world-space Split Radiance
-  Cascades and shades every pixel using geometry-validated lighting history.
-  A recurrent surface cache supplies later bounces.
+  RTGI traces one pixel per 2×2 tile, covering all four pixels over four frames.
+  Each visit samples a new direction. World-space Split Radiance Cascades
+  shade every pixel, using geometry and lighting agreement to reduce noise
+  during motion. A surface cache checks both surface planes before reusing
+  later bounces.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
