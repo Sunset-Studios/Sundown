@@ -6,7 +6,9 @@ Initially, the root `index.html` selects `example/app.js` as its application ent
 
 In interactive samples, use **Scene settings** to adjust the active directional
 light. Press **H** to hide the entire panel or bring it back without losing its
-expanded or collapsed state.
+expanded or collapsed state. Append `?scene=GITestScene` to the app URL to load
+one sample or `?scene=GITestScene,SponzaScene` to cycle through a subset with Enter.
+Keep the full registry enabled so the smoke suite covers every sample.
 
 ```sh
 npm run smoke:example -- --list

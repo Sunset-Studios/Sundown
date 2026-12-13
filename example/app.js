@@ -3,7 +3,7 @@ import { Renderer } from "../engine/src/renderer/renderer.js";
 import { are_engine_assets_ready } from "../engine/src/utility/asset_readiness.js";
 import { is_smoke_test, get_smoke_runtime } from "../tools/smoke/runtime.js";
 import { SmokeTest } from "../tools/smoke/controller.js";
-import { create_sample_scene, sample_scenes, select_sample_scenes } from "./samples/registry.js";
+import { create_sample_scene, select_sample_scenes } from "./samples/registry.js";
 import { SceneSwitcher } from "./scene_switcher.js";
 import { SceneSettingsPanel } from "./scene_settings_panel.js";
 import example_cvar_config from "./config/cvars.js";
@@ -63,6 +63,13 @@ async function main() {
     return;
   }
 
+  const filters = new URLSearchParams(location.search).getAll("scene");
+  if (is_smoke_test() && !filters.length)
+    throw new Error("Smoke instances require a sample scene; use npm run smoke to run the suite");
+  const selected = select_sample_scenes(filters);
+  if (!selected.length)
+    throw new Error("Register at least one scene in example/samples/registry.js");
+
   const simulator = await Simulator.create("gpu-canvas", "ui-canvas", {
     project: {
       name: "example",
@@ -73,10 +80,6 @@ async function main() {
   });
 
   if (is_smoke_test()) {
-    const filters = new URLSearchParams(location.search).getAll("scene");
-    if (!filters.length)
-      throw new Error("Smoke instances require a sample scene; use npm run smoke to run the suite");
-    const selected = select_sample_scenes(filters);
     const runtime = get_smoke_runtime();
 
     if (runtime.is_sequence) {
@@ -95,7 +98,7 @@ async function main() {
     );
   } else {
     const switcher = new SceneSwitcher("SceneSwitcher");
-    for (const sample of sample_scenes) {
+    for (const sample of selected) {
       await switcher.add_scene(await create_sample_scene(sample));
     }
     simulator.add_sim_layer(switcher);

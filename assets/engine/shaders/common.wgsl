@@ -70,7 +70,7 @@ fn random_seed(seed: u32) -> u32 {
 
 // Converts a 32-bit seed to a uniform float in the range [0,1).
 fn rand_float(seed: u32) -> f32 {
-  return f32(random_seed(seed)) * one_over_float_max;
+  return f32(random_seed(seed) >> 8u) * (1.0 / 16777216.0);
 }
 
 fn dither_mask(uv: vec2<f32>, resolution: vec2<f32>) -> f32 {
@@ -133,7 +133,7 @@ fn hash(x: u32) -> u32 {
 
 // Convert uint to float in [0, 1) range
 fn uint_to_normalized_float(x: u32) -> f32 {
-    return f32(f32(x) * one_over_float_max);
+    return f32(x >> 8u) * (1.0 / 16777216.0);
 }
 
 // Interpolate between two values

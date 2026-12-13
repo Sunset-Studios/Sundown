@@ -45,14 +45,19 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     let p0 = src_lookup_local(0u, g0, lod);
     if p0 != INVALID_IDX {
         let s0 = p0 * 16u + src_dir_index(oct_uv, 0u);
+        let below_cap = (atomicLoad(&cascade_0[s0].beta_count) & 0xffffu) < SRC_MAX_SLOT_SAMPLES;
         if hit_dist <= t0 {
-            atomicAdd(&cascade_0[s0].r, q_rgb.x);
-            atomicAdd(&cascade_0[s0].g, q_rgb.y);
-            atomicAdd(&cascade_0[s0].b, q_rgb.z);
-            atomicAdd(&cascade_0[s0].beta_count, 1u);
+            if below_cap {
+                atomicAdd(&cascade_0[s0].r, q_rgb.x);
+                atomicAdd(&cascade_0[s0].g, q_rgb.y);
+                atomicAdd(&cascade_0[s0].b, q_rgb.z);
+                atomicAdd(&cascade_0[s0].beta_count, 1u);
+            }
             return;
         }
-        atomicAdd(&cascade_0[s0].beta_count, 0x00010001u);
+        if below_cap {
+            atomicAdd(&cascade_0[s0].beta_count, 0x00010001u);
+        }
     } else if hit_dist <= t0 {
         return;
     }
@@ -61,14 +66,19 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     let p1 = src_lookup_local(1u, g1, lod);
     if p1 != INVALID_IDX {
         let s1 = p1 * 64u + src_dir_index(oct_uv, 1u);
+        let below_cap = (atomicLoad(&cascade_1[s1].beta_count) & 0xffffu) < SRC_MAX_SLOT_SAMPLES;
         if hit_dist <= t1 {
-            atomicAdd(&cascade_1[s1].r, q_rgb.x);
-            atomicAdd(&cascade_1[s1].g, q_rgb.y);
-            atomicAdd(&cascade_1[s1].b, q_rgb.z);
-            atomicAdd(&cascade_1[s1].beta_count, 1u);
+            if below_cap {
+                atomicAdd(&cascade_1[s1].r, q_rgb.x);
+                atomicAdd(&cascade_1[s1].g, q_rgb.y);
+                atomicAdd(&cascade_1[s1].b, q_rgb.z);
+                atomicAdd(&cascade_1[s1].beta_count, 1u);
+            }
             return;
         }
-        atomicAdd(&cascade_1[s1].beta_count, 0x00010001u);
+        if below_cap {
+            atomicAdd(&cascade_1[s1].beta_count, 0x00010001u);
+        }
     } else if hit_dist <= t1 {
         return;
     }
@@ -77,14 +87,19 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     let p2 = src_lookup_local(2u, g2, lod);
     if p2 != INVALID_IDX {
         let s2 = p2 * 256u + src_dir_index(oct_uv, 2u);
+        let below_cap = (atomicLoad(&cascade_2[s2].beta_count) & 0xffffu) < SRC_MAX_SLOT_SAMPLES;
         if hit_dist <= t2 {
-            atomicAdd(&cascade_2[s2].r, q_rgb.x);
-            atomicAdd(&cascade_2[s2].g, q_rgb.y);
-            atomicAdd(&cascade_2[s2].b, q_rgb.z);
-            atomicAdd(&cascade_2[s2].beta_count, 1u);
+            if below_cap {
+                atomicAdd(&cascade_2[s2].r, q_rgb.x);
+                atomicAdd(&cascade_2[s2].g, q_rgb.y);
+                atomicAdd(&cascade_2[s2].b, q_rgb.z);
+                atomicAdd(&cascade_2[s2].beta_count, 1u);
+            }
             return;
         }
-        atomicAdd(&cascade_2[s2].beta_count, 0x00010001u);
+        if below_cap {
+            atomicAdd(&cascade_2[s2].beta_count, 0x00010001u);
+        }
     } else if hit_dist <= t2 {
         return;
     }
@@ -93,10 +108,13 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     let p3 = src_lookup_local(3u, g3, lod);
     if p3 != INVALID_IDX {
         let s3 = p3 * 1024u + src_dir_index(oct_uv, 3u);
-        atomicAdd(&cascade_3[s3].r, q_rgb.x);
-        atomicAdd(&cascade_3[s3].g, q_rgb.y);
-        atomicAdd(&cascade_3[s3].b, q_rgb.z);
-        atomicAdd(&cascade_3[s3].beta_count, 1u);
+        let below_cap = (atomicLoad(&cascade_3[s3].beta_count) & 0xffffu) < SRC_MAX_SLOT_SAMPLES;
+        if below_cap {
+            atomicAdd(&cascade_3[s3].r, q_rgb.x);
+            atomicAdd(&cascade_3[s3].g, q_rgb.y);
+            atomicAdd(&cascade_3[s3].b, q_rgb.z);
+            atomicAdd(&cascade_3[s3].beta_count, 1u);
+        }
     }
 }
 

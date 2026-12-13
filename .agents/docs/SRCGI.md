@@ -1,0 +1,241 @@
+# Split Radiance Cascades GI (SRCGI / RTGI) — Architecture & Invariants
+
+This document explains how **Radiance Cascades (RC)** and **Split Radiance Cascades (SRC)** work, gives a linear pass-by-pass breakdown of Sundown's RTGI pipeline (`renderer.gi.strategy=rtgi`), and defines the invariants that must be preserved when modifying any GI or Surface Cache code.
+
+---
+
+## 1. Owned Files
+
+| Layer | Files |
+| --- | --- |
+| JS Orchestration | `engine/src/renderer/global_illumination/rtgi.js`, `engine/src/renderer/global_illumination/radiance_caches/surface_cache.js` |
+| SRC Shaders | `assets/engine/shaders/gi/src_common.wgsl`, `src_init_c0.wgsl`, `src_init_parent.wgsl`, `src_deposit.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_shade.wgsl` |
+| Wavefront Trace / Shade | `assets/engine/shaders/gi/rtgi_trace.wgsl`, `assets/engine/shaders/gi/rtgi_shade.wgsl` |
+| Surface Cache Shaders | `assets/engine/shaders/gi/surface_cache_common.wgsl`, `surface_cache_prepare.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_debug.wgsl` |
+| Deferred Integration | `engine/src/renderer/strategies/deferred_shading.js`, `engine/src/renderer/pipelines/deferred_lighting_pipeline.js`, `assets/engine/shaders/deferred_lighting.wgsl`, `assets/engine/shaders/lighting_common.wgsl` |
+| Layout & Logic Tests | `tools/tests/renderer_bindings.test.js` |
+
+---
+
+## 2. Fundamentals: Radiance Cascades & Split RC
+
+### The Radiance Cascades Insight (Penumbra Theorem)
+- Light from **nearby** surfaces changes rapidly across space (high **spatial** resolution) but covers a wide solid angle (low **angular** resolution).
+- Light from **distant** surfaces changes slowly across space (low **spatial** resolution) but occupies a narrow solid angle (high **angular** resolution).
+
+Radiance Cascades partition the ray distance $[0, \infty)$ into 4 nested distance intervals ($C_0..C_3$):
+
+| Cascade | Distance Interval | Probe Spacing (LOD 0) | Angular Bins (Octahedral) | Max Probes | Hash Table Size |
+| --- | --- | --- | --- | --- | --- |
+| $C_0$ (finest) | $[0,\; t_0]$ | $0.075\text{ m}$ | $4 \times 4 = 16$ | `65,536` | `262,144` |
+| $C_1$ | $(t_0,\; 4t_0]$ | $0.15\text{ m}$ | $8 \times 8 = 64$ | `16,384` | `65,536` |
+| $C_2$ | $(4t_0,\; 16t_0]$ | $0.30\text{ m}$ | $16 \times 16 = 256$ | `4,096` | `16,384` |
+| $C_3$ (coarsest) | $(16t_0,\; \infty)$ | $0.60\text{ m}$ | $32 \times 32 = 1024$ | `2,048` | `8,192` |
+
+*(where $\Delta s(\text{level}, \text{lod}) = 0.075 \cdot 2^{\text{level} + \text{lod}}$ and $t_0 = 1.13 \cdot \Delta s(0, \text{lod})$.)*
+
+Each step up in cascade level:
+- **Spatial spacing doubles** ($\times 2$ per axis)
+- **Angular bin count quadruples** ($\times 4$ on the 2D octahedral map, i.e. $\times 2$ per axis)
+- **Distance interval quadruples** ($\times 4$)
+
+Each `(probe, direction bin)` stores two quantities:
+- $J_c$: radiance arriving from hits **inside** cascade $c$'s interval.
+- $\beta_c \in [0, 1]$: **transmittance** (visibility) through cascade $c$'s interval — the fraction of rays that passed cleanly through interval $c$ without hitting geometry.
+
+Full-range radiance is reconstructed by **merging coarse-to-fine** ($C_3 \to C_2 \to C_1 \to C_0$):
+$$I_c(\mathbf{p}, \omega) = J_c(\mathbf{p}, \omega) + \beta_c(\mathbf{p}, \omega) \cdot \text{Trilinear}(I_{c+1})(\mathbf{p}, \omega)$$
+
+A ray hitting a nearby wall in $C_0$ drives $\beta_0 \to 0$ (blocking distant light cleanly with accurate contact occlusion); an unobstructed ray drives $\beta_0 \to 1$ (pulling sharp, high-angular-resolution distant illumination from $C_1..C_3$).
+
+### What Makes It **Split** Radiance Cascades (SRC)
+Classic RC traces rays from every probe for every direction bin. **Split RC** inverts the work:
+1. Trace only **1 full-length ray per visible screen pixel** (1 spp).
+2. **Split** each pixel's ray across $C_0..C_3$ based on its `hit_distance`:
+   - Every cascade whose interval the ray passes completely through receives a pass-through vote (increasing $\beta_c$).
+   - The single cascade whose interval contains the hit receives the ray's shaded radiance (and a hit vote with $\beta = 0$).
+3. Pixels falling inside the same probe pool their rays via atomics, naturally populating the cascade hierarchy without tracing unused empty-space probes.
+4. Merge $C_3 \to C_2 \to C_1 \to C_0$, convolve $C_0$ into an octahedral irradiance atlas, and shade the screen directly—**with no temporal screen-space denoiser needed**.
+
+---
+
+## 3. Linear Frame Pipeline Breakdown (Stages 0–7)
+
+In `deferred_shading.js`, `this.gi.add_passes(...)` calls `RTGI.add_passes(...)` in `rtgi.js`. Every frame executes the following stages in strict order.
+
+### Stage 0: Per-Frame Resources & Clear (`rtgi_src_clear`)
+`rtgi.js` owns persistent GPU resources for SRC:
+- `rtgi_src_hashmaps`: 4 concatenated open-addressing hash tables (`352,256` entries × 8 B = 2.82 MB; $4\times$ probe capacity, linear probing up to `SRC_HASH_PROBES = 32`).
+- `rtgi_src_probes`: dense array of `SrcProbe(grid: vec3<i32>, lod: u32)` (`88,064` max probes × 16 B = 1.41 MB).
+- `rtgi_src_counter_0..3`: 48-byte (`12 u32`) buffers holding `probe_count` plus two indirect dispatch structs:
+  - `THREAD_DISPATCH_OFFSET = 16`: `(thread_dispatch_x, 1, 1)` for 64-thread workgroups.
+  - `PROBE_DISPATCH_OFFSET = 32`: `(probe_dispatch_x, 1, 1)` for 1-workgroup-per-probe dispatches.
+- `rtgi_src_cascade_0..3`: `vec4` slot buffers (~16 MB each for $C_0..C_2$, ~32 MB for $C_3$).
+- `rtgi_src_irradiance_atlas`: `2048 × 2048` `rgba16float` texture holding $256 \times 256 = 65,536$ probe tiles of $8 \times 8$ texels (exact 1:1 match with `SRC_MAX_PROBES_0`).
+
+`rtgi_src_clear` zeroes `hashmaps`, `probes`, and `cascades[0..3]`, and resets `counters[0..3]` to `[0,0,0,0, 0,1,1,0, 0,1,1,0]` (safe zero-workgroup indirect dispatches when empty) and `stages[0..3]`. SRC state is rebuilt fresh every frame.
+
+---
+
+### Stage 1: Sparse Probe Hierarchy Allocation
+Probes are allocated **only where visible geometry exists**, organized in camera-centered LOD shells.
+
+1. **`rtgi_src_init_c0` (`src_init_c0.wgsl`, full-res `8×8`):**
+   - Skips sky/invalid pixels (`depth >= 1.0` or invalid normal).
+   - Computes the geometric triangle normal (`src_geometric_normal`) from closest depth neighbors (falling back to `shading_normal` on sky silhouettes) so normal maps do not destabilize probe cells or ray directions.
+   - Reconstructs corrected world position (`visibility_reconstruct_corrected_position`).
+   - Selects camera-distance LOD (`src_select_lod`) using **Chebyshev distance** (`max(|dx|, |dy|, |dz|)`) so LOD shells are axis-aligned cubes matching the cubic probe grid (`LOD 0` $< 6\text{ m}$, doubling per LOD up to `SRC_MAX_LOD = 15`), with a smooth linear `blend` over the outer 10% (`0.9..1.0`) of each shell.
+   - Projects the unjittered pixel ray onto the receiver's geometric plane (`src_unjittered_position`) so TAA jitter does not shift probe cells or ray hashes.
+   - Inserts `floor(stable_pos / ds0)` at `lod.base` (and `lod.base + 1` when `lod.blend > 0`) into $C_0$'s hashmap via `atomicCompareExchangeWeak`, appending a `SrcProbe` and updating `counter_0`'s indirect dispatch counts.
+2. **`rtgi_src_init_parent_0..2` (`src_init_parent.wgsl`, indirect via `THREAD_DISPATCH_OFFSET`):**
+   - Three passes ($C_0 \to C_1 \to C_2 \to C_3$). Each allocated probe at `level` shifts `p.grid >> 1` and inserts its parent at `(level + 1, p.lod)`.
+
+---
+
+### Stage 2: 1spp Per-Pixel Wavefront Ray Tracing & Shading
+Visible pixels are processed in bounded wavefront batches of `RTGI_PIXEL_BATCH_SIZE = 524,288` (`SurfaceCacheTraceBatch` in `surface_cache.js`, `cache_mode = 0`) reusing a single `rtgi_ray_work` buffer (`32 B/ray`).
+
+1. **`rtgi_pixels_*_trace` (`rtgi_trace.wgsl`, `cache_mode = 0`):**
+   - Reconstructs identical `normal`, `lod`, `ds0`, and `stable_pos` as `src_init_c0`.
+   - Generates a **world-locked deterministic ray direction** (`src_world_ray_index` + `src_r2` + `src_decode_sphere`): projects `stable_pos` onto its dominant tri-planar axis quantized to `ds0 / 32`, computes a 2D Morton index + hashed depth layer, feeds it into the fixed-point **R2 low-discrepancy sequence** (Roberts 2018), maps uniformly onto the sphere, and flips into the outward geometric hemisphere. Because directions are locked to world space (not screen pixels or frame index), rays stay stationary under camera motion while Morton ordering gives every $2^k \times 2^k$ surface patch well-stratified hemisphere coverage.
+   - Traces `trace_ray_closest` through TLAS/BLAS.
+   - On miss: stores `MAX_HIT_DISTANCE` (`65504.0`) so sky misses always traverse past $t_2$ into $C_3$ at every LOD `0..15`.
+   - On backface (`tri_indices.w == 0`): tags `RTGI_BACKFACE` (acts as an opaque black blocker at `hit.t_hit`, never leaks sky).
+   - On front-face hit: computes the world-space hit triangle normal from `vertex_buffer` + `compact_transforms`, picks 1 light from `dense_lights_buffer`, culls back-facing lights (`dot(hit_normal, light_dir) <= 0`), and traces an any-hit shadow ray biased along `hit_normal * max(RTGI_RAY_BIAS, hit.t_hit * 0.001)`.
+2. **`rtgi_pixels_*_shade` (`rtgi_shade.wgsl`, `cache_mode = 0`):**
+   - On miss: evaluates skybox or procedural sky (`evaluate_sky`).
+   - On front-face hit (`rtgi_shade_hit`): interpolates hit position, normal, UV; samples bindless albedo, metallic, emission; evaluates direct lighting for the visible light (`* f32(count) / PI`); queries **`surface_cache_lookup(hit_pos, hit_normal)`** to inject **bounce 2+** indirect irradiance; computes `albedo * emission + diffuse * incident`.
+   - Temporarily writes `vec4(radiance.rgb, hit_distance)` to `frame.output` (`rtgi_indirect_diffuse`) — or `hit_distance = -1.0` for inactive/sky pixels — and stores hit `(position, normal, radiance)` back into `ray_work`.
+3. **`rtgi_pixels_*_feedback` (`surface_cache_feedback.wgsl`, `cache_mode = 0`):**
+   - Allocates or refreshes a persistent 64-byte cell (`0.5 m` voxel + 6-way normal bin) in `surface_cache_cells` (`262,144` cells, 4-probe linear probing, lock-bit CAS) for every hit, stamping `lease = params.frame`.
+
+---
+
+### Stage 3: Recurrent Surface Cache Update (Multi-Bounce GI)
+Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one `SurfaceCacheTraceBatch` with `cache_mode = 1`.
+
+- Updates `1/4` of the 262,144 cells per frame (`UPDATE_SLICES = 4`, interleaved by `params.frame % 4`).
+- **4 passes:**
+  1. `surface_cache_prepare` (`surface_cache_prepare.wgsl`): stages live cells (`age <= 48` frames) from the current slice into `ray_work`.
+  2. `surface_cache_update_trace` (`rtgi_trace.wgsl`, `cache_mode = 1`): traces 1 cosine-weighted hemisphere ray + 1 normal-biased shadow ray per live cell.
+  3. `surface_cache_update_shade` (`rtgi_shade.wgsl`, `cache_mode = 1`): shades the hit using direct light + `surface_cache_lookup` (reading the previous frame's cache, accumulating bounces recursively). Never writes to `diffuse_output`.
+  4. `surface_cache_update_feedback` (`surface_cache_feedback.wgsl`, `cache_mode = 1`): updates each source cell's running mean (`history_limit = 16`, clamped at `64.0`) and allocates newly hit secondary surfaces **inheriting the source cell's `lease`** so off-screen chains expire cleanly after 48 frames.
+
+---
+
+### Stage 4: Ray Splitting / Deposition (`rtgi_src_deposit`)
+`src_deposit.wgsl` runs at full resolution (`8×8`), reading `(radiance.rgb, hit_distance)` from temporary `frame.output`:
+
+1. Skips pixels with `ray.w < 0.0`.
+2. Recomputes identical `stable_pos`, `lod`, and `oct_uv = encode_octahedral_normalized(src_world_ray_dir(...))`.
+3. Quantizes `clamp(ray.rgb, 0, 255) * SRC_RADIANCE_SCALE` (`1024.0`) to `vec3<u32>`.
+4. Walks $C_0 \to C_1 \to C_2 \to C_3$ (for `lod.base`, and `lod.base + 1` if `lod.blend > 0`), mapping `oct_uv` to a **2D Morton-ordered direction bin** (`src_dir_index`):
+   - If `hit_dist <= t_level`: atomically adds `q_rgb` to `(r, g, b)` and `+1` to `beta_count` (lower 16 bits = total count), then stops.
+   - If `hit_dist > t_level`: atomically adds `0x00010001` to `beta_count` (`+1` pass-through in upper 16 bits, `+1` total in lower 16 bits) and continues up to `level + 1` (`grid >> 1`).
+   - All atomic slot updates are guarded by `(atomicLoad(&slot.beta_count) & 0xffffu) < SRC_MAX_SLOT_SAMPLES` (`2048u`) to prevent 32-bit RGB or 16-bit count overflow on close-up surfaces while still allowing pass-through rays to reach coarser cascades.
+
+---
+
+### Stage 5: Coarse-to-Fine Cascade Merging (`rtgi_src_merge_3`, `2`, `1`)
+`src_merge.wgsl` runs for `level = 3`, then `2`, then `1`, dispatched indirectly with **1 workgroup of 64 threads per allocated probe** (`PROBE_DISPATCH_OFFSET`):
+
+1. **Trilinear parent lookup (lanes 0–7, `level < 3`):** maps child cell center into parent dual grid `u = vec3(p.grid) * 0.5 - 0.25`, looks up all 8 surrounding `level + 1` probes into workgroup memory (`shared_neighbor[8]`, `shared_weight[8]`).
+2. **Merge in 64-direction chunks:** unpacks `count`, `j_rad = rgb / (count * 1024)`, and `beta = (beta_count >> 16) / count`. For `level < 3 && beta > 0`, trilinearly gathers `cascade_upper[nidx * upper_stride + d]` and computes `merged = j_rad + beta * (upper_rad / upper_w)` (marking unresolved if `upper_w == 0 && beta > 0.5`).
+3. **In-place 4:1 Morton angular collapse (lanes 0–15):** because direction bins are Morton-ordered, 4 consecutive lanes `[4k..4k+3]` are the exact $2\times 2$ octahedral sub-directions of bin `k` at `level - 1`. Lanes `0..15` average each valid group of 4 and write `vec4<f32>(avg, 1.0)` **in-place** to `probe_base + (base_d >> 2) + lane` (always strictly behind read cursor `base_d`), cutting the next level's memory reads by $4\times$.
+
+---
+
+### Stage 6: Base Cascade Merge & Irradiance Atlas Baking (`rtgi_src_merge_c0`)
+`src_merge_c0.wgsl` runs indirectly with **1 workgroup of 64 threads per $C_0$ probe**:
+
+1. **Merge $C_0$ with $C_1$ (lanes 0–15):** computes $I_0 = J_0 + \beta_0 \cdot \text{Trilinear}(I_1)$ into `shared_i0[16]`, precomputing the 16 octahedral unit vectors and solid-angle Jacobians (`src_oct_solid_angle`).
+2. **Hemisphere gap filling:** lane 0 computes the ray-count-weighted average observed direction (`shared_hemisphere`); unobserved bins (`count == 0`) in that forward hemisphere borrow valid radiance from $C_1$.
+3. **Confidence ramp:** `confidence = smoothstep(0.0, 24.0, total_rays)`.
+4. **Cosine-weighted irradiance convolution (lanes 0–35):** integrates the 16 merged directions weighted by `max(dot(n_oct, dir), 0) * solid_angle` into a $6\times 6$ octahedral grid (`oct_uv = (ix + 0.5) / 6.0`), storing premultiplied `vec4((sum / w_sum) * confidence, confidence)` (in $E / \pi$ units).
+5. **Octahedral border padding (all 64 lanes):** copies the $6\times 6$ interior into an $8\times 8$ tile with mirrored edge borders (`5 - s` on the same edge) and diagonally opposite corner wrapping, then writes to `(probe_idx % 256, probe_idx / 256)` in `irradiance_atlas`.
+
+---
+
+### Stage 7: Final Full-Resolution Diffuse GI Shading (`rtgi_src_shade`)
+`src_shade.wgsl` runs at full resolution (`8×8`) and overwrites `frame.output` (`rtgi_indirect_diffuse`) with the final diffuse GI:
+
+1. Encodes the pixel's **shading normal** (including normal maps) into `oct_local = 1.0 + encode_octahedral_normalized(normal) * 6.0`.
+2. Samples `src_sample_lod` at `lod.base` (and blends with `lod.base + 1` when `lod.blend > 0`):
+   - Evaluates the 8 surrounding $C_0$ probes around `position / ds0 - 0.5` with hardware bilinear atlas filtering.
+   - Weights each probe by `trilinear * front^2`, where `front = max(0.05, saturate(dot(probe_pos - pos, geom_normal) / (ds0 * 1.2) + 0.6))` rejects probes behind the surface to prevent wall light leaks.
+   - Normalizes by `sum(w * s.w)` so low-confidence probes smoothly yield to well-sampled neighbors.
+3. Multiplies by `(1.0 - metallic)` and writes to `rtgi_indirect_diffuse`.
+4. Downstream in `deferred_lighting.wgsl`, `GI_INCLUDES_AO` is set when RTGI is active: `calculate_indirect_brdf` multiplies `albedo * irradiance` by material micro-AO (`tex_smra.a`) rather than screen-space `ao` (avoiding double-darkening crevices already occluded by $C_0$), while keeping full `ao` for specular occlusion.
+
+---
+
+## 4. Visual Dataflow
+
+```text
+G-Buffer (Depth, Normal, Motion)
+   │
+   ├─► [0] rtgi_src_clear
+   │         Clears hashmaps, probes, cascades[0..3]; resets indirect counters & stage params
+   │
+   ├─► [1] src_init_c0 ─► src_init_parent (0→1→2)
+   │         Allocates sparse 4-level LOD probe hashmaps + indirect dispatch counters
+   │
+   ├─► [2] Pixel Wavefront Batches (524k pixels/batch, 1spp, cache_mode=0):
+   │         rtgi_trace (world-locked Morton-R2 dir + BVH + normal-biased 1-light shadow)
+   │           └─► rtgi_shade (direct + surface_cache_lookup ─► temp frame.output = (rgb, hit_dist))
+   │                 └─► surface_cache_feedback (allocates/refreshes hit cells in 262k cache)
+   │
+   ├─► [3] Surface Cache Slice Update (1/4 of 262k cells/frame, multi-bounce, cache_mode=1):
+   │         surface_cache_prepare ─► rtgi_trace ─► rtgi_shade ─► surface_cache_feedback
+   │
+   ├─► [4] src_deposit
+   │         Reads temp frame.output, splits each ray across C0..C3 by hit_dist (capped atomics)
+   │
+   ├─► [5] src_merge (C3 → C2 → C1, indirect 1 wg/probe)
+   │         Trilinear upper merge (J + beta * I_upper) + in-place 4:1 Morton angular collapse
+   │
+   ├─► [6] src_merge_c0 (indirect 1 wg/probe)
+   │         Merges C0 + C1, fills hemisphere gaps, convolves 16 dirs → 6×6 oct + 8×8 padded tile
+   │
+   └─► [7] src_shade
+             Trilinear + front-facing weighted atlas gather (with LOD blend) ─► final rtgi_indirect_diffuse
+```
+
+---
+
+## 5. Non-Negotiable Invariants
+
+### 5.1 Buffer Sizes, Offsets & Struct Layouts
+1. **JS $\leftrightarrow$ WGSL constant lockstep:** `rtgi.js` (`HASH_WORDS`, `PROBE_WORDS`, `CASCADE_SLOTS`, `COUNTER_WORDS`, `CASCADE_DIRS`) must match `src_common.wgsl` (`SRC_MAX_PROBES_0..3`, `SRC_PROBE_OFFSET_0..3`, `SRC_HASH_SIZE_0..3`, `SRC_HASH_OFFSET_0..3`) identically. Hash table sizes must remain powers of two (`& (size - 1u)`).
+2. **Indirect dispatch offsets:** `SrcCounter` / `SrcCounterAtomic` is 48 bytes (`12 u32`). `THREAD_DISPATCH_OFFSET = 16` and `PROBE_DISPATCH_OFFSET = 32`. `counter_init_data` must keep `y = 1, z = 1` with `x = 0`.
+3. **Atlas capacity lockstep:** `2048 × 2048` atlas with `8 × 8` tiles (`SRC_ATLAS_COLS = 256`) holds `65,536 == SRC_MAX_PROBES_0` probes. Any change to `SRC_MAX_PROBES_0` requires updating atlas dimensions and constants together.
+4. **Surface Cache dual-view parity:** `SurfaceCacheCell` and `SurfaceCacheWritableCell` in `surface_cache_common.wgsl` must remain byte-for-byte identical (64 B), and `RTGIRayWork` must remain 32 B (verified in `tools/tests/renderer_bindings.test.js`).
+5. **No per-frame JS allocations:** Reuse persistent pass descriptors, typed arrays, and `SurfaceCacheTraceBatch` instances inside `RTGI` and `SurfaceRadianceCache`.
+
+### 5.2 Resource Aliasing & Pass Contracts
+1. **`frame.output` (`rtgi_indirect_diffuse`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, hit_distance)`, read by `rtgi_src_deposit`, then overwritten by `rtgi_src_shade` with final `(diffuse.rgb, 1.0)`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
+2. **No atlas clear required:** `irradiance_atlas` is not cleared because `hashmaps` is cleared every frame and `src_merge_c0` writes all 64 texels of every allocated $C_0$ probe. Never index `irradiance_atlas` without a valid lookup in the current frame's `hashmaps`.
+3. **Dummy upper binding on $C_3$:** `rtgi_src_merge_3` binds `cascades[0]` as `cascade_upper`; `src_merge.wgsl` must guard all `cascade_upper` reads with `if level < 3u`.
+4. **Hashmap overflow safety:** When `probe_count >= max_probes`, `hashmaps[slot].probe_index` must stay `0u` and indirect dispatch counters must not advance. All consumers clamp `min(counter.probe_count, src_max_probes(level))` and require `entry.probe_index != 0u`.
+
+### 5.3 Spatial, Angular & Radiometric Contracts
+1. **Cross-pass determinism:** `src_init_c0`, `rtgi_trace` (`cache_mode == 0`), and `src_deposit` must compute identical `src_geometric_normal`, corrected world position, `src_select_lod`, `src_unjittered_position`, and `src_world_ray_dir`.
+2. **Unjittered NDC sign contract:** `src_unjittered_position` assumes right-handed perspective projection (`P[2][3] == -1`) matching `apply_projection_jitter` in `engine/src/core/shared_data.js` (`jitter_ndc = -vec2(P[2][0], P[2][1])`).
+3. **Morton ordering & in-place 4:1 collapse:** `src_dir_index`, `src_c0_oct_uv`, `src_merge.wgsl`, and `src_merge_c0.wgsl` depend on 2D Morton bin ordering so `[4k..4k+3]` at level $L+1$ map to bin `k` at level $L$ and can be collapsed in-place behind the read cursor.
+4. **Sky miss distance:** Primary ray misses must record `MAX_HIT_DISTANCE` (`65504.0`) so sky radiance passes through $C_0..C_2$ into $C_3$ across all LODs `0..15` ($t_2(\text{LOD } 15) = 44,433.4 < 65,504.0$).
+5. **Fixed-point atomic headroom:** With `SRC_RADIANCE_SCALE = 1024.0`, `ray.rgb` clamped to `255.0`, and `SRC_MAX_SLOT_SAMPLES = 2048u`, a slot stays well below both 32-bit RGB wrap (`16,448` max-HDR samples) and 16-bit `beta_count` wrap (`65,535` samples). Pass-through rays must still continue to coarser cascades even when a finer slot reaches the cap.
+6. **Octahedral UV & border alignment:** Interior $6\times 6$ texels occupy `1..6` in each $8\times 8$ tile (centers `1.5..6.5`); `src_shade.wgsl` samples `1.0 + oct(normal) * 6.0`. Edge borders mirror on the same edge (`5 - s`), and corners wrap to the diagonally opposite interior corner.
+7. **Radiometric units ($E / \pi$):** Both `SurfaceRadianceCache` and `irradiance_atlas` store **irradiance divided by $\pi$** ($E / \pi$). `rtgi_shade_hit` multiplies by `diffuse = albedo * (1 - metallic)`; `src_shade` outputs `(1 - metallic) * (E / pi)`; `deferred_lighting.wgsl` multiplies by `albedo * material_ao` (`GI_INCLUDES_AO`).
+8. **Lock-free Surface Cache safety:** `surface_cache_prepare` only queues live cells; `surface_cache_allocate` only evicts expired cells (`!live`), verifies `all(cells[index].key == key)` on refresh, and only atomically updates `lease` on live cells. Secondary rays inherit their source cell's `lease` (strictly in `[1, 0x7fffffff]`).
+
+---
+
+## 6. Agent Verification Checklist
+
+After modifying any file listed in Section 1:
+1. Run `npm run format:wgsl -- <changed-gi-wgsl-files>` on modified GI WGSL files.
+2. Run `node tools/shader_preprocessor.js` to verify all shader variants preprocess and reflect cleanly.
+3. Run `node --test tools/tests/renderer_bindings.test.js` (and `npm run test:smoke`) to verify struct layouts, bindings, and slice/lease logic.
+4. Inspect both debug views when testing visually:
+   - `gi_diffuse` — verify cascade continuity, LOD transitions (6 m / 12 m shells), close-up wall stability, and contact occlusion.
+   - `gi_surface_cache` — verify multi-bounce cache allocation, plane-gap behavior, and lease expiration.

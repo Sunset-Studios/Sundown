@@ -10,6 +10,7 @@ const deferred_lighting_shader_setup = {
       path: "deferred_lighting.wgsl",
       defines: {
         GI_ENABLED: false,
+        GI_INCLUDES_AO: false,
         SHADOWS_ENABLED: false,
         AO_ENABLED: false,
       },
@@ -18,6 +19,7 @@ const deferred_lighting_shader_setup = {
       path: "deferred_lighting.wgsl",
       defines: {
         GI_ENABLED: false,
+        GI_INCLUDES_AO: false,
         SHADOWS_ENABLED: false,
         AO_ENABLED: false,
       },
@@ -38,7 +40,9 @@ const post_lighting_image_config = {
 export class DeferredLightingPipeline {
   output_image_config = post_lighting_image_config;
   gi_lighting_enabled = false;
+  gi_lighting_includes_ao = false;
   previous_gi_lighting_enabled = null;
+  previous_gi_lighting_includes_ao = null;
 
   add_pass(
     render_graph,
@@ -54,6 +58,7 @@ export class DeferredLightingPipeline {
       main_depth_image,
       dense_lights,
       gi_enabled,
+      gi_includes_ao = false,
       gi_direct_texture,
       gi_diffuse_texture,
       gi_specular_texture,
@@ -70,13 +75,19 @@ export class DeferredLightingPipeline {
     this._update_gi_lighting_state(
       render_graph,
       gi_enabled,
+      gi_includes_ao,
       gi_direct_texture,
       gi_diffuse_texture,
       gi_specular_texture
     );
 
     deferred_lighting_shader_setup.force_recreate = force_recreate;
-    this._set_shader_features(this.gi_lighting_enabled, shadows_enabled, ao_enabled);
+    this._set_shader_features(
+      this.gi_lighting_enabled,
+      this.gi_lighting_includes_ao,
+      shadows_enabled,
+      ao_enabled
+    );
 
     const lighting_inputs = [
       skybox_image,
@@ -92,12 +103,7 @@ export class DeferredLightingPipeline {
       lighting_inputs.push(gi_direct_texture, gi_diffuse_texture, gi_specular_texture);
     }
     if (shadows_enabled) {
-      lighting_inputs.push(
-        shadow_atlas,
-        shadow_page_table,
-        shadow_page_offset,
-        shadow_settings
-      );
+      lighting_inputs.push(shadow_atlas, shadow_page_table, shadow_page_offset, shadow_settings);
     }
     if (ao_enabled) {
       lighting_inputs.push(ao_texture, bent_normal_texture);
@@ -130,6 +136,7 @@ export class DeferredLightingPipeline {
   _update_gi_lighting_state(
     render_graph,
     gi_enabled,
+    gi_includes_ao,
     gi_direct_texture,
     gi_diffuse_texture,
     gi_specular_texture
@@ -139,22 +146,31 @@ export class DeferredLightingPipeline {
       gi_direct_texture != null &&
       gi_diffuse_texture != null &&
       gi_specular_texture != null;
+    this.gi_lighting_includes_ao = this.gi_lighting_enabled && gi_includes_ao;
 
     if (
-      this.previous_gi_lighting_enabled != null &&
-      this.previous_gi_lighting_enabled !== this.gi_lighting_enabled
+      (this.previous_gi_lighting_enabled != null &&
+        this.previous_gi_lighting_enabled !== this.gi_lighting_enabled) ||
+      (this.previous_gi_lighting_includes_ao != null &&
+        this.previous_gi_lighting_includes_ao !== this.gi_lighting_includes_ao)
     ) {
       render_graph.recreate_pipeline_states();
     }
     this.previous_gi_lighting_enabled = this.gi_lighting_enabled;
+    this.previous_gi_lighting_includes_ao = this.gi_lighting_includes_ao;
   }
 
-  _set_shader_features(gi_enabled, shadows_enabled, ao_enabled) {
+  _set_shader_features(gi_enabled, gi_includes_ao, shadows_enabled, ao_enabled) {
     deferred_lighting_shader_setup.pipeline_shaders.vertex.defines.GI_ENABLED = gi_enabled;
-    deferred_lighting_shader_setup.pipeline_shaders.vertex.defines.SHADOWS_ENABLED = shadows_enabled;
+    deferred_lighting_shader_setup.pipeline_shaders.vertex.defines.GI_INCLUDES_AO = gi_includes_ao;
+    deferred_lighting_shader_setup.pipeline_shaders.vertex.defines.SHADOWS_ENABLED =
+      shadows_enabled;
     deferred_lighting_shader_setup.pipeline_shaders.vertex.defines.AO_ENABLED = ao_enabled;
     deferred_lighting_shader_setup.pipeline_shaders.fragment.defines.GI_ENABLED = gi_enabled;
-    deferred_lighting_shader_setup.pipeline_shaders.fragment.defines.SHADOWS_ENABLED = shadows_enabled;
+    deferred_lighting_shader_setup.pipeline_shaders.fragment.defines.GI_INCLUDES_AO =
+      gi_includes_ao;
+    deferred_lighting_shader_setup.pipeline_shaders.fragment.defines.SHADOWS_ENABLED =
+      shadows_enabled;
     deferred_lighting_shader_setup.pipeline_shaders.fragment.defines.AO_ENABLED = ao_enabled;
   }
 }

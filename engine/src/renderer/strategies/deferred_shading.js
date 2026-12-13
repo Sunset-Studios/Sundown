@@ -39,10 +39,7 @@ import {
 } from "../renderer_types.js";
 import { BVH } from "../../acceleration/bvh.js";
 import { MeshBLAS } from "../../acceleration/mesh_blas.js";
-import {
-  SceneVoxelizer,
-  SCENE_VOXEL_GRID_RESOLUTION,
-} from "../../acceleration/scene_voxelizer.js";
+import { SceneVoxelizer, SCENE_VOXEL_GRID_RESOLUTION } from "../../acceleration/scene_voxelizer.js";
 import { profile_scope } from "../../utility/performance.js";
 import { floor_to_multiple } from "../../utility/math.js";
 import {
@@ -876,6 +873,7 @@ export class DeferredShadingStrategy {
         main_depth_image,
         dense_lights,
         gi_enabled,
+        gi_includes_ao: gi_strategy_type === GIStrategyType.RTGI,
         gi_direct_texture: this.gi.final_gi_texture_direct,
         gi_diffuse_texture: this.gi.final_gi_texture_indirect_diffuse,
         gi_specular_texture,
@@ -895,7 +893,10 @@ export class DeferredShadingStrategy {
       // │    (displayed via debug overlay, doesn't affect main rendering pipeline)  │
       // └─────────────────────────────────────────────────────────────────────────────┘
       if (__DEV__) {
-        if (debug_view === DebugDrawType.GI_SurfaceCache || debug_view === DebugDrawType.GI_Probes) {
+        if (
+          debug_view === DebugDrawType.GI_SurfaceCache ||
+          debug_view === DebugDrawType.GI_Probes
+        ) {
           this.gi.add_debug_passes(
             render_graph,
             image_extent.width,
@@ -907,7 +908,7 @@ export class DeferredShadingStrategy {
             this.force_recreate
           );
         }
-  
+
         if (debug_view === DebugDrawType.SVLM_Probes) {
           // Probe debug is generated after lighting so it can composite analytic
           // probe spheres over the final scene color without touching GI shading.
@@ -920,7 +921,7 @@ export class DeferredShadingStrategy {
             this.force_recreate
           );
         }
-  
+
         if (debug_view === DebugDrawType.SceneVoxelization) {
           scene_voxelizer_debug_image = this.scene_voxelizer.add_debug_passes(render_graph, {
             width: image_extent.width,
@@ -1054,7 +1055,7 @@ export class DeferredShadingStrategy {
             outputs: [rg_output_image],
             shader_setup: fullscreen_shader_setup,
           },
-        (graph, frame_data) => {
+          (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
             draw_quad(pass);
           }
@@ -1094,7 +1095,7 @@ export class DeferredShadingStrategy {
             outputs: [entity_flags],
             shader_setup: clear_dirty_flags_shader_setup,
           },
-        (graph, frame_data) => {
+          (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
             pass.dispatch(Math.ceil(EntityManager.get_max_rows() / 128), 1, 1);
           }

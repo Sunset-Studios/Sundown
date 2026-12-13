@@ -25,7 +25,7 @@ fn rtgi_ray(origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> Ray {
     return Ray(vec4<f32>(origin, 0.0001), vec4<f32>(direction, distance), vec4<f32>(inverse, 0.0));
 }
 
-fn rtgi_visible_light(position: vec3<f32>, light_sample: f32) -> u32 {
+fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, hit_bias: f32, light_sample: f32) -> u32 {
     let count = min(dense_lights_buffer.header.light_count, arrayLength(&dense_lights_buffer.lights));
     if count == 0u {
         return INVALID_IDX;
@@ -37,15 +37,18 @@ fn rtgi_visible_light(position: vec3<f32>, light_sample: f32) -> u32 {
     }
 
     let direction = get_light_dir(light, position);
+    if dot(hit_normal, direction) <= 0.0 {
+        return INVALID_IDX;
+    }
     let distance = select(
-        length(light.position.xyz - position) - RTGI_RAY_BIAS,
+        length(light.position.xyz - position) - hit_bias,
         params.max_ray_length,
         light.light_type == 0.0
     );
-    if !(distance > RTGI_RAY_BIAS) {
+    if !(distance > hit_bias) {
         return INVALID_IDX;
     }
-    var shadow_ray = rtgi_ray(position + direction * RTGI_RAY_BIAS, direction, distance * 0.9999);
+    var shadow_ray = rtgi_ray(position + hit_normal * hit_bias, direction, distance * 0.9999);
     return select(index, INVALID_IDX, trace_ray_any(&shadow_ray));
 }
 
@@ -124,7 +127,7 @@ fn cs(
     var ray = rtgi_ray(origin, direction, params.max_ray_length);
     let hit = trace_ray_closest(&ray);
     if batch.cache_mode == 0u {
-        lease = bitcast<u32>(select(hit.t_hit, params.max_ray_length, hit.has_hit == 0u));
+        lease = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
     }
     if hit.has_hit == 0u {
         ray_work[local_index] = RTGIRayWork(
@@ -134,13 +137,19 @@ fn cs(
         return;
     }
 
-    // A backface is still an opaque blocker, not an environment miss.
     if hit.tri_indices.w == 0u {
         ray_work[local_index] = RTGIRayWork(vec4<u32>(RTGI_BACKFACE), vec4<u32>(0u, 0u, 0u, lease));
         return;
     }
     let entity = entity_index_lookup[hit.prim_store];
-    let light = rtgi_visible_light(origin + direction * hit.t_hit, light_sample);
+    let v0 = decode_vertex(vertex_buffer[hit.tri_indices.x]).position.xyz;
+    let v1 = decode_vertex(vertex_buffer[hit.tri_indices.y]).position.xyz;
+    let v2 = decode_vertex(vertex_buffer[hit.tri_indices.z]).position.xyz;
+    let hit_normal = safe_normalize(
+        transform_local_direction_from_instance(compact_transforms[entity], cross(v1 - v0, v2 - v0))
+    );
+    let hit_bias = max(RTGI_RAY_BIAS, hit.t_hit * 0.001);
+    let light = rtgi_visible_light(origin + direction * hit.t_hit, hit_normal, hit_bias, light_sample);
     ray_work[local_index] = RTGIRayWork(
         vec4<u32>(entity, hit.tri_indices.xyz),
         vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), light, lease)

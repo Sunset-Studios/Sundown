@@ -111,12 +111,19 @@ struct FragmentOutput {
     var reflectance = tex_smra.r;
     var roughness = tex_smra.g;
     var metallic = tex_smra.b;
-    var ao = tex_smra.a;
+    let material_ao = tex_smra.a;
+    var ao = material_ao;
 
 #if AO_ENABLED
     ao = textureSample(ao_texture, non_filtering_sampler, uv).r;
     //let bent_normal = textureSample(bent_normal_texture, non_filtering_sampler, uv).xyz;
     //normalized_normal = normalize(bent_normal);
+#endif
+
+#if GI_INCLUDES_AO
+    let diffuse_ao = material_ao;
+#else
+    let diffuse_ao = ao;
 #endif
 
     let view_index = u32(frame_info.view_index);
@@ -191,6 +198,7 @@ struct FragmentOutput {
         roughness,
         metallic,
         reflectance,
+        diffuse_ao,
         ao,
         gi_indirect_diffuse,
         vec3<f32>(0.01, 0.01, 0.01),

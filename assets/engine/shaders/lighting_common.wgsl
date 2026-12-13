@@ -408,6 +408,7 @@ fn calculate_indirect_brdf(
     roughness: f32,
     metallic: f32,
     reflectance: f32,
+    diffuse_ao: f32,
     ao: f32,
     irradiance: vec3<f32>,
     prefiltered_color: vec3<f32>,
@@ -422,7 +423,7 @@ fn calculate_indirect_brdf(
 
     // ---- Indirect Lighting ----
     // Indirect lighting from irradiance cache texture (screen probes / skybox)
-    var indirect_contribution = albedo * irradiance * ao;
+    var indirect_contribution = albedo * irradiance * diffuse_ao;
 
     // Specular: prefiltered env map, split-sum approximation, modulated by specular occlusion
     let specular_ao = compute_specular_occlusion(ao, n_dot_v, roughness);
@@ -470,6 +471,7 @@ fn calculate_brdf(
         roughness,
         metallic,
         reflectance,
+        ao,
         ao,
         irradiance,
         prefiltered_color,

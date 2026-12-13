@@ -25,8 +25,9 @@ const SRC_BASE_SPACING: f32 = 0.075;
 const SRC_LOD0_DIST: f32 = 6.0;
 const SRC_T0_RATIO: f32 = 1.13;
 const SRC_MAX_LOD: u32 = 15u;
-const SRC_RADIANCE_SCALE: f32 = 2048.0;
-const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / 2048.0;
+const SRC_RADIANCE_SCALE: f32 = 1024.0;
+const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / 1024.0;
+const SRC_MAX_SLOT_SAMPLES: u32 = 2048u;
 const SRC_ATLAS_COLS: u32 = 256u;
 const SRC_ATLAS_WIDTH: f32 = 2048.0;
 const SRC_ATLAS_HEIGHT: f32 = 2048.0;
@@ -255,15 +256,20 @@ fn src_geometric_normal(
     let dd = textureLoad(depth_tex, vec2<i32>(pixel.x, py_d), 0).r;
     let use_l = abs(dl - depth) < abs(dr - depth);
     let use_u = abs(du - depth) < abs(dd - depth);
+    let dh = select(dr, dl, use_l);
+    let dv = select(dd, du, use_u);
+    if dh >= 1.0 || dv >= 1.0 {
+        return shading_normal;
+    }
     let p_c = reconstruct_world_position(coord_to_uv(pixel, size), depth, view_idx);
     let p_h = reconstruct_world_position(
         coord_to_uv(vec2<i32>(select(px_r, px_l, use_l), pixel.y), size),
-        select(dr, dl, use_l),
+        dh,
         view_idx
     );
     let p_v = reconstruct_world_position(
         coord_to_uv(vec2<i32>(pixel.x, select(py_d, py_u, use_u)), size),
-        select(dd, du, use_u),
+        dv,
         view_idx
     );
     let gn = cross(p_h - p_c, p_v - p_c);
@@ -320,7 +326,7 @@ fn src_world_ray_index(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> u32 
         depth_coord = position.z;
         axis = 2u;
     }
-    let sub = vec2<u32>(bitcast<vec2<u32>>(vec2<i32>(floor(p2 * (8.0 / ds0)))));
+    let sub = vec2<u32>(bitcast<vec2<u32>>(vec2<i32>(floor(p2 * (32.0 / ds0)))));
     let layer = bitcast<u32>(i32(floor(depth_coord / (8.0 * ds0))));
     return src_morton_2d_u16(sub.x, sub.y) + hash(layer ^ (axis * 0x9e3779b9u));
 }
