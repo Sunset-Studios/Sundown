@@ -31,7 +31,6 @@ export default ({ project }) => {
       ...base,
       [EngineCVars.Renderer.RenderStrategy]: "deferred",
       [EngineCVars.Renderer.ShadowsEnabled]: true,
-      [EngineCVars.Renderer.GIEnabled]: true,
       [EngineCVars.Renderer.AOEnabled]: true,
       [EngineCVars.Renderer.ReflectionsEnabled]: true,
     },

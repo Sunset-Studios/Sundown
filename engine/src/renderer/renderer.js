@@ -457,7 +457,7 @@ export class Renderer {
    * @returns {boolean} - True if global illumination is enabled, false otherwise
    */
   is_gi_enabled() {
-    return CVarSystem.get(EngineCVars.Renderer.GIEnabled, true);
+    return CVarSystem.get(EngineCVars.Renderer.GIEnabled, false);
   }
 
   /**
