@@ -72,6 +72,7 @@ export class TransformProcessor extends SimulationLayer {
   }
 
   cleanup() {
+    EntityManager.off_delete(this._on_delete);
     if (this._on_flags_changed) {
       EntityManager.off_flags_changed(this._on_flags_changed);
       this._on_flags_changed = null;

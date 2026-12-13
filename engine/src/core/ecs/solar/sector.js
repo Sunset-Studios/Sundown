@@ -260,7 +260,7 @@ export class Sector {
    * @returns {EntityHandle} The entity handle
    */
   get_entity_for(chunk, slot) {
-    return EntityHandle.get_or_create(this.alloc.get_entity_id_for(chunk, slot));
+    return this.get_entity_from_id(this.alloc.get_entity_id_for(chunk, slot));
   }
 
   /**
@@ -312,8 +312,6 @@ export class Sector {
    * @return {EntityHandle} The original handle.
    */
   update_instance_count(handle, new_instance_count) {
-    const entity_id = handle.id;
-
     if (new_instance_count <= 0) {
       throw new Error("New instance count must be positive.");
     }
@@ -327,12 +325,6 @@ export class Sector {
     // --- General shrink/expand with potentially multiple segments ---
     let new_segments_array = archetype.claim_segments(new_instance_count);
     const new_total_instances = new_instance_count;
-
-    // register the rest of the segments (allocator side-effect mapping)
-    for (let i = 1; i < new_segments_array.length; i++) {
-      const seg = new_segments_array[i];
-      this.alloc.map_entity_chunk(entity_id, seg.chunk, seg.slot, seg.count);
-    }
 
     let new_instance_offset = 0;
     for (let logical_index = 0; logical_index < new_total_instances; logical_index++) {
@@ -370,30 +362,13 @@ export class Sector {
         }
       }
       // copy metadata
-      dst_segment.chunk.icnt_meta[dst_abs_slot] = src_segment.chunk.icnt_meta[src_abs_slot];
-      dst_segment.chunk.gen_meta[dst_abs_slot] = src_segment.chunk.gen_meta[src_abs_slot];
       dst_segment.chunk.flags_meta[dst_abs_slot] = src_segment.chunk.flags_meta[src_abs_slot];
 
       new_instance_offset++;
     }
     // --- End data copy ---
 
-    // allocator update
-    const first_old_segment = old_segments_array[0];
-    const first_new_segment = new_segments_array[0];
-    const new_entity_id = this.alloc.update_allocation(
-      entity_id,
-      first_old_segment.chunk,
-      first_old_segment.slot,
-      first_new_segment.chunk,
-      first_new_segment.slot,
-      first_new_segment.count
-    );
-
-    // update handle
-    handle.id = new_entity_id;
-    handle.archetype = archetype;
-    handle.segments = new_segments_array;
+    this.#replace_segments(handle, new_segments_array);
     handle.instance_count = new_total_instances;
 
     return handle;
@@ -418,8 +393,6 @@ export class Sector {
    * @return {EntityHandle} The original handle.
    */
   migrate(handle, new_fragments) {
-    const entity_id = handle.id;
-
     const { archetype: old_archetype, segments, instance_count } = handle;
 
     const new_archetype_key = Archetype.get_id(new_fragments);
@@ -468,30 +441,36 @@ export class Sector {
       }
 
       for (let k = 0; k < old_seg.count; k++) {
-        // Copy metadata arrays (instance count, generation, flags)
-        new_seg.chunk.icnt_meta[new_seg.slot + k] = old_seg.chunk.icnt_meta[old_seg.slot + k];
-        new_seg.chunk.gen_meta[new_seg.slot + k] = old_seg.chunk.gen_meta[old_seg.slot + k];
         new_seg.chunk.flags_meta[new_seg.slot + k] = old_seg.chunk.flags_meta[old_seg.slot + k];
       }
     }
 
-    // Update allocation tracking for the entity ID, to point to the new first chunk
-    const chunk_instance_count = Math.min(instance_count, DEFAULT_CHUNK_CAPACITY);
-    const new_entity_id = this.alloc.update_allocation(
-      entity_id,
+    this.#replace_segments(handle, new_segments);
+    handle.archetype = new_archetype;
+    return handle;
+  }
+
+  #replace_segments(handle, new_segments) {
+    const segments = handle.segments;
+    for (let i = 1; i < segments.length; i++) {
+      const segment = segments[i];
+      this.alloc.free_segment(segment.chunk, segment.slot, segment.count);
+    }
+
+    handle.id = this.alloc.update_allocation(
+      handle.id,
       segments[0].chunk,
       segments[0].slot,
       new_segments[0].chunk,
       new_segments[0].slot,
-      chunk_instance_count
+      new_segments[0].count
     );
 
-    handle.id = new_entity_id;
-    handle.archetype = new_archetype;
+    for (let i = 1; i < new_segments.length; i++) {
+      const segment = new_segments[i];
+      this.alloc.map_entity_chunk(handle.id, segment.chunk, segment.slot, segment.count);
+    }
     handle.segments = new_segments;
-    handle.instance_count = instance_count;
-
-    return handle; // Return the original, stable ID
   }
 
   /**

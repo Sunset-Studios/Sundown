@@ -78,6 +78,7 @@ export class Chunk {
     this.fragments = null;
     this.free_ranges = null;
     this.fragment_views = null;
+    this.field_resets = null;
     this.dirty_buffers = null;
     this.chunk_index = null;
     this.available_rows = null;
@@ -110,7 +111,19 @@ export class Chunk {
    * @param {number} released_row_count - Number of rows to release
    */
   free_rows(released_row_index, released_row_count) {
+    const end = released_row_index + released_row_count;
+    for (let i = 0; i < this.field_resets.length; i++) {
+      const field = this.field_resets[i];
+      field.view.fill(field.value, released_row_index * field.elements, end * field.elements);
+    }
+
     this.available_rows = clamp(this.available_rows + released_row_count, 0, DEFAULT_CHUNK_CAPACITY);
+    if (this.is_empty()) {
+      this.free_ranges.length = 2;
+      this.free_ranges[0] = 0;
+      this.free_ranges[1] = DEFAULT_CHUNK_CAPACITY;
+      return;
+    }
     this.free_ranges.push(released_row_index, released_row_count);
   }
 
@@ -145,7 +158,7 @@ export class Chunk {
 
     // reset free_ranges; we'll re-add the trailing hole below
     this.free_ranges = [];
-    this.available_rows = DEFAULT_CHUNK_CAPACITY;
+    this.available_rows = 0;
 
     // grab new views/metadata handles
     const new_fragment_views = this.fragment_views;
@@ -296,6 +309,7 @@ export class Chunk {
 
     // 3. build TypedArray views for fragment field data
     let byte_offset = 0;
+    this.field_resets = [];
     for (let i = 0; i < fragments.length; i++) {
       const fragment = fragments[i];
       const fields = Object.entries(fragment.fields);
@@ -315,6 +329,11 @@ export class Chunk {
           : (field_spec.default ?? 0);
 
         field_view.fill(default_fill_value);
+        this.field_resets.push({
+          view: field_view,
+          value: default_fill_value,
+          elements: field_spec.elements,
+        });
         field_views_map[field_name] = field_view;
 
         byte_offset += field_view.byteLength;

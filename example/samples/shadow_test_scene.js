@@ -342,6 +342,9 @@ export class ShadowTestScene extends Scene {
     for (const entity of this.entities) {
       delete_entity(entity);
     }
+    this.entities.length = 0;
+    this.swaying_balls.length = 0;
+    this.swaying_ball_base_positions.length = 0;
     this.remove_layer(FreeformArcballControlProcessor);
     super.cleanup();
   }

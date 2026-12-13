@@ -127,5 +127,7 @@ export class SponzaScene extends Scene {
       delete_entity(e);
     }
     this.entities.length = 0;
+    this.remove_layer(FreeformArcballControlProcessor);
+    super.cleanup();
   }
 }

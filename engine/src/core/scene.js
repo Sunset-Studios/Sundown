@@ -135,9 +135,9 @@ export class Scene extends SimulationLayer {
   teardown_default_subsystems() {
     if (__DEV__) {
       this.remove_layer(DevConsole);
-      this.remove_layer(MeshBLASProcessor);
+      this.remove_layer(BVHDebugRenderer);
     }
-    this.remove_layer(BVHDebugRenderer);
+    this.remove_layer(MeshBLASProcessor);
     this.remove_layer(BVHEntityAdapter);
     this.remove_layer(EntityPreprocessor);
     this.remove_layer(UI3DRenderProcessor);

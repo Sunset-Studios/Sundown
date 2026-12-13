@@ -15,7 +15,13 @@ export class EntityPreprocessor extends SimulationLayer {
   init() {
     this._pre_update_internal = this._pre_update_internal.bind(this);
     this._post_update_internal = this._post_update_internal.bind(this);
-    Renderer.get().on_post_render(this.on_post_render.bind(this));
+    this.on_post_render = this.on_post_render.bind(this);
+    Renderer.get().on_post_render(this.on_post_render);
+  }
+
+  cleanup() {
+    Renderer.get().remove_post_render(this.on_post_render);
+    EntityManager.process_pending_deletes();
   }
 
   pre_update(delta_time) {

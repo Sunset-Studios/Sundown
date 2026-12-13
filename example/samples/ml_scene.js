@@ -71,6 +71,7 @@ export class MLScene extends Scene {
     for (const entity of this.scene_entities) {
       delete_entity(entity);
     }
+    this.scene_entities.length = 0;
 
     this.remove_layer(FreeformArcballControlProcessor);
 

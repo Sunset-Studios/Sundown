@@ -22,7 +22,12 @@ export class StaticMeshProcessor extends SimulationLayer {
     this.entity_query = EntityManager.create_query([StaticMeshFragment]);
     this._update_internal = this._update_internal.bind(this);
     this._update_internal_iter_dirty_entity = this._update_internal_iter_dirty_entity.bind(this);
-    EntityManager.on_delete(this._on_delete.bind(this));
+    this._on_delete = this._on_delete.bind(this);
+    EntityManager.on_delete(this._on_delete);
+  }
+
+  cleanup() {
+    EntityManager.off_delete(this._on_delete);
   }
 
   update(delta_time) {
@@ -59,6 +64,7 @@ export class StaticMeshProcessor extends SimulationLayer {
   }
 
   _on_delete(entity) {
+    RenderTaskQueue.get_dirty_mesh_entities().delete(entity);
     RenderTaskQueue.remove(entity);
     RenderTaskQueue.untrack_entity_mesh(entity);
     MaterialAllocationTable.unregister(entity);
@@ -67,6 +73,7 @@ export class StaticMeshProcessor extends SimulationLayer {
   _process_entity(entity) {
     if (
       !entity ||
+      entity.pending_delete ||
       !EntityManager.entity_exists(entity) ||
       !EntityManager.has_fragment(entity, StaticMeshFragment)
     ) {

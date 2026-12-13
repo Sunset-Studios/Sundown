@@ -61,10 +61,11 @@ export class EntityManager {
    * @param {EntityHandle} entity - The entity to delete.
    */
   static delete_entity(entity) {
-    if (!this.entity_fragments.has(entity)) {
+    if (!this.entity_fragments.has(entity) || entity.pending_delete) {
       return;
     }
 
+    entity.pending_delete = true;
     this.pending_entity_deletes.push(entity);
 
     this.set_entity_flags(entity, 0);
@@ -374,6 +375,13 @@ export class EntityManager {
   static on_delete(listener) {
     if (!this.on_delete_listeners.includes(listener)) {
       this.on_delete_listeners.push(listener);
+    }
+  }
+
+  static off_delete(listener) {
+    const index = this.on_delete_listeners.indexOf(listener);
+    if (index !== -1) {
+      this.on_delete_listeners.splice(index, 1);
     }
   }
 

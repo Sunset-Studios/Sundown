@@ -1,7 +1,12 @@
 import { glTFLoader } from "../utility/gltf_loader.js";
 import { Mesh } from "./mesh.js";
 import { vec3, quat, mat4 } from "gl-matrix";
-import { spawn_mesh_entity, spawn_transform_entity } from "../core/ecs/entity_utils.js";
+import { EntityManager } from "../core/ecs/entity.js";
+import {
+  delete_entity,
+  spawn_mesh_entity,
+  spawn_transform_entity,
+} from "../core/ecs/entity_utils.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GLTF Scene Loader
@@ -20,6 +25,18 @@ import { spawn_mesh_entity, spawn_transform_entity } from "../core/ecs/entity_ut
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class GLTFSceneLoader {
+  /** A pooled root handle can be reused while an earlier load is still pending. */
+  static #root_loads = new WeakMap();
+
+  static #release_root(entity) {
+    if (!GLTFSceneLoader.#root_loads.delete(entity)) return;
+
+    const children = EntityManager.get_entity_children(entity);
+    for (let i = 0; i < children.length; i++) {
+      delete_entity(children[i], true);
+    }
+  }
+
   // ───────────────────────────────────────────────────────────────────────────
   // Mesh Cache - Stores unique meshes keyed by their GLTF path + mesh ID
   // ───────────────────────────────────────────────────────────────────────────
@@ -155,8 +172,14 @@ export class GLTFSceneLoader {
       parent_entity
     );
 
+    const load_token = {};
+    this.#root_loads.set(root_entity, load_token);
+    EntityManager.on_delete(this.#release_root);
+
     const loader = new glTFLoader();
     loader.load(gltf_path, (gltf_obj) => {
+      if (this.#root_loads.get(root_entity) !== load_token) return;
+
       if (blend_material_mode) {
         // Some conversion pipelines conservatively tag every material as BLEND. An
         // explicit scene override keeps those materials in the depth-writing path while
@@ -221,7 +244,7 @@ export class GLTFSceneLoader {
           Mesh.finalize_prepared_gltf_mesh(mesh, gltf_obj);
         }
 
-        if (callback) {
+        if (callback && this.#root_loads.get(root_entity) === load_token) {
           callback(root_entity, entities);
         }
       });
