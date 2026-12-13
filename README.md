@@ -16,7 +16,7 @@ npm install
 ### Start your own application
 
 ```sh
-npm run app:init -- --name my-game
+npm run app:init -- --name my-game && cd ../my-game
 npm run dev
 ```
 
@@ -24,8 +24,12 @@ Setup creates `app/app.js`, a lit cube and sky
 in `app/main_scene.js`, a smoke catalog in `app/smoke.config.js`, and an
 `assets/app/` directory for your assets. It switches `index.html` from the sample
 app to your starter and adds `npm run smoke:app`.
-`--name` sets the engine project name (default: `my-app`). Start the name with a lowercase letter and use only lowercase
-letters, digits, and hyphens.
+`--name` sets the engine project name and renames the repository folder in place
+(default: `my-app`). Start the name with a lowercase letter and use only lowercase
+letters, digits, and hyphens. Use `--dir_name MyGame` to choose a different folder
+name, or `--dir_name Sundown` to keep the original clone name.
+The `cd` runs in your shell after setup succeeds. If you override the folder
+name, use the matching `cd` command printed by setup.
 
 Open the local URL printed by `npm run dev` to see the starter. To run it in
 Electron instead, stop the browser dev server and run `npm run devtop`.

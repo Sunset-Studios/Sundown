@@ -20,9 +20,11 @@ import { setup_application } from "../setup_app.js";
 
 const script_path = fileURLToPath(new URL("../setup_app.js", import.meta.url));
 
-function create_repository(context) {
-  const root = mkdtempSync(path.join(tmpdir(), "sundown-setup-test-"));
-  context.after(() => rmSync(root, { recursive: true, force: true }));
+function create_repository(context, folder = "Sundown") {
+  const parent = mkdtempSync(path.join(tmpdir(), "sundown-setup-test-"));
+  context.after(() => rmSync(parent, { recursive: true, force: true }));
+  const root = path.join(parent, folder);
+  mkdirSync(root);
   mkdirSync(path.join(root, "assets"));
   const html = `<title>Keep my title</title>
 <link rel="stylesheet" href="styles.css">
@@ -40,8 +42,10 @@ function create_repository(context) {
 }
 
 test("setup generates a formatted independent application and preserves unrelated configuration", async (context) => {
-  const { root, html, package_data } = create_repository(context);
-  await setup_application(root, { name: "custom-app" });
+  const { root: original, html, package_data } = create_repository(context);
+  await setup_application(original, { name: "custom-app" });
+  const root = path.join(path.dirname(original), "custom-app");
+  assert.equal(existsSync(original), false);
   assert.equal(
     readFileSync(path.join(root, "index.html"), "utf8"),
     html.replace("src='previous/main.js'", 'src="app/app.js"')
@@ -79,6 +83,8 @@ test("CLI dry-run previews changes without modifying the repository", (context) 
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /no files written/);
+  assert.match(result.stdout, /Would rename .*Sundown to .*preview-app/);
+  assert.doesNotMatch(result.stdout, /^\s*cd /m);
   assert.match(result.stdout, /app[\\/]main_scene.js/);
   assert.equal(readFileSync(path.join(root, "index.html"), "utf8"), html);
   assert.deepEqual(JSON.parse(readFileSync(path.join(root, "package.json"))), package_data);
@@ -86,11 +92,40 @@ test("CLI dry-run previews changes without modifying the repository", (context) 
   assert.deepEqual(readdirSync(path.join(root, "assets")), []);
 });
 
-test("CLI creates the default starter and refuses a repeated setup", (context) => {
+test("CLI overrides the folder name independently of the app name", (context) => {
   const { root } = create_repository(context);
+  const result = spawnSync(
+    process.execPath,
+    [script_path, "--name", "my-game", "--dir_name", "Game One"],
+    {
+      cwd: root,
+      encoding: "utf8",
+    }
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(root), false);
+  assert.ok(result.stdout.includes("cd '../Game One'"));
+  const source = readFileSync(path.join(path.dirname(root), "Game One/app/app.js"), "utf8");
+  assert.match(source, /name: "my-game"/);
+});
+
+test("setup refuses paths and existing destinations before writing", async (context) => {
+  const { root, html } = create_repository(context);
+  for (const dir_name of ["", ".", "..", "../other", "a/b", "a\\b"]) {
+    await assert.rejects(setup_application(root, { dir_name }), /--dir_name/);
+  }
+  mkdirSync(path.join(path.dirname(root), "my-app"));
+  await assert.rejects(setup_application(root), /Refusing to overwrite/);
+  assert.equal(existsSync(path.join(root, "app")), false);
+  assert.equal(readFileSync(path.join(root, "index.html"), "utf8"), html);
+});
+
+test("CLI creates the default starter in a matching folder and refuses a repeated setup", (context) => {
+  const { root } = create_repository(context, "my-app");
   mkdirSync(path.join(root, "example"));
   const first = spawnSync(process.execPath, [script_path], { cwd: root, encoding: "utf8" });
   assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stdout, /^\s*cd /m);
   assert.equal(existsSync(path.join(root, "example")), true);
   const source = readFileSync(path.join(root, "app/app.js"), "utf8");
   assert.match(source, /name: "my-app"/);
@@ -133,12 +168,16 @@ test("CLI previews and removes only sample content when explicitly requested", (
 
   const result = run();
   assert.equal(result.status, 0, result.stderr);
+  const destination = path.join(path.dirname(root), "my-app");
   for (const directory of ["example", "assets/example"]) {
-    assert.equal(existsSync(path.join(root, directory)), false);
+    assert.equal(existsSync(path.join(destination, directory)), false);
   }
-  assert.equal(existsSync(path.join(root, "app/app.js")), true);
-  assert.equal(readFileSync(path.join(root, "assets/engine/keep.txt"), "utf8"), "assets/engine");
-  assert.deepEqual(JSON.parse(readFileSync(package_path)).scripts, {
+  assert.equal(existsSync(path.join(destination, "app/app.js")), true);
+  assert.equal(
+    readFileSync(path.join(destination, "assets/engine/keep.txt"), "utf8"),
+    "assets/engine"
+  );
+  assert.deepEqual(JSON.parse(readFileSync(path.join(destination, "package.json"))).scripts, {
     dev: "custom-dev",
     smoke: "node tools/smoke.js",
     "smoke:app": "node tools/smoke.js --catalog app/smoke.config.js",
