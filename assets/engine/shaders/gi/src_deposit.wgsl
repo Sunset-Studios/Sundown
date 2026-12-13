@@ -1,6 +1,6 @@
 #include "common.wgsl"
 #include "gi/gi_common.wgsl"
-#include "visibility/visibility_position_correction.wgsl"
+#include "gi/src_receiver.wgsl"
 #include "gi/src_common.wgsl"
 
 @group(1) @binding(0) var ray_radiance: texture_2d<f32>;
@@ -132,17 +132,17 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let depth = textureLoad(depth_texture, pixel, 0).r;
     let shading_normal = safe_normalize(textureLoad(normal_texture, pixel, 0).xyz);
-    let normal = src_geometric_normal(pixel, size, shading_normal, depth, depth_texture);
     let position = visibility_reconstruct_corrected_position(
         coord_to_uv(pixel, size),
         depth,
         textureLoad(motion_texture, pixel, 0).z,
         u32(frame_info.view_index)
     );
-    let lod = src_select_lod(position);
+    let receiver = src_receiver(pixel, size, shading_normal, depth, position, depth_texture, motion_texture);
+    let lod = src_select_lod(position, receiver);
     let ds0 = src_spacing(0u, lod.base);
-    let stable_pos = src_unjittered_position(pixel, size, position, normal, ds0);
-    let oct_uv = encode_octahedral_normalized(src_world_ray_dir(stable_pos, normal, ds0));
+    let stable_pos = src_unjittered_position(pixel, size, position, receiver.normal, ds0);
+    let oct_uv = encode_octahedral_normalized(src_world_ray_dir(stable_pos, receiver.normal, ds0));
     let q_rgb = vec3<u32>(clamp(ray.rgb, vec3<f32>(0.0), vec3<f32>(255.0)) * SRC_RADIANCE_SCALE);
     src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base);
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {

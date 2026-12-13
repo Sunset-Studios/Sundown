@@ -15,14 +15,12 @@ fn surface_cache_lookup(position: vec3<f32>, packed_normal: u32) -> vec3<f32> {
             continue;
         }
 
-        let normal = surface_cache_normal(packed_normal);
-        let cell_normal = surface_cache_normal(cells[index].packed_normal);
         let delta = cells[index].position - position;
-        let plane_gap = abs(dot(cell_normal, delta));
-        if dot(normal, cell_normal) < 0.5 || plane_gap > params.cell_size * 0.45 {
-            return vec3<f32>(0.0);
+        if !surface_cache_matches(delta, packed_normal, cells[index].packed_normal, params.cell_size) {
+            continue;
         }
-        return cells[index].irradiance.xyz;
+        let estimate = cells[index].irradiance;
+        return estimate.xyz * min(estimate.w * 0.25, 1.0);
     }
     return vec3<f32>(0.0);
 }

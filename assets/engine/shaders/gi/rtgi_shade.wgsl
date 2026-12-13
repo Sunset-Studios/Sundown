@@ -109,7 +109,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Deferred lighting applies the visible pixel's albedo.
     if batch.cache_mode == 0u {
         let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
-        if u32(pixel.x) < params.resolution.x {
+        if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
             textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
         }

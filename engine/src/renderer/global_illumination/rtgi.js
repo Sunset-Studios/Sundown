@@ -130,7 +130,7 @@ export class RTGI {
         .get_physical_pass(frame_data.current_pass)
         .dispatch(
           Math.ceil(this.output_config.width / 16),
-          Math.ceil(this.output_config.height / 8),
+          Math.ceil(this.output_config.height / 16),
           1
         );
     this.dispatch_screen = (graph, frame_data) =>
@@ -147,7 +147,6 @@ export class RTGI {
         .dispatch_indirect(graph.get_physical_buffer(this.counters[0]), PROBE_DISPATCH_OFFSET);
     this.clear_state = (graph, _frame_data, encoder) => {
       encoder.clearBuffer(graph.get_physical_buffer(this.hashmaps).buffer);
-      encoder.clearBuffer(graph.get_physical_buffer(this.probes).buffer);
       for (let i = 0; i < 4; ++i) {
         encoder.clearBuffer(graph.get_physical_buffer(this.cascades[i]).buffer);
         graph.get_physical_buffer(this.counters[i]).write_raw(this.counter_init_data);
@@ -213,7 +212,7 @@ export class RTGI {
 
     this.add_probe_init(graph, frame);
 
-    const pixel_count = Math.ceil(width / 2) * height;
+    const pixel_count = Math.ceil(width / 2) * Math.ceil(height / 2);
     this.radiance_cache.begin_frame(graph, width, height, pixel_count);
     const batch_count = Math.ceil(pixel_count / RTGI_PIXEL_BATCH_SIZE);
     for (let index = 0; index < batch_count; ++index) {

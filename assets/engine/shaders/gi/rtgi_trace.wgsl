@@ -3,7 +3,7 @@
 #include "gi/surface_cache_common.wgsl"
 #include "gi/src_common.wgsl"
 #include "acceleration/bvh_ray_traversal.wgsl"
-#include "visibility/visibility_position_correction.wgsl"
+#include "gi/src_receiver.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
@@ -25,7 +25,14 @@ fn rtgi_ray(origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> Ray {
     return Ray(vec4<f32>(origin, 0.0001), vec4<f32>(direction, distance), vec4<f32>(inverse, 0.0));
 }
 
-fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, hit_bias: f32, light_sample: f32) -> u32 {
+// Include half a binary16 spacing for motion.z and four binary32 epsilons for world coordinates.
+fn rtgi_origin(position: vec3<f32>, normal: vec3<f32>, correction: f32) -> vec3<f32> {
+    let bias = RTGI_RAY_BIAS + abs(correction) * (1.0 / 2048.0);
+    let rounding_margin = dot(abs(position), abs(normal)) * (4.0 / 8388608.0);
+    return position + normal * max(bias, rounding_margin);
+}
+
+fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, light_sample: f32) -> u32 {
     let count = min(dense_lights_buffer.header.light_count, arrayLength(&dense_lights_buffer.lights));
     if count == 0u {
         return INVALID_IDX;
@@ -36,19 +43,13 @@ fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, hit_bias: f32,
         return INVALID_IDX;
     }
 
-    let direction = get_light_dir(light, position);
-    if dot(hit_normal, direction) <= 0.0 {
+    let origin = rtgi_origin(position, hit_normal, 0.0);
+    let to_light = select(light.position.xyz - origin, light.position.xyz, light.light_type == 0.0);
+    if dot(hit_normal, to_light) <= 0.0 {
         return INVALID_IDX;
     }
-    let distance = select(
-        length(light.position.xyz - position) - hit_bias,
-        params.max_ray_length,
-        light.light_type == 0.0
-    );
-    if !(distance > hit_bias) {
-        return INVALID_IDX;
-    }
-    var shadow_ray = rtgi_ray(position + hit_normal * hit_bias, direction, distance * 0.9999);
+    let distance = select(length(to_light), params.max_ray_length, light.light_type == 0.0);
+    var shadow_ray = rtgi_ray(origin, normalize(to_light), distance * 0.9999);
     return select(index, INVALID_IDX, trace_ray_any(&shadow_ray));
 }
 
@@ -65,8 +66,8 @@ fn cs(
 
     var source_index = batch.start + local_index;
     var position: vec3<f32>;
-    var normal: vec3<f32>;
-    var pixel_depth = 1.0;
+    var receiver: SrcReceiver;
+    var correction = 0.0;
     var pixel: vec2<i32>;
     var lease = params.frame;
     if batch.cache_mode != 0u {
@@ -78,56 +79,57 @@ fn cs(
             return;
         }
         position = bitcast<vec3<f32>>(prepared.xyz);
-        normal = surface_cache_normal(ray_work[local_index].b.x);
+        receiver.normal = surface_cache_normal(ray_work[local_index].b.x);
     } else {
         pixel = src_ray_pixel(source_index, params.resolution.x);
-        if u32(pixel.x) >= params.resolution.x {
+        if any(vec2<u32>(pixel) >= params.resolution) {
             ray_work[local_index].a.x = RTGI_INACTIVE;
             return;
         }
-        pixel_depth = textureLoad(depth_texture, pixel, 0).r;
+        let pixel_depth = textureLoad(depth_texture, pixel, 0).r;
         let normal_data = textureLoad(normal_texture, pixel, 0);
         if pixel_depth >= 1.0 || normal_data.w <= 0.0 || dot(normal_data.xyz, normal_data.xyz) <= 1e-8 {
             ray_work[local_index].a.x = RTGI_INACTIVE;
             return;
         }
-        normal = src_geometric_normal(
+        correction = textureLoad(motion_texture, pixel, 0).z;
+        position = visibility_reconstruct_corrected_position(
+            coord_to_uv(pixel, params.resolution),
+            pixel_depth,
+            correction,
+            u32(frame_info.view_index)
+        );
+        receiver = src_receiver(
             pixel,
             params.resolution,
             safe_normalize(normal_data.xyz),
             pixel_depth,
-            depth_texture
-        );
-        position = visibility_reconstruct_corrected_position(
-            coord_to_uv(pixel, params.resolution),
-            pixel_depth,
-            textureLoad(motion_texture, pixel, 0).z,
-            u32(frame_info.view_index)
+            position,
+            depth_texture,
+            motion_texture
         );
     }
 
-    let cache_seed = hash(params.frame) ^ 0x4c957f2du;
-    let seed = hash(source_index ^ select(0x97a31d65u, cache_seed, batch.cache_mode != 0u));
-    var sample_uv = vec2<f32>(rand_float(seed), rand_float(hash(seed)));
-    var light_sample = uint_to_normalized_float(hash(seed ^ 0x2c1b3c6du));
+    let normal = receiver.normal;
+    var light_sample: f32;
     var direction: vec3<f32>;
-    var ray_bias = RTGI_RAY_BIAS;
     if batch.cache_mode == 0u {
-        let lod = src_select_lod(position);
+        let lod = src_select_lod(position, receiver);
         let ds0 = src_spacing(0u, lod.base);
-        position = src_unjittered_position(pixel, params.resolution, position, normal, ds0);
-        let ray_index = src_world_ray_index(position, normal, ds0);
+        let stable_position = src_unjittered_position(pixel, params.resolution, position, normal, ds0);
+        let ray_index = src_world_ray_index(stable_position, normal, ds0);
         direction = src_decode_sphere(src_r2(ray_index));
         if dot(direction, normal) < 0.0 {
             direction = -direction;
         }
-        let cam_dist = length(position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
-        ray_bias = max(RTGI_RAY_BIAS, cam_dist * 0.0015);
         light_sample = uint_to_normalized_float(hash(ray_index ^ 0x2c1b3c6du));
     } else {
+        let sequence = hash(source_index) + params.frame / SURFACE_CACHE_UPDATE_SLICES;
+        let sample_uv = src_r2(sequence);
+        light_sample = uint_to_normalized_float(hash(sequence ^ 0x2c1b3c6du));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
-    let origin = position + normal * ray_bias;
+    let origin = rtgi_origin(position, normal, correction);
     var ray = rtgi_ray(origin, direction, params.max_ray_length);
     let hit = trace_ray_closest(&ray);
     if batch.cache_mode == 0u {
@@ -149,11 +151,12 @@ fn cs(
     let v0 = decode_vertex(vertex_buffer[hit.tri_indices.x]).position.xyz;
     let v1 = decode_vertex(vertex_buffer[hit.tri_indices.y]).position.xyz;
     let v2 = decode_vertex(vertex_buffer[hit.tri_indices.z]).position.xyz;
-    let hit_normal = safe_normalize(
-        transform_local_direction_from_instance(compact_transforms[entity], cross(v1 - v0, v2 - v0))
-    );
-    let hit_bias = max(RTGI_RAY_BIAS, hit.t_hit * 0.001);
-    let light = rtgi_visible_light(origin + direction * hit.t_hit, hit_normal, hit_bias, light_sample);
+    let transform = compact_transforms[entity];
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let hit_normal = safe_normalize(transform_local_direction_from_instance(transform, cross(e1, e2)));
+    let hit_position = transform_local_point_from_instance(transform, v0 + e1 * hit.barycentrics.x + e2 * hit.barycentrics.y);
+    let light = rtgi_visible_light(hit_position, hit_normal, light_sample);
     ray_work[local_index] = RTGIRayWork(
         vec4<u32>(entity, hit.tri_indices.xyz),
         vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), light, lease)
