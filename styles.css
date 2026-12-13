@@ -11,6 +11,7 @@ body, html {
     background-color: #000;
     overflow: hidden;
     font-family: 'Poppins', sans-serif;
+    overscroll-behavior-x: none;
 }
 
 canvas {
@@ -18,6 +19,7 @@ canvas {
     width: 100%; 
     height: 100%;
     background-color: #1e1e1e;
+    touch-action: none;
 }
 
 canvas#ui-canvas {

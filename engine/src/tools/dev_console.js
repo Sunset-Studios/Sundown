@@ -2,23 +2,35 @@ import { SimulationLayer } from "../core/simulation_layer.js";
 import { InputProvider } from "../input/input_provider.js";
 import { InputKey } from "../input/input_types.js";
 import { panel, input, label, UIContext } from "../ui/2d/immediate.js";
-import { RenderPassOrganizer } from "./render_pass_organizer.js";
 import { MLStats } from "./ml_stats.js";
 import { CameraInfo } from "./camera_info.js";
-import { AABBDebug } from "./aabb_debug.js";
+import { BVHDebug } from "./bvh_debug.js";
 import { PerformanceTrace } from "./performance_trace.js";
-import { log, warn, error } from "../utility/logging.js";
+import { ASVSMStats } from "./as_vsm_stats.js";
+import { DDGIStats } from "./ddgi_stats.js";
+import { DDGIConfigTool } from "./ddgi_config_tool.js";
+import { SVLMTool } from "./svlm_tool.js";
+import { DebugMemory } from "./debug_memory.js";
+import { GPUTimerView } from "./gpu_timer_view.js";
+import { GPUMemoryView } from "./gpu_memory_view.js";
+import { MLTraceTool } from "./ml_trace.js";
+import { CVarTool } from "./cvar_tool.js";
+import { MeshletStats } from "./meshlet_stats.js";
+import { MeshLODTool } from "./mesh_lod_tool.js";
+import { warn } from "../utility/logging.js";
 
 // Constants for naming and key codes
 const input_name = "console_input";
-const bottom = "bottom";
+const panel_offset_base = 50;
 
 // These configurations roughly mirror the previous style settings
 const console_panel_config = {
   layout: "column",
   gap: 4,
-  y: "20%",
-  anchor_y: bottom,
+  y: 10,
+  x: 20,
+  anchor_y: "bottom",
+  anchor_x: "right",
   width: 600,
   background_color: "rgba(0, 0, 0, 0.8)",
   padding: 8,
@@ -35,6 +47,8 @@ const input_config = {
   padding_left: 8,
   padding_right: 8,
   text_color: "#fff",
+  placeholder: "= to dismiss, / to autocomplete, Enter to execute",
+  placeholder_color: "rgba(255, 255, 255, 0.45)",
   font: "14px monospace",
   cursor_color: "#fff",
 };
@@ -60,15 +74,26 @@ export class DevConsole extends SimulationLayer {
   current_suggestions = [];
   suggestion_index = -1;
   scene = null;
+  y_offset = panel_offset_base;
 
   init() {
     super.init();
-    // Register example command handlers.
-    this.register_command("render_pass_organizer", new RenderPassOrganizer());
+    // Register stat command handlers.
     this.register_command("ml_stats", new MLStats());
     this.register_command("camera_info", new CameraInfo());
-    this.register_command("aabb_debug", new AABBDebug());
+    this.register_command("aabb_debug", new BVHDebug());
     this.register_command("performance_trace", new PerformanceTrace());
+    this.register_command("as_vsm_stats", new ASVSMStats());
+    this.register_command("debug_memory", new DebugMemory());
+    this.register_command("gpu_timer", new GPUTimerView());
+    this.register_command("gpu_memory", new GPUMemoryView());
+    this.register_command("ml_trace", new MLTraceTool());
+    this.register_command("ddgi_stats", new DDGIStats());
+    this.register_command("ddgi", new DDGIConfigTool());
+    this.register_command("svlm", new SVLMTool());
+    this.register_command("cvar", new CVarTool());
+    this.register_command("meshlet_stats", new MeshletStats());
+    this.register_command("mesh_lod", new MeshLODTool());
   }
 
   update(delta_time) {
@@ -123,7 +148,7 @@ export class DevConsole extends SimulationLayer {
       if (key.key === InputKey.K_Escape) {
         this.hide();
         consume = true;
-      } else if (key.key === InputKey.K_Up) {
+      } else if (key.key === InputKey.K_Up && !key.held) {
         if (this.current_suggestions.length > 0) {
           this._navigate_suggestions(-1, input_state);
           consume = true;
@@ -131,7 +156,7 @@ export class DevConsole extends SimulationLayer {
           this._navigate_history(1, input_state);
           consume = true;
         }
-      } else if (key.key === InputKey.K_Down) {
+      } else if (key.key === InputKey.K_Down && !key.held) {
         if (this.current_suggestions.length > 0) {
           this._navigate_suggestions(1, input_state);
           consume = true;
@@ -139,23 +164,27 @@ export class DevConsole extends SimulationLayer {
           this._navigate_history(-1, input_state);
           consume = true;
         }
-      } else if (key.key === InputKey.K_Tab) {
+      } else if (key.key === InputKey.K_Slash && !key.held) {
         // Complete the current suggestion.
         this._complete_suggestion(input_state);
         consume = true;
-      } else if (key.key === InputKey.K_Return) {
+      } else if (key.key === InputKey.K_Return && !key.held) {
         // Execute the command.
+        if (this.suggestion_index !== -1) {
+          input_state.value = this.current_suggestions[this.suggestion_index];
+        }
+
         this._handle_command(input_state.value);
+
         this.hide();
         consume = true;
       }
 
       if (consume) {
         key.consumed = true;
+        InputProvider.consume_action(key.key);
+        InputProvider.consume_state(key.key);
       }
-
-      InputProvider.consume_action(key.key);
-      InputProvider.consume_state(key.key);
     }
   }
 
@@ -167,6 +196,7 @@ export class DevConsole extends SimulationLayer {
     if (!this.is_open) return;
 
     // Render the console panel.
+    console_panel_config.y = this.y_offset;
     const panel_state = panel(console_panel_config, () => {
       // Render the input field.
       const input_state = input(input_name, input_config);
@@ -189,6 +219,7 @@ export class DevConsole extends SimulationLayer {
         }
       }
 
+      this.y_offset = this.current_suggestions.length * 40 + panel_offset_base;
       if (this.current_suggestions.length > 0) {
         panel(console_suggestions_config, () => {
           for (let index = 0; index < this.current_suggestions.length; index++) {
@@ -241,10 +272,6 @@ export class DevConsole extends SimulationLayer {
       -1,
       Math.min(this.current_suggestions.length - 1, this.suggestion_index + direction)
     );
-
-    if (this.suggestion_index !== -1) {
-      input_state.value = this.current_suggestions[this.suggestion_index];
-    }
   }
 
   _complete_suggestion(input_state) {

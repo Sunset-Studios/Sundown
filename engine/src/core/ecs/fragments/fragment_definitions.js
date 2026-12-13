@@ -2,6 +2,9 @@ import { DataType, BufferType } from "../meta/fragment_generator_types.js";
 
 const LightFragment = {
   name: "Light",
+  members: {
+    total_shadow_casting_lights: "0",
+  },
   fields: {
     position: {
       type: DataType.FLOAT32,
@@ -35,17 +38,38 @@ const LightFragment = {
       type: DataType.FLOAT32,
       stride: 1,
     },
+    shadow_casting: {
+      type: DataType.FLOAT32,
+      default: 1,
+      stride: 1,
+    },
     active: {
       type: DataType.FLOAT32,
       stride: 1,
     },
-    padding1: {
+    view_index: {
       type: DataType.FLOAT32,
       stride: 1,
     },
-    padding2: {
+    shadow_index: {
+      type: DataType.FLOAT32,
+      default: -1,
+      stride: 1,
+    },
+    shadow_clipmaps: {
       type: DataType.FLOAT32,
       stride: 1,
+      default: 12,
+    },
+    is_primary_sun: {
+      type: DataType.FLOAT32,
+      stride: 1,
+      default: 0,
+    },
+    shadows_dirty: {
+      type: DataType.FLOAT32,
+      stride: 1,
+      default: 0,
     },
   },
   gpu_buffers: {
@@ -59,9 +83,13 @@ const LightFragment = {
         "radius",
         "attenuation",
         "outer_angle",
+        "shadow_casting",
         "active",
-        "padding1",
-        "padding2",
+        "view_index",
+        "shadow_index",
+        "shadow_clipmaps",
+        "is_primary_sun",
+        "shadows_dirty",
       ],
       usage: BufferType.STORAGE,
     },
@@ -70,6 +98,9 @@ const LightFragment = {
 
 const StaticMeshFragment = {
   name: "StaticMesh",
+  imports: {
+    RenderTaskQueue: "../../../renderer/task_queues/render_task_queue.js",
+  },
   constants: {
     material_slot_stride: 16,
   },
@@ -78,29 +109,95 @@ const StaticMeshFragment = {
       type: DataType.BIGINT64,
       stride: 1,
       gpu: false,
+      setter: `
+      typed_array[element_offset] = BigInt(value);
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      `,
     },
     material_slots: {
       type: DataType.BIGINT64,
       stride: 16,
       gpu: false,
+      setter: `
+      typed_array[element_offset] = BigInt(value);
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      `,
+    },
+    mesh_asset_id: {
+      type: DataType.UINT32,
+      stride: 1,
+      default: 4294967295,
+      gpu: true,
+      usage: BufferType.STORAGE,
+      setter: `
+      typed_array[element_offset] = value;
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      `,
+    },
+    material_table_offset: {
+      type: DataType.UINT32,
+      stride: 1,
+      gpu: true,
+      usage: BufferType.STORAGE,
+      setter: `
+      typed_array[element_offset] = value;
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      `,
     },
   },
 };
 
 const TransformFragment = {
   name: "Transform",
+  imports: {
+    EntityFlags: "../../minimal.js",
+    EntityManager: "../entity.js",
+  },
+  members: {
+    dirty_entities: "new Set()",
+  },
   fields: {
     position: {
       type: DataType.FLOAT32,
       stride: 4,
       gpu: true,
       usage: BufferType.STORAGE_SRC,
+      setter: `
+      if (
+        typed_array
+          .subarray(element_offset, element_offset + 4)
+          .every((v, i) => v === value[i])
+      ) {
+        return;
+      }
+
+      this.chunk.flags_meta[this.slot + this.instance] |=
+        EntityFlags.MOVED | EntityFlags.TRANSFORM_DIRTY;
+
+      typed_array.set(value, element_offset);
+      TransformFragment.mark_entity_dirty(this.entity);
+      `,
     },
     rotation: {
       type: DataType.FLOAT32,
       stride: 4,
       gpu: true,
       usage: BufferType.STORAGE_SRC,
+      setter: `
+      if (
+        typed_array
+          .subarray(element_offset, element_offset + 4)
+          .every((v, i) => v === value[i])
+      ) {
+        return;
+      }
+
+      this.chunk.flags_meta[this.slot + this.instance] |=
+        EntityFlags.MOVED | EntityFlags.TRANSFORM_DIRTY;
+
+      typed_array.set(value, element_offset);
+      TransformFragment.mark_entity_dirty(this.entity);
+      `,
     },
     scale: {
       type: DataType.FLOAT32,
@@ -108,16 +205,32 @@ const TransformFragment = {
       gpu: true,
       default: 1,
       usage: BufferType.STORAGE_SRC,
+      setter: `
+      if (
+        typed_array
+          .subarray(element_offset, element_offset + 4)
+          .every((v, i) => v === value[i])
+      ) {
+        return;
+      }
+
+      this.chunk.flags_meta[this.slot + this.instance] |=
+        EntityFlags.MOVED | EntityFlags.TRANSFORM_DIRTY;
+
+      typed_array.set(value, element_offset);
+      TransformFragment.mark_entity_dirty(this.entity);
+      `,
     },
-    aabb_node_index: {
-      type: DataType.UINT32,
-      stride: 1,
+    bounds: {
+      type: DataType.FLOAT32,
+      stride: 8,
       gpu: true,
+      buffer_multiplier: 2,
       usage: BufferType.STORAGE,
     },
     transforms: {
       type: DataType.FLOAT32,
-      stride: 32,
+      stride: 48,
       gpu: true,
       usage: BufferType.STORAGE_SRC,
     },
@@ -126,14 +239,12 @@ const TransformFragment = {
       stride: 4,
       gpu: true,
       usage: BufferType.STORAGE_SRC,
-      cpu_readback: true,
     },
     world_rotation: {
       type: DataType.FLOAT32,
       stride: 4,
       gpu: true,
       usage: BufferType.STORAGE_SRC,
-      cpu_readback: true,
     },
     world_scale: {
       type: DataType.FLOAT32,
@@ -141,10 +252,25 @@ const TransformFragment = {
       gpu: true,
       default: 1,
       usage: BufferType.STORAGE_SRC,
-      cpu_readback: true,
     },
   },
   custom_methods: {
+    mark_entity_dirty: {
+      params: `entity`,
+      body: `
+      if (entity) {
+        this.dirty_entities.add(entity);
+      }
+      `,
+    },
+    consume_dirty_entities: {
+      params: ``,
+      body: `
+      const dirty_entities = Array.from(this.dirty_entities);
+      this.dirty_entities.clear();
+      return dirty_entities;
+      `,
+    },
     get_world_position: {
       params: `entity, instance = 0`,
       body: `
@@ -153,7 +279,7 @@ const TransformFragment = {
       TransformFragment,
       instance,
     );
-    return transform_fragment.world_position.slice(0, 3);
+    return transform_fragment ? transform_fragment.world_position.slice(0, 3) : null;
       `,
     },
     get_world_rotation: {
@@ -164,7 +290,7 @@ const TransformFragment = {
       TransformFragment,
       instance,
     );
-    return transform_fragment.world_rotation.slice();
+    return transform_fragment ? transform_fragment.world_rotation.slice() : null;
       `,
     },
     get_world_scale: {
@@ -175,7 +301,7 @@ const TransformFragment = {
       TransformFragment,
       instance,
     );
-    return transform_fragment.world_scale.slice(0, 3);
+    return transform_fragment ? transform_fragment.world_scale.slice(0, 3) : null;
       `,
     },
     add_world_offset: {
@@ -187,11 +313,11 @@ const TransformFragment = {
       instance,
     );
 
-    local_transform_fragment.position[0] += offset[0];
-    local_transform_fragment.position[1] += offset[1];
-    local_transform_fragment.position[2] += offset[2];
-
-    EntityManager.set_entity_dirty(entity, true);
+    let position = local_transform_fragment.position;
+    position[0] += offset[0];
+    position[1] += offset[1];
+    position[2] += offset[2];
+    local_transform_fragment.position = position;
       `,
     },
   },
@@ -206,6 +332,20 @@ const VisibilityFragment = {
       gpu: true,
       usage: BufferType.STORAGE,
     },
+    occluder: {
+      type: DataType.UINT32,
+      stride: 1,
+      default: 1,
+      gpu: true,
+      usage: BufferType.STORAGE,
+    },
+    got_shadow_feedback: {
+      type: DataType.UINT32,
+      stride: 1,
+      default: 0,
+      gpu: true,
+      usage: BufferType.STORAGE,
+    },
   },
 };
 
@@ -215,67 +355,92 @@ const UserInterfaceFragment = {
     allows_cursor_events: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     auto_size: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     was_cursor_inside: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     is_cursor_inside: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     was_clicked: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     is_clicked: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     is_pressed: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     was_pressed: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
     consume_events: {
       type: DataType.UINT8,
       stride: 1,
-      gpu: false,
     },
-    element_color: {
-      type: DataType.FLOAT32,
-      stride: 4,
-      gpu: true,
-    },
-    element_emissive: {
+    ui_emissive: {
       type: DataType.FLOAT32,
       stride: 1,
-      gpu: true,
     },
-    element_rounding: {
+    ui_rounding: {
       type: DataType.FLOAT32,
+      stride: 1,
+    },
+    ui_origin: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_x_axis: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_y_axis: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_uv_rect: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_color: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_border_color: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_params: {
+      type: DataType.FLOAT32,
+      stride: 4,
+    },
+    ui_text_glyph: {
+      type: DataType.UINT32,
       stride: 1,
       gpu: true,
     },
   },
-  buffers: {
-    element_data: {
-      fields: ["element_color", "element_emissive", "element_rounding"],
+  gpu_buffers: {
+    ui_data: {
+      fields: [
+        "ui_origin",
+        "ui_x_axis",
+        "ui_y_axis",
+        "ui_uv_rect",
+        "ui_color",
+        "ui_border_color",
+        "ui_params",
+      ],
       usage: BufferType.STORAGE,
     },
   },
@@ -387,7 +552,7 @@ const TextFragment = {
             // Ensure we don't write past flags_meta if count is unexpectedly large
             chunk.flags_meta[slot + j] |= EntityFlags.DIRTY;
           }
-          chunk.mark_dirty();
+          chunk.mark_dirty('text');
 
           write_offset += count;
         }`,

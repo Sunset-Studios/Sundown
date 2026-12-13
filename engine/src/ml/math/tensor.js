@@ -1,5 +1,5 @@
 import { MLOps } from "../ops/ops.js";
-import { log, warn, error } from "../../utility/logging.js";
+import { log } from "../../utility/logging.js";
 /**
  * A tensor is a multi-dimensional array of floating-point numbers.
  * Tensors are used to store the weights, biases, and input/output data of a neural network.
@@ -21,6 +21,8 @@ export class Tensor {
   static free_list = [];
   // Persistent flags stored per tensor, where index == tensor.id.
   static persistent_flags = [];
+  // Allocation flags prevent the same tensor ID from being returned to the free list twice.
+  static allocated_flags = [];
   // Used to assign new IDs when necessary.
   static next_tensor_id = 0;
 
@@ -42,7 +44,7 @@ export class Tensor {
   initialize(data, shape, batch_size = 1, ArrayType = Float32Array) {
     this.batch_size = batch_size;
     this.shape = shape;
-    this.size = shape.reduce((a, b) => a * b, 1);
+    this.size = Tensor.sample_size(shape);
     this.array_type = ArrayType;
 
     if (data instanceof ArrayType) {
@@ -63,6 +65,7 @@ export class Tensor {
 
     // Mark this tensor as non-persistent by default.
     Tensor.persistent_flags[this.id] = false;
+    Tensor.allocated_flags[this.id] = true;
 
     Tensor.debug_log_tensor(this.id, "initialize");
   }
@@ -316,7 +319,13 @@ export class Tensor {
    * adds the tensor's ID to the free list.
    */
   dispose() {
+    if (!Tensor.allocated_flags[this.id]) {
+      return;
+    }
+
     // (If there are GPU buffers or other resources, free them here.)
+    Tensor.allocated_flags[this.id] = false;
+    Tensor.persistent_flags[this.id] = false;
     Tensor.free_list.push(this.id);
     // Optionally, clear properties to help GC:
     this.data = null;
@@ -517,7 +526,7 @@ export class Tensor {
    */
   static cleanup() {
     for (let i = 0; i < Tensor.pool.length; i++) {
-      if (Tensor.pool[i] && !Tensor.persistent_flags[i]) {
+      if (Tensor.pool[i] && Tensor.allocated_flags[i] && !Tensor.persistent_flags[i]) {
         Tensor.pool[i].dispose();
       }
     }
@@ -550,5 +559,93 @@ export class Tensor {
         `[Tensor ${tensor.id}]: (${op_name}) Data Length: ${tensor.data.length}, Batch Size: ${tensor.batch_size}, Data: ${tensor.data}, Data Shape: ${tensor.shape}`
       );
     }
+  }
+
+  /**
+   * Checks whether a shape-like value was explicitly provided.
+   *
+   * @param {number|number[]|null|undefined} shape
+   * @returns {boolean}
+   */
+  static is_shape_valid(shape) {
+    return shape !== null && shape !== undefined;
+  }
+
+  /**
+   * Returns a copy of a shape in array form.
+   *
+   * Layer APIs allow scalar dimensions as a convenience, but the inference pass
+   * stores and compares all shapes as arrays.
+   *
+   * @param {number|number[]} shape
+   * @returns {number[]|null}
+   */
+  static normalize_shape(shape) {
+    if (!Tensor.is_shape_valid(shape)) return null;
+    return !Array.isArray(shape) ? [shape] : shape;
+  }
+
+  /**
+   * Returns all axes before the final feature axis.
+   *
+   * For FullyConnected layers these axes are preserved and treated as independent rows,
+   *
+   * @param {number[]} shape
+   * @returns {number[]}
+   */
+  static leading_shape(shape) {
+    return shape ? shape.slice(0, shape.length - 1) : [];
+  }
+
+  /**
+   * Returns the feature dimension of a shape.
+   *
+   * @param {number[]} shape
+   * @returns {number}
+   */
+  static last_dim(shape) {
+    const normalized_shape = Tensor.normalize_shape(shape);
+    return normalized_shape ? normalized_shape[normalized_shape.length - 1] : 0;
+  }
+
+  /**
+   * Compares two shapes by value after normalizing scalar dimensions.
+   *
+   * @param {number|number[]} a
+   * @param {number|number[]} b
+   * @returns {boolean}
+   */
+  static shapes_equal(a, b) {
+    const shape_a = Tensor.normalize_shape(a);
+    const shape_b = Tensor.normalize_shape(b);
+    if (shape_a === shape_b) return true;
+    if (shape_a === null || shape_b === null) return false;
+    if (shape_a.length !== shape_b.length) return false;
+    for (let i = 0; i < shape_a.length; i++) {
+      if (shape_a[i] !== shape_b[i]) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Formats a shape into a string for display. 
+   *
+   * @param {number|number[]} shape 
+   * @returns {string}
+   */
+  static format_shape(shape) {
+    const normalized_shape = Tensor.normalize_shape(shape);
+    return normalized_shape ? `[${normalized_shape.join(", ")}]` : "unknown";
+  }
+
+  /**
+   * Returns the total number of samples described by dimensionally reducing this shape
+   * 
+   * @param {number|number[]} shape 
+   * @returns 
+   */
+  static sample_size(shape) {
+    const normalized_shape = Tensor.normalize_shape(shape);
+    return normalized_shape.reduce((total, dim) => total * dim, 1);
   }
 }

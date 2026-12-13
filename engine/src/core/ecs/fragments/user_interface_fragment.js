@@ -17,12 +17,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "allows_cursor_events",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     auto_size: {
       ctor: Uint8Array,
@@ -30,12 +30,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "auto_size",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     was_cursor_inside: {
       ctor: Uint8Array,
@@ -43,12 +43,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "was_cursor_inside",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     is_cursor_inside: {
       ctor: Uint8Array,
@@ -56,12 +56,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "is_cursor_inside",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     was_clicked: {
       ctor: Uint8Array,
@@ -69,12 +69,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "was_clicked",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     is_clicked: {
       ctor: Uint8Array,
@@ -82,12 +82,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "is_clicked",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     is_pressed: {
       ctor: Uint8Array,
@@ -95,12 +95,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "is_pressed",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     was_pressed: {
       ctor: Uint8Array,
@@ -108,12 +108,12 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "was_pressed",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     consume_events: {
       ctor: Uint8Array,
@@ -121,54 +121,163 @@ export class UserInterfaceFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "consume_events",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
-    element_color: {
+    ui_emissive: {
+      ctor: Float32Array,
+      elements: 1,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_emissive",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_rounding: {
+      ctor: Float32Array,
+      elements: 1,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_rounding",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_origin: {
       ctor: Float32Array,
       elements: 4,
       default: 0,
-      gpu_buffer: true,
-      buffer_name: "element_color",
-      is_container: false,
+      gpu_buffer: false,
+      buffer_name: "ui_origin",
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
-    element_emissive: {
+    ui_x_axis: {
       ctor: Float32Array,
+      elements: 4,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_x_axis",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_y_axis: {
+      ctor: Float32Array,
+      elements: 4,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_y_axis",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_uv_rect: {
+      ctor: Float32Array,
+      elements: 4,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_uv_rect",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_color: {
+      ctor: Float32Array,
+      elements: 4,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_color",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_border_color: {
+      ctor: Float32Array,
+      elements: 4,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_border_color",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_params: {
+      ctor: Float32Array,
+      elements: 4,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "ui_params",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    ui_text_glyph: {
+      ctor: Uint32Array,
       elements: 1,
       default: 0,
       gpu_buffer: true,
-      buffer_name: "element_emissive",
-      is_container: false,
+      buffer_name: "ui_text_glyph",
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
-    },
-    element_rounding: {
-      ctor: Float32Array,
-      elements: 1,
-      default: 0,
-      gpu_buffer: true,
-      buffer_name: "element_rounding",
-      is_container: false,
-      usage:
-        GPUBufferUsage.STORAGE |
-        GPUBufferUsage.COPY_DST |
-        GPUBufferUsage.COPY_SRC,
-      cpu_readback: false,
+      buffer_multiplier: 1,
     },
   };
   static buffer_data = new Map(); // key → { buffer: FragmentGpuBuffer, stride: number }
+
+  static gpu_buffers = {
+    ui_data: {
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      stride: 112,
+      buffer_name: "ui_data",
+      cpu_readback: false,
+      fields: [
+        "ui_origin",
+        "ui_x_axis",
+        "ui_y_axis",
+        "ui_uv_rect",
+        "ui_color",
+        "ui_border_color",
+        "ui_params",
+      ],
+    },
+  };
 
   static get view_allocator() {
     if (!this._view_allocator) {

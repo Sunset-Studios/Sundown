@@ -1,9 +1,14 @@
+import { MAX_BUFFERED_FRAMES } from "../core/minimal.js";
 import { Renderer } from "./renderer.js";
 import { Name } from "../utility/names.js";
 import { ResourceCache } from "./resource_cache.js";
 import { ImageFlags } from "./renderer_types.js";
 import { CacheTypes } from "./renderer_types.js";
-import { global_dispatcher } from "../core/dispatcher.js";
+import { TextureArrayPools } from "./texture_pool.js";
+import { TextureStreamingProvider } from "../streaming/providers/texture_streaming_provider.js";
+import {
+  r8unorm_format,
+} from "../utility/config_permutations.js";
 
 /**
  * Configuration for a texture sampler.
@@ -26,6 +31,43 @@ class TextureSamplerConfig {
   address_mode_w = "repeat";
 }
 
+/**
+ * Configuration for a image resource.
+ * @property {string} name - Name of the image.
+ * @property {number} width - Width of the image.
+ * @property {number} height - Height of the image.
+ * @property {number} depth - Depth of the image (for 3D textures) or number of layers (for array textures).
+ * @property {number} mip_levels - Number of mip levels in the image.
+ * @property {string} format - Format of the image (e.g., "rgba8unorm").
+ * @property {number} usage - Usage flags for the image (e.g., GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.SAMPLED).
+ * @property {number} sample_count - Number of samples for multisampling.
+ * @property {string} pool_key - Key for the texture pool, if one should be used.
+ * @property {number} flags - Additional flags for the image (see ImageFlags enum).
+ * @property {Object} clear_value - Clear value for the image (e.g., { r: 0, g: 0, b: 0, a: 1 }).
+ * @property {Object} blend - Blend configuration for the image if used as a render target (e.g., { src_factor: "one", dst_factor: "zero" }).
+ * @property {string} store_op - Store operation for the image (e.g., "store" or "discard").
+ * @property {string} load_op - Load operation for the image (e.g., "load" or "clear").
+ */
+class TextureConfig {
+  name = null;
+  width = 0;
+  height = 0;
+  depth = 1;
+  mip_levels = 1;
+  format = "rgba8unorm";
+  usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.SAMPLED;
+  sample_count = 1;
+  dimension = "2d";
+  pool_key = null;
+  flags = ImageFlags.None;
+  clear_value = { r: 0, g: 0, b: 0, a: 0 };
+  blend = null;
+  load_op = "clear";
+  store_op = "store";
+  b_one_view_per_mip = false;
+  b_one_view_per_layer = false;
+}
+
 export class TextureSampler {
   config = new TextureSamplerConfig();
   sampler = null;
@@ -43,6 +85,7 @@ export class TextureSampler {
       magFilter: this.config.mag_filter,
       minFilter: this.config.min_filter,
       mipmapFilter: this.config.mipmap_filter,
+      compare: this.config.compare,
     });
   }
 
@@ -60,49 +103,12 @@ export class TextureSampler {
     return sampler;
   }
 }
-
-/**
- * Configuration for a image resource.
- * @property {string} name - Name of the image.
- * @property {number} width - Width of the image.
- * @property {number} height - Height of the image.
- * @property {number} depth - Depth of the image (for 3D textures) or number of layers (for array textures).
- * @property {number} mip_levels - Number of mip levels in the image.
- * @property {string} format - Format of the image (e.g., "rgba8unorm").
- * @property {number} usage - Usage flags for the image (e.g., GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.SAMPLED).
- * @property {number} sample_count - Number of samples for multisampling.
- * @property {boolean} b_is_bindless - Whether the image is bindless.
- * @property {number} flags - Additional flags for the image (see ImageFlags enum).
- * @property {Object} clear_value - Clear value for the image (e.g., { r: 0, g: 0, b: 0, a: 1 }).
- * @property {Object} blend - Blend configuration for the image if used as a render target (e.g., { src_factor: "one", dst_factor: "zero" }).
- * @property {string} store_op - Store operation for the image (e.g., "store" or "discard").
- * @property {string} load_op - Load operation for the image (e.g., "load" or "clear").
- */
-class TextureConfig {
-  name = null;
-  width = 0;
-  height = 0;
-  depth = 1;
-  mip_levels = 1;
-  format = "rgba8unorm";
-  usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.SAMPLED;
-  sample_count = 1;
-  dimension = "2d";
-  b_is_bindless = false;
-  flags = ImageFlags.None;
-  clear_value = { r: 0, g: 0, b: 0, a: 0 };
-  blend = null;
-  load_op = "clear";
-  store_op = "store";
-  b_one_view_per_mip = false;
-  b_one_view_per_layer = false;
-}
-
 export class Texture {
   config = new TextureConfig();
   image = null;
   views = [];
   current_view = 0;
+  bindless_handle = -1;
 
   // Create a GPU buffer to store the data
   init(config) {
@@ -111,55 +117,65 @@ export class Texture {
     this.config = { ...this.config, ...config };
     this.config.type = config.format.includes("depth") ? "depth" : "color";
 
+    if (Texture.is_compressed_format(this.config.format)) {
+      this.config.usage &= ~(GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.STORAGE_BINDING);
+      this.config.usage |= GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST;
+    }
+
     if (this.config.type === "depth") {
-      this.config.clear_value = 1.0;
+      this.config.clear_value =
+        this.config.depth_clear !== undefined ? this.config.depth_clear : 1.0;
       this.config.load_op = "clear";
     }
 
-    this.image = renderer.device.createTexture({
-      label: config.name,
-      size: {
-        width: config.width,
-        height: config.height,
-        depthOrArrayLayers: config.dimension === "cube" ? 6 : config.depth,
-      },
-      mipLevelCount: config.mip_levels,
-      sampleCount: config.sample_count,
-      format: config.format,
-      usage: config.usage,
-      dimension: Texture.texture_dimension_to_image_dimension(config.dimension),
-    });
+    if (this.config.pool_key) {
+      // Set mip_levels before allocate so the pool is created with a full mip chain (first
+      // allocation sets the pool's mip count). Otherwise the pool stays at 1 mip and distant
+      // objects show moiré.
+      const max_dim = Math.max(this.config.width, this.config.height);
+      this.config.mip_levels = this.config.no_mips ? 1 : Math.floor(Math.log2(max_dim)) + 1;
 
-    this._setup_views();
+      const allocation = TextureArrayPools.allocate(this.config);
+      this.image = allocation.texture.image;
+      this.views = allocation.texture.views;
+      this.bindless_handle = allocation.index;
+
+      const pool = TextureArrayPools.get_pool(this.config.pool_key);
+      this.config.width = pool.config.width;
+      this.config.height = pool.config.height;
+      this.config.mip_levels = pool.config.mip_levels;
+    } else {
+      this.image = renderer.device.createTexture({
+        label: this.config.name,
+        size: {
+          width: this.config.width,
+          height: this.config.height,
+          depthOrArrayLayers: this.config.dimension === "cube" ? 6 : this.config.depth,
+        },
+        mipLevelCount: this.config.mip_levels,
+        sampleCount: this.config.sample_count,
+        format: this.config.format,
+        usage: this.config.usage,
+        dimension: Texture.texture_dimension_to_image_dimension(this.config.dimension),
+      });
+      this._setup_views();
+    }
+
+    Renderer.get().mark_bind_groups_dirty(true /* pass_only */);
   }
 
-  destroy() {
-    ResourceCache.get().remove(CacheTypes.IMAGE, Name.from(this.config.name));
-    this.image = null;
-  }
+  load(config) {
+    if (!config.paths || config.paths.length === 0) return;
 
-  async load(paths, config) {
     const renderer = Renderer.get();
 
     this.config = { ...this.config, ...config };
     this.config.type = config.format.includes("depth") ? "depth" : "color";
 
     if (this.config.type === "depth") {
-      this.config.clear_value = 1.0;
+      this.config.clear_value =
+        this.config.depth_clear !== undefined ? this.config.depth_clear : 1.0;
       this.config.load_op = "clear";
-    }
-
-    async function load_image_bitmap(path) {
-      const resolved_img = await new Promise((resolve, reject) => {
-        const img = new Image();
-        img.onload = () => resolve(img);
-        img.onerror = reject;
-        img.src = path;
-      });
-
-      return await createImageBitmap(resolved_img, {
-        colorSpaceConversion: "none",
-      });
     }
 
     // Create a default texture while we wait for the images to load
@@ -177,77 +193,50 @@ export class Texture {
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.RENDER_ATTACHMENT |
-        GPUTextureUsage.SAMPLED,
+        GPUTextureUsage.SAMPLED |
+        GPUTextureUsage.COPY_DST,
     });
-
-    this._setup_views();
-
-    const textures = await Promise.all(paths.map(load_image_bitmap));
-
-    // 1) compute how many mip‐levels we want
-    const base = textures[0];
-    const max_dim = Math.max(base.width, base.height);
-    const mip_count = Math.floor(Math.log2(max_dim)) + 1;
-    this.config = { ...this.config, ...config, mip_levels: mip_count };
-    this.config.width  = base.width;
-    this.config.height = base.height;
-    this.config.depth  = textures.length;
-
-    // 2) create the GPU texture with multiple mips
-    this.image = renderer.device.createTexture({
-      label: this.config.name,
-      size: {
-        width:  base.width,
-        height: base.height,
-        depthOrArrayLayers: this.config.depth,
-      },
-      mipLevelCount: this.config.mip_levels,
-      sampleCount:   this.config.sample_count,
-      format:        this.config.format,
-      usage: this.config.usage,
-      dimension:
-        Texture.texture_dimension_to_image_dimension(
-          this.config.dimension
-        ),
-    });
-
-    for (let layer = 0; layer < textures.length; layer++) {
-      const texture = textures[layer];
-      // 3) copy the full-res image into mip 0
-      renderer.device.queue.copyExternalImageToTexture(
-        { source: texture, flipY: true },
-        { texture: this.image, mipLevel: 0, origin: { x: 0, y: 0, z: layer } },
-        [ texture.width, texture.height ]
-      );
-
-      // 4) for each subsequent level, use createImageBitmap to resize
-      for (let lvl = 1; lvl < this.config.mip_levels; lvl++) {
-        const w = Math.max(1, texture.width  >> lvl);
-        const h = Math.max(1, texture.height >> lvl);
-        const mip_bitmap = await createImageBitmap(texture, {
-        resizeWidth:  w,
-        resizeHeight: h,
-        resizeQuality: "high",
-      });
-      renderer.device.queue.copyExternalImageToTexture(
-        { source: mip_bitmap, flipY: true },
-        { texture: this.image, mipLevel: lvl, origin: { x: 0, y: 0, z: layer } },
-        [ w, h ]
-      );
-      }
+    // Create a default view for the texture while we wait for the images to load
+    if (!this.config.pool_key) {
+      this._setup_views();
     }
 
-    // 5) rebuild all the texture views now that we've got new mips
-    this._setup_views();
-
-    if (this.config.material_notifier) {
-      global_dispatcher.dispatch(this.config.material_notifier, this);
-    }
+    TextureStreamingProvider.begin_streaming_load(this, false);
 
     Renderer.get().mark_bind_groups_dirty(true /* pass_only */);
   }
 
+  reload_from_source() {
+    if (!this.config.pool_key || !this.config.paths?.length || !this.image || this.bindless_handle < 0) {
+      return;
+    }
+
+    TextureStreamingProvider.begin_streaming_load(this, true);
+  }
+
+  destroy() {
+    TextureStreamingProvider.cancel_streaming_load(this);
+    TextureArrayPools.release_reservation(this);
+
+    ResourceCache.get().remove(CacheTypes.IMAGE, Name.from(this.config.name));
+
+    if (this.image && !this.config.pool_key) {
+      const old_image = this.image;
+      Renderer.get().execution_queue.push_execution(
+        () => old_image.destroy(),
+        `image_${this.physical_id}`,
+        MAX_BUFFERED_FRAMES + 1
+      );
+    }
+    this.image = null;
+    this.views = [];
+  }
+
   set_image(image) {
+    // We should not be able to set an image for a pooled (bindless-style) texture, as that breaks
+    // part of the pooling invariant.
+    if (this.config.pool_key) return;
+
     this.image = image;
     this.config.width = image.width;
     this.config.height = image.height;
@@ -260,7 +249,8 @@ export class Texture {
     this.config.type = this.config.format.includes("depth") ? "depth" : "color";
 
     if (this.config.type === "depth") {
-      this.config.clear_value = 1.0;
+      this.config.clear_value =
+        this.config.depth_clear !== undefined ? this.config.depth_clear : 1.0;
       this.config.load_op = "clear";
     } else {
       this.config.clear_value = { r: 0, g: 0, b: 0, a: 0 };
@@ -271,15 +261,25 @@ export class Texture {
   }
 
   create_view(view_config = {}) {
+    const view_dim = view_config.dimension ?? this.config.dimension;
+    let array_layer_count;
+    if (view_dim === "cube") {
+      array_layer_count = 6;
+    } else if (view_dim === "2d-array" || view_dim === "cube-array") {
+      array_layer_count = view_config.array_layers ?? this.config.depth;
+    } else {
+      // 1d, 2d or 3d textures all have exactly one array layer
+      array_layer_count = 1;
+    }
+
     const view_descriptor = {
       label: view_config.label ?? this.config.name,
       format: this.config.format,
-      dimension: view_config.dimension ?? this.config.dimension,
+      dimension: view_dim,
       aspect: view_config.aspect ?? "all",
       baseMipLevel: view_config.base_mip_level ?? 0,
       baseArrayLayer: view_config.base_array_layer ?? 0,
-      arrayLayerCount:
-        this.config.dimension === "cube" ? 6 : (view_config.array_layers ?? this.config.depth),
+      arrayLayerCount: array_layer_count,
     };
 
     if (view_config.mip_levels) {
@@ -289,44 +289,54 @@ export class Texture {
     return this.image.createView(view_descriptor);
   }
 
-  set_current_view(index) {
-    this.current_view = index;
-  }
-
   get_view(index) {
     return this.views[index];
   }
 
   copy_buffer(encoder, buffer) {
+    const origin = {
+      x: 0,
+      y: 0,
+      z: this.config.pool_key ? this.bindless_handle : 0,
+    };
     encoder.copyBufferToTexture(
       { buffer: buffer.buffer },
-      { texture: this.image },
+      { texture: this.image, origin },
       {
         width: this.config.width,
         height: this.config.height,
-        depthOrArrayLayers: this.config.depth,
+        depthOrArrayLayers: 1,
       }
     );
   }
 
   copy_texture(encoder, texture) {
-    encoder.copyTextureToTexture(
-      { texture: texture.image },
-      { texture: this.image },
-      {
-        width: texture.config.width,
-        height: texture.config.height,
-        depthOrArrayLayers: this.config.depth,
-      }
-    );
-  }
+    if (!texture || !texture.image || !this.image) return;
 
-  copy_external(encoder, image, origin = [0, 0, 0], cols = 0, rows = 0, flip_y = false) {
-    encoder.copyExternalImageToTexture(
-      { source: image, flipY: flip_y },
-      { texture: this.image, origin: origin },
-      [cols, rows]
-    );
+    const src_origin = {
+      x: 0,
+      y: 0,
+      z: texture.config.pool_key ? texture.bindless_handle : 0,
+    };
+    const dst_origin = {
+      x: 0,
+      y: 0,
+      z: this.config.pool_key ? this.bindless_handle : 0,
+    };
+    const mip_levels = Math.max(texture.config.mip_levels, 1);
+    for (let mip = 0; mip < mip_levels; mip++) {
+      let w = Math.max(1, texture.config.width >> mip);
+      let h = Math.max(1, texture.config.height >> mip);
+      if (Texture.is_compressed_format(texture.config.format)) {
+        w = Math.ceil(w / 4) * 4;
+        h = Math.ceil(h / 4) * 4;
+      }
+      encoder.copyTextureToTexture(
+        { texture: texture.image, mipLevel: mip, origin: src_origin },
+        { texture: this.image, mipLevel: mip, origin: dst_origin },
+        { width: w, height: h, depthOrArrayLayers: texture.config.depth }
+      );
+    }
   }
 
   write(
@@ -346,9 +356,8 @@ export class Texture {
     const unpadded_bytes_per_row = cols * components;
 
     // WebGPU requires bytesPerRow to be a multiple of 256 bytes
-    const align                  = 256;
-    const padded_bytes_per_row   =
-        Math.ceil(unpadded_bytes_per_row / align) * align;
+    const align = 256;
+    const padded_bytes_per_row = Math.ceil(unpadded_bytes_per_row / align) * align;
 
     // If the row length is already aligned we can upload directly,
     // otherwise we copy each row into a padded buffer.
@@ -379,6 +388,12 @@ export class Texture {
     );
   }
 
+  rename(new_name) {
+    ResourceCache.get().remove(CacheTypes.IMAGE, Name.from(this.config.name));
+    this.config.name = new_name;
+    ResourceCache.get().store(CacheTypes.IMAGE, Name.from(this.config.name), this);
+  }
+
   get physical_id() {
     return Name.from(this.config.name);
   }
@@ -407,6 +422,15 @@ export class Texture {
       }
     }
     if (this.config.b_one_view_per_mip) {
+      // Full view first (index 0) so passes that sample the full pyramid bind view 0 and can sample all mips
+      this.views.push(this.create_view(
+        {
+          ...view_config,
+          base_mip_level: 0,
+          mip_levels: this.config.mip_levels,
+          label: `${this.config.name}_full`
+        }
+      ));
       for (let i = 0; i < this.config.mip_levels; i++) {
         const config = {
           ...view_config,
@@ -419,9 +443,65 @@ export class Texture {
     }
   }
 
+  _upload_bitmap(layer, mip_level, mip_bitmap, flip_y, renderer = Renderer.get()) {
+    const targetLayer = this.config.pool_key ? this.bindless_handle + layer : layer;
+    const expected_width = Math.max(1, this.config.width >> mip_level);
+    const expected_height = Math.max(1, this.config.height >> mip_level);
+    const width = Math.min(mip_bitmap.width, expected_width);
+    const height = Math.min(mip_bitmap.height, expected_height);
+
+    renderer.device.queue.copyExternalImageToTexture(
+      { source: mip_bitmap, flipY: flip_y },
+      { texture: this.image, mipLevel: mip_level, origin: { x: 0, y: 0, z: targetLayer } },
+      [width, height]
+    );
+  }
+
+  _upload_texture_data(layer, mip_level, mip_data, renderer = Renderer.get()) {
+    if (
+      !mip_data?.data ||
+      mip_data.width < 1 ||
+      mip_data.height < 1 ||
+      mip_data.bytes_per_row < 1 ||
+      mip_data.rows_per_image < 1
+    ) {
+      throw new Error(
+        `Texture '${this.config.name}' received invalid cooked data for layer ${layer}, mip ${mip_level}.`
+      );
+    }
+    const required_bytes = mip_data.bytes_per_row * mip_data.rows_per_image;
+    if (mip_data.data.byteLength < required_bytes) {
+      throw new Error(
+        `Texture '${this.config.name}' layer ${layer}, mip ${mip_level} needs ${required_bytes} upload bytes but received ${mip_data.data.byteLength}.`
+      );
+    }
+
+    const target_layer = this.config.pool_key ? this.bindless_handle + layer : layer;
+    renderer.device.queue.writeTexture(
+      {
+        texture: this.image,
+        mipLevel: mip_level,
+        origin: { x: 0, y: 0, z: target_layer },
+      },
+      mip_data.data,
+      {
+        bytesPerRow: mip_data.bytes_per_row,
+        rowsPerImage: mip_data.rows_per_image,
+      },
+      {
+        // Compressed copies address whole physical texel blocks. The padded copy
+        // extent is valid even for logical 2x2 and 1x1 tail mips.
+        width: mip_data.copy_width ?? mip_data.width,
+        height: mip_data.copy_height ?? mip_data.height,
+        depthOrArrayLayers: 1,
+      }
+    );
+  }
+
   static get_default_sampler() {
     return TextureSampler.create({
       name: "default_sampler",
+      type: "filtering",
     });
   }
 
@@ -464,7 +544,7 @@ export class Texture {
     return cached_image;
   }
 
-  static load(paths, config) {
+  static load(config) {
     let image = ResourceCache.get().fetch(CacheTypes.IMAGE, Name.from(config.name));
 
     if (image && config.force) {
@@ -474,11 +554,21 @@ export class Texture {
 
     if (!image) {
       image = new Texture();
-      image.load(paths, config);
+      TextureArrayPools.reserve(config, image);
+      try {
+        image.load(config);
+      } catch (error) {
+        TextureArrayPools.release_reservation(image);
+        throw error;
+      }
       ResourceCache.get().store(CacheTypes.IMAGE, Name.from(config.name), image);
     }
 
     return image;
+  }
+
+  static is_compressed_format(format) {
+    return /^(bc[1-7]h?|etc2|eac|astc)-/.test(format ?? "");
   }
 
   static #default = null;
@@ -499,6 +589,25 @@ export class Texture {
     return Texture.#default;
   }
 
+  static #default_array = null;
+  static default_array() {
+    if (!Texture.#default_array) {
+      Texture.#default_array = Texture.create({
+        name: "default",
+        width: 1,
+        height: 1,
+        format: "rgba8unorm",
+        dimension: "2d-array",
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.SAMPLED,
+        clear_value: { r: 0, g: 0, b: 0, a: 0 },
+      });
+    }
+    return Texture.#default_array;
+  }
+
   static #default_cube = null;
   static default_cube() {
     if (!Texture.#default_cube) {
@@ -516,6 +625,78 @@ export class Texture {
       });
     }
     return Texture.#default_cube;
+  }
+
+  static #default_blue_noise = null;
+  static default_blue_noise() {
+    if (!Texture.#default_blue_noise) {
+      Texture.#default_blue_noise = Texture.load({
+        name: "blue_noise_32x32",
+        paths: [
+          "engine/textures/noise/blue/LDR_RGB1_0.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_1.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_2.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_3.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_4.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_5.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_6.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_7.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_8.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_9.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_10.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_11.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_12.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_13.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_14.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_15.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_16.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_17.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_18.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_19.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_20.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_21.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_22.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_23.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_24.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_25.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_26.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_27.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_28.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_29.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_30.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_31.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_32.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_33.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_34.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_46.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_47.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_48.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_49.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_50.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_51.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_52.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_53.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_54.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_55.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_56.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_57.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_58.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_59.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_60.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_61.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_62.ktx2",
+          "engine/textures/noise/blue/LDR_RGB1_63.ktx2",
+        ],
+        format: r8unorm_format,
+        dimension: "2d-array",
+        no_mips: true,
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.SAMPLED,
+        force: true,
+      });
+    }
+    return Texture.#default_blue_noise;
   }
 
   static filter_type_from_format(format) {
@@ -566,6 +747,15 @@ export class Texture {
     };
 
     return formatMap[format] || "float"; // Default to 'float' if format is not found
+  }
+
+  static filter_type_from_binding_format(format) {
+    const formatMap = {
+      "f32": "float",
+      "u32": "uint",
+      "i32": "sint",
+    };
+    return formatMap[format] || "float";
   }
 
   static stride_from_format(format) {

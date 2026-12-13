@@ -2,6 +2,11 @@ import { FreeListAllocator } from "../memory/allocator.js";
 import { TypedVector } from "../memory/container.js";
 import { Tensor } from "./math/tensor.js";
 import { LayerType } from "./ml_types.js";
+import {
+  prepare_subnet_shapes,
+  reshape_tensor
+} from "./shape_inference.js";
+import { MLTrace } from "./tick_trace.js";
 
 import { Input } from "./layers/input.js";
 import { FullyConnected } from "./layers/fully_connected.js";
@@ -14,7 +19,7 @@ import { Sigmoid } from "./layers/sigmoid.js";
 import { Softmax } from "./layers/softmax.js";
 
 import { deep_clone } from "../utility/object.js";
-import { log, warn, error } from "../utility/logging.js";
+import { log, warn } from "../utility/logging.js";
 
 /**
  * Data structure for layer properties
@@ -40,6 +45,7 @@ export class TrainingContext {
   constructor(options = {}) {
     this.learning_rate = options.learning_rate || 0.01;
     this.optimizer = options.optimizer || null;
+    this.loss_type = options.loss_type ?? LayerType.MSE;
     this.batch_size = options.batch_size || 1;
     this.momentum = options.momentum || 0;
     this.weight_decay = options.weight_decay || 0;
@@ -193,14 +199,6 @@ export class Layer {
       Layer.roots.add(layer.id);
     }
 
-    // Validate that we have a handler for this type
-    if (type && (!Layer.type_handlers.has(type) || !Layer.type_handlers.get(type).initialize)) {
-      warn(`No initializer handler registered for layer type: ${type}`);
-    } else {
-      const type_handler = Layer.type_handlers.get(type);
-      type_handler.initialize(layer);
-    }
-
     return layer.id;
   }
 
@@ -215,6 +213,27 @@ export class Layer {
   }
 
   /**
+   * Lazily initializes a layer after shape inference has prepared its properties.
+   *
+   * @param {number} id - The layer ID
+   * @returns {boolean} True if initialization ran or was unnecessary
+   */
+  static initialize_layer(id) {
+    const layer = Layer.get(id);
+    if (!layer) return false;
+
+    const handler = Layer.type_handlers.get(layer.type);
+    if (!handler || !handler.initialize) {
+      warn(`No initializer handler registered for layer type: ${layer.type}`);
+      return false;
+    }
+
+    handler.initialize(layer);
+
+    return true;
+  }
+
+  /**
    * Destroys a layer and its connections
    *
    * @param {number} id - The ID of the layer to destroy
@@ -224,13 +243,13 @@ export class Layer {
     if (!layer) return;
 
     // Disconnect from parents
-    for (let i = 0; i < layer.parent_ids.length; ++i) {
-      Layer.disconnect(layer.parent_ids.get(i), id);
+    while (layer.parent_ids.length > 0) {
+      Layer.disconnect(layer.parent_ids.get(0), id);
     }
 
     // Disconnect from children
-    for (let i = 0; i < layer.child_ids.length; ++i) {
-      Layer.disconnect(id, layer.child_ids.get(i));
+    while (layer.child_ids.length > 0) {
+      Layer.disconnect(id, layer.child_ids.get(0));
     }
 
     // Remove from storage
@@ -302,12 +321,12 @@ export class Layer {
     const layer = Layer.get(id);
     if (!layer) return false;
 
-    for (let i = 0; i < layer.parent_ids.length; ++i) {
-      Layer.disconnect(layer.parent_ids.get(i), id);
+    while (layer.parent_ids.length > 0) {
+      Layer.disconnect(layer.parent_ids.get(0), id);
     }
 
-    for (let i = 0; i < layer.child_ids.length; ++i) {
-      Layer.disconnect(id, layer.child_ids.get(i));
+    while (layer.child_ids.length > 0) {
+      Layer.disconnect(id, layer.child_ids.get(0));
     }
 
     Layer.roots.add(id);
@@ -645,6 +664,35 @@ export class Layer {
   }
 
   /**
+   * Lazily initializes all layers in a subnet after shape inference.
+   *
+   * Shape-independent layers initialize even while input shapes are pending.
+   * Shape-dependent layers wait until the prepare pass has populated the
+   * dimensions they need.
+   *
+   * @param {number} root_id - The subnet root ID
+   */
+  static initialize_subnet_layers(root_id) {
+    const subnet_layers = Layer.get_subnet_and_shared_layers(root_id);
+    for (let i = 0; i < subnet_layers.length; i++) {
+      Layer.initialize_layer(subnet_layers[i]);
+    }
+  }
+
+  static prepare_subnet(root_id) {
+    MLTrace.log("layer.forward.prepare", { root: root_id });
+
+    Layer.initialize();
+
+    prepare_subnet_shapes(root_id, {
+      get_layer: Layer.get,
+      get_subnet_and_shared_layers: Layer.get_subnet_and_shared_layers,
+    });
+
+    Layer.initialize_subnet_layers(root_id);
+  }
+
+  /**
    * Checks if a layer is an activation layer
    *
    * @param {number} id - The ID of the layer
@@ -662,35 +710,62 @@ export class Layer {
   }
 
   /**
+   * Checks if a layer is a loss layer
+   *
+   * @param {number} id - The ID of the layer
+   * @returns {boolean} True if the layer is a loss layer
+   */
+  static is_loss(id) {
+    const layer = Layer.get(id);
+    return (
+      layer &&
+      (layer.type === LayerType.MSE ||
+      layer.type === LayerType.CROSS_ENTROPY ||
+      layer.type === LayerType.BINARY_CROSS_ENTROPY)
+    );
+  }
+
+  /**
+   * Checks if a layer is an input layer
+   *
+   * @param {number} id - The ID of the layer
+   * @returns {boolean} True if the layer is an input layer
+   */
+  static is_input(id) {
+    const layer = Layer.get(id);
+    return (
+      layer &&
+      layer.type === LayerType.INPUT
+    );
+  }
+
+  /**
    * Forward pass through the network starting from a root
    *
    * @param {number} root_id - The ID of the root layer
-   * @param {Object} input - The input to the network
-   * @param {Object} target - Optional target for loss layers
    * @returns {Object} The output of the network
    */
-  static forward(root_id, input, target = null) {
-    Layer.initialize();
+  static forward(root_id) {
+    const subnet_layers = Layer.get_subnet_and_shared_layers(root_id);
+
+    MLTrace.log("layer.forward.subnet", { root: root_id, layers: subnet_layers.length });
+
+    Layer.prepare_subnet(root_id);
 
     const outputs = new Map(); // Map of layer ID to output
     const in_degree = new Map(); // Count of unprocessed parents for each layer
     const queue = []; // Queue for BFS
+    let target = null;
 
     // Calculate in-degree for all layers in the subnet
-    const subnet_layers = Layer.get_subnet_layers(root_id);
     for (let i = 0; i < subnet_layers.length; ++i) {
       const id = subnet_layers[i];
       const layer = Layer.get(id);
       in_degree.set(id, layer.parent_ids.length);
+      if (layer.parent_ids.length === 0) {
+        queue.push(id);
+      }
     }
-
-    // If root_id is not in the queue, add it (ensure we start from the specified root)
-    if (!queue.includes(root_id)) {
-      queue.push(root_id);
-    }
-
-    // Record input for the root layer
-    outputs.set(root_id, input);
 
     // Process in BFS order
     while (queue.length > 0) {
@@ -699,16 +774,10 @@ export class Layer {
 
       // Get inputs from all parents
       const layer_inputs = [];
-
-      // If this is the root, use the provided input
-      if (current_id === root_id) {
-        layer_inputs.push(input);
-      } else {
-        for (let i = 0; i < current_layer.parent_ids.length; ++i) {
-          const parent_id = current_layer.parent_ids.get(i);
-          if (outputs.has(parent_id)) {
-            layer_inputs.push(outputs.get(parent_id));
-          }
+      for (let i = 0; i < current_layer.parent_ids.length; ++i) {
+        const parent_id = current_layer.parent_ids.get(i);
+        if (outputs.has(parent_id)) {
+          layer_inputs.push(outputs.get(parent_id));
         }
       }
 
@@ -720,6 +789,10 @@ export class Layer {
       }
 
       let layer_output = Layer.process_forward(current_id, combined_input, target);
+      if (layer_output === null) {
+        return null;
+      }
+
       // Store the output
       outputs.set(current_id, layer_output);
 
@@ -765,17 +838,17 @@ export class Layer {
    *
    * @param {number} root_id - The ID of the root layer
    * @param {Object} grad_output - The gradient of the output
-   * @param {Object} target - Optional target for loss layers
    */
-  static backward(root_id, grad_output, target = null) {
-    Layer.initialize();
+  static backward(root_id, grad_output) {
+    MLTrace.log("layer.backward", { root: root_id, grad: grad_output?.shape ?? null });
 
     const gradients = new Map(); // Map of layer ID to incoming gradient
     const out_degree = new Map(); // Count of unprocessed children for each layer
     const queue = []; // Queue for BFS (in reverse)
+    let target = null;
 
     // Calculate out-degree for all layers in the subnet
-    const subnet_layers = Layer.get_subnet_layers(root_id);
+    const subnet_layers = Layer.get_subnet_and_shared_layers(root_id);
     for (let i = 0; i < subnet_layers.length; ++i) {
       const id = subnet_layers[i];
       const layer = Layer.get(id);
@@ -849,6 +922,8 @@ export class Layer {
    * @returns {Object} The layer's output
    */
   static process_forward(id, input, target = null) {
+    MLTrace.log("layer.forward.layer", { id });
+
     const layer = Layer.get(id);
     if (!layer) return input;
 
@@ -858,7 +933,9 @@ export class Layer {
       return input;
     }
 
-    return handler.forward(layer, input, target);
+    const prepared_input = reshape_tensor(input, layer?.properties?.execution_input_shape);
+    const output = handler.forward(layer, prepared_input, target);
+    return reshape_tensor(output, layer?.properties?.output_shape);
   }
 
   /**
@@ -870,6 +947,8 @@ export class Layer {
    * @returns {Object} The gradient with respect to input
    */
   static process_backward(id, grad_output, target = null) {
+    MLTrace.log("layer.backward.layer", { id });
+
     const layer = Layer.get(id);
     if (!layer) return grad_output;
 
@@ -879,7 +958,9 @@ export class Layer {
       return grad_output;
     }
 
-    return handler.backward(layer, grad_output, target);
+    const prepared_grad = reshape_tensor(grad_output, layer?.properties?.execution_output_shape);
+    const input_grad = handler.backward(layer, prepared_grad, target);
+    return reshape_tensor(input_grad, layer?.properties?.inferred_input_shape);
   }
 
   /**
@@ -891,6 +972,8 @@ export class Layer {
    * @param {number} weight_decay - The weight decay
    */
   static update_parameters(id, learning_rate, optimizer = null, weight_decay = 0) {
+    MLTrace.log("layer.update_parameters", { id });
+
     const layer = Layer.get(id);
     if (!layer || !layer.params || !layer.grad_params) return;
 

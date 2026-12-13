@@ -21,7 +21,6 @@ export class TextFragment extends Fragment {
       default: 0,
       gpu_buffer: true,
       buffer_name: "text",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
@@ -119,12 +118,13 @@ export class TextFragment extends Fragment {
             // Ensure we don't write past flags_meta if count is unexpectedly large
             chunk.flags_meta[slot + j] |= EntityFlags.DIRTY;
           }
-          chunk.mark_dirty();
+          chunk.mark_dirty("text");
 
           write_offset += count;
         }
       },
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     font: {
       ctor: Int32Array,
@@ -132,12 +132,12 @@ export class TextFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "font",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     font_size: {
       ctor: Uint32Array,
@@ -145,12 +145,12 @@ export class TextFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "font_size",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     text_color: {
       ctor: Float32Array,
@@ -158,12 +158,12 @@ export class TextFragment extends Fragment {
       default: 0,
       gpu_buffer: true,
       buffer_name: "text_color",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     text_emissive: {
       ctor: Float32Array,
@@ -171,12 +171,12 @@ export class TextFragment extends Fragment {
       default: 0,
       gpu_buffer: true,
       buffer_name: "text_emissive",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
   };
   static buffer_data = new Map(); // key → { buffer: FragmentGpuBuffer, stride: number }

@@ -1,11 +1,10 @@
-import { EntityID, DEFAULT_CHUNK_CAPACITY } from "./types.js";
-import { MAX_BUFFERED_FRAMES } from "../../minimal.js";
+import { EntityID, DEFAULT_CHUNK_CAPACITY, ROW_MASK } from "./types.js";
 import { Chunk } from "./chunk.js";
 import { Renderer } from "../../../renderer/renderer.js";
 import { Buffer, BufferSync } from "../../../renderer/buffer.js";
 import { npot } from "../../../utility/math.js";
 import { Name } from "../../../utility/names.js";
-import { log, warn, error } from "../../../utility/logging.js";
+import { warn, error } from "../../../utility/logging.js";
 
 const unmapped_state = "unmapped";
 const index_map_buffer_name = "entity_index_map";
@@ -62,7 +61,7 @@ export class EntityAllocator {
    * @param {number} instance_count - The number of instances (remains the same during migration, might change during instance update).
    */
   update_allocation(entity_id, old_chunk, old_slot, new_chunk, new_slot, instance_count) {
-    const { row: old_row } = EntityID.unpack(entity_id);
+    const { row_index: old_row } = EntityID.unpack(entity_id);
 
     // 1. Release the old slot in the old chunk.
     // We need the instance count associated *with the old slot*.
@@ -164,6 +163,9 @@ export class EntityAllocator {
     // set per-slot metadata
     chunk.gen_meta[slot] = generation;
     chunk.icnt_meta[slot] = count;
+
+    chunk.mark_dirty();
+
   }
 
   /**
@@ -177,10 +179,12 @@ export class EntityAllocator {
     if (count > 0) {
       chunk.free_rows(slot, count);
       for (let i = 0; i < count; i++) {
+        const row = EntityID.make_row_field(slot + i, chunk.chunk_index);
+        this.row_to_entity_id.delete(row);
         chunk.flags_meta[slot + i] = 0;
+        chunk.icnt_meta[slot + i] = 0;
+        chunk.gen_meta[slot + i] = 0;
       }
-      chunk.icnt_meta[slot] = 0;
-      chunk.gen_meta[slot] = 0;
       chunk.mark_dirty();
     }
   }
@@ -232,68 +236,61 @@ export class FragmentGpuBuffer {
   static entity_index_map_buffer = null;
   static entity_flags_buffer = null;
   static initial_max_rows = 1024;
-  static need_full_flush = false;
+  static need_full_flush = true;
+  static invalid_row = 0xffffffff;
 
   /**
    * @param {string} name - base name for GPU and CPU buffers
    * @param {number} max_rows - initial number of rows
    * @param {number} byte_stride - bytes per row
-   * @param {number} [cpu_buffer_count=0] - number of CPU readback buffers to create
+   * @param {boolean} [cpu_readback=false] - whether to create CPU readback buffers
    * @param {boolean} [dispatch=true] - whether to dispatch events when buffer changes
    * @param {number} [usage=GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST] - GPU buffer usage flags
    * @param {typeof import('../fragment.js').Fragment | null} [fragment_class_ref=null] - Reference to the fragment class
    * @param {string | null} [config_key_within_fragment=null] - Key for buffer/field config within the fragment class
    * @param {function | null} [sync_target_accessor=null] - Function to get target view for sync operation
+   * @param {boolean} [global_binding=false] - Whether this buffer is bound globally
+   * @param {number} [capacity_multiplier=1] - Multiplier applied to capacity on resize
    */
   constructor(
     name,
     max_rows,
     byte_stride,
-    cpu_buffer_count = 0,
+    cpu_readback = false,
     dispatch = true,
     usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     fragment_class_ref = null,
     config_key_within_fragment = null,
     sync_target_accessor = null,
-    global_binding = false
+    global_binding = false,
+    capacity_multiplier = 1
   ) {
     this.name = name;
     this.max_rows = max_rows;
     this.byte_stride = byte_stride;
     this.usage = usage;
     this.dispatch = dispatch;
-    this.cpu_buffer_count = cpu_buffer_count;
+    this.cpu_readback = cpu_readback;
     this.fragment_class_ref = fragment_class_ref;
     this.config_key_within_fragment = config_key_within_fragment;
     this.sync_target_accessor = sync_target_accessor;
     this.global_binding = global_binding;
+    this.capacity_multiplier = Math.max(1, Number(capacity_multiplier) || 1);
 
     // initial GPU buffer
     this.buffer = Buffer.create({
       name: this.name,
-      size: this.max_rows * this.byte_stride,
+      size: this.max_rows * (this.byte_stride / 4) * this.capacity_multiplier,
       usage: this.usage,
       force: true,
       dispatch: this.dispatch,
+      cpu_readback: this.cpu_readback,
     });
-
-    // allocate CPU readback buffers if requested
-    if (this.cpu_buffer_count > 0) {
-      this.cpu_buffers = new Array(this.cpu_buffer_count);
-      for (let i = 0; i < this.cpu_buffer_count; ++i) {
-        const cpu_buf_name = `${this.name}_cpu_${i}`;
-        this.cpu_buffers[i] = Buffer.create({
-          name: cpu_buf_name,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-          size: this.max_rows * this.byte_stride,
-          force: true,
-          dispatch: this.dispatch,
-        });
-      }
-    }
 
     // track exact buffer segments (chunk + row range) needing CPU sync
     this.pending_sync_segments = [];
+    this.readback_sync_segments = [];
+    this.readback_in_progress = false;
 
     FragmentGpuBuffer.all_buffers.push(this);
   }
@@ -320,13 +317,13 @@ export class FragmentGpuBuffer {
       return; // Prevent partial/incorrect write
     }
 
-    const required_end_byte = byte_offset + write_bytes;
-    const write_elements = row_count * (this.byte_stride / packed_chunk_data.BYTES_PER_ELEMENT);
+    const required_logical_rows = Math.ceil((byte_offset + write_bytes) / this.byte_stride);
+    const required_end_byte = required_logical_rows * this.byte_stride * this.capacity_multiplier;
+    const write_elements = Math.ceil(row_count * (this.byte_stride / packed_chunk_data.BYTES_PER_ELEMENT));
 
     // Grow buffer if needed
     if (required_end_byte > this.buffer.config.size) {
-      const needed_rows = Math.ceil(required_end_byte / this.byte_stride);
-      this._resize_buffer(npot(needed_rows)); // Resize based on rows
+      this._resize_buffer(npot(required_logical_rows)); // Resize based on logical rows; multiplier is applied in _resize_buffer
     }
 
     // Write the packed data
@@ -337,109 +334,108 @@ export class FragmentGpuBuffer {
     );
 
     // record exactly which rows need CPU readback
-    if (chunk_for_sync && row_count > 0) {
+    if (this.cpu_readback && chunk_for_sync && row_count > 0) {
       this.pending_sync_segments.push({ chunk: chunk_for_sync, base_row, row_count });
-    }
-  }
-
-  /**
-   * Enqueue GPU→CPU copies for all CPU-readback buffers via the given encoder.
-   */
-  copy_to_cpu_buffers(encoder) {
-    if (!this.cpu_buffer_count) return;
-
-    const buffered_frame = Renderer.get().get_buffered_frame_number();
-    const cpu_buf = this.cpu_buffers[buffered_frame % this.cpu_buffer_count];
-
-    if (cpu_buf.buffer.mapState === unmapped_state) {
-      this.buffer.copy_buffer(encoder, 0, cpu_buf);
     }
   }
 
   /**
    * Read back the CPU buffer for the given frame into 'array'.
    */
-  async sync_buffers() {
+  async readback_buffers() {
     // Return early if no CPU readbacks or no pending segments
-    if (!this.cpu_buffer_count) return;
+    if (
+      !this.cpu_readback ||
+      this.readback_in_progress ||
+      this.pending_sync_segments.length === 0
+    ) {
+      return;
+    }
 
     // Map the entire CPU buffer once for reading
     const buffered_frame = Renderer.get().get_buffered_frame_number();
-    const cpu_buf = this.cpu_buffers[buffered_frame % this.cpu_buffer_count];
-    if (cpu_buf.buffer.mapState !== unmapped_state) return;
+    const source_buffer = this.buffer;
+    const cpu_buf = source_buffer.cpu_buffers[buffered_frame];
+    if (cpu_buf.mapState !== unmapped_state) return;
 
-    const gpu_buffer = cpu_buf.buffer;
-    await gpu_buffer.mapAsync(GPUMapMode.READ);
-    const mapped_range = gpu_buffer.getMappedRange();
+    // Reuse two lists so updates during mapAsync belong to the next readback,
+    // never to the older staging buffer currently being mapped.
+    const readback_segments = this.pending_sync_segments;
+    this.pending_sync_segments = this.readback_sync_segments;
+    this.readback_sync_segments = readback_segments;
+    this.readback_in_progress = true;
 
-    const segments = this.pending_sync_segments;
-    if (segments.length === 0) return;
+    try {
+      await cpu_buf.mapAsync(GPUMapMode.READ);
 
-    if (this.sync_target_accessor) {
-      // Flags-buffer sync
-      for (const { chunk, count } of segments) {
-        const chunk_base = FragmentGpuBuffer._get_dense_chunk_base(chunk);
-        if (chunk_base === 0xffffffff) continue; // truly empty chunk
+      // Resizing replaces the entire GPU allocation and schedules a full flush.
+      // Its old readback must not overwrite CPU state belonging to the new one.
+      if (this.buffer !== source_buffer) return;
 
-        const target_view = this.sync_target_accessor(chunk);
-        if (!target_view) continue;
-
-        const offset_bytes = chunk_base * this.byte_stride;
-        const slice = new Uint32Array(mapped_range, offset_bytes, count);
-
-        let packed_idx = 0;
-        const global_base = chunk.chunk_index * DEFAULT_CHUNK_CAPACITY;
-        const dense_map = FragmentGpuBuffer.cpu_dense_map;
-        for (let local = 0; local < DEFAULT_CHUNK_CAPACITY; local++) {
-          const global_row = global_base + local;
-          if (dense_map[global_row] === 0xffffffff) continue;
-          target_view[local] = slice[packed_idx++];
+      const mapped_range = cpu_buf.getMappedRange();
+      for (let i = 0; i < readback_segments.length; i++) {
+        const segment = readback_segments[i];
+        const byte_offset = segment.base_row * this.byte_stride;
+        const byte_length = segment.row_count * this.byte_stride;
+        if (
+          !Number.isInteger(segment.base_row) ||
+          segment.base_row < 0 ||
+          !Number.isInteger(segment.row_count) ||
+          segment.row_count < 0 ||
+          byte_offset + byte_length > mapped_range.byteLength
+        ) {
+          throw new Error(
+            `Invalid readback segment for '${this.name}': base row ${segment.base_row}, ` +
+              `row count ${segment.row_count}, byte offset ${byte_offset}, ` +
+              `byte length ${byte_length}, mapped size ${mapped_range.byteLength} bytes.`
+          );
         }
       }
-    } else {
-      // Individual-field buffer sync
-      const frag_id = this.fragment_class_ref.id;
-      const field_key = this.config_key_within_fragment;
-      const spec = this.fragment_class_ref.fields[field_key];
-      const elems_per_row = spec.elements;
-      const dense_map = FragmentGpuBuffer.cpu_dense_map;
 
-      for (const { chunk, count } of segments) {
-        const frag_views = chunk.fragment_views[frag_id];
-        if (!frag_views) continue;
-        const target_view = frag_views[field_key];
-        if (!target_view) continue;
+      if (this.sync_target_accessor) {
+        for (const { chunk, base_row, row_count } of readback_segments) {
+          const target_view = this.sync_target_accessor(chunk);
+          if (!target_view) continue;
 
-        const chunk_base = FragmentGpuBuffer._get_dense_chunk_base(chunk);
-        if (chunk_base === 0xffffffff) continue; // truly empty chunk
-
-        const offset_bytes = chunk_base * this.byte_stride;
-        const element_count = (count * this.byte_stride) / spec.ctor.BYTES_PER_ELEMENT;
-        const slice = new spec.ctor(mapped_range, offset_bytes, element_count);
-
-        let packed_idx = 0;
-        for (let local = 0; local < DEFAULT_CHUNK_CAPACITY; local++) {
-          const global_row = chunk.chunk_index * DEFAULT_CHUNK_CAPACITY + local;
-          if (dense_map[global_row] === 0xffffffff) continue;
-          for (let e = 0; e < elems_per_row; e++) {
-            target_view[local * elems_per_row + e] = slice[packed_idx * elems_per_row + e];
-          }
-          packed_idx++;
+          const offset_bytes = base_row * this.byte_stride;
+          const slice = new Uint32Array(mapped_range, offset_bytes, row_count);
+          target_view.set(slice.subarray(0, Math.min(row_count, target_view.length)), 0);
         }
+      } else {
+        const frag_id = this.fragment_class_ref.id;
+        const field_key = this.config_key_within_fragment;
+        const spec = this.fragment_class_ref.fields[field_key];
+
+        for (const { chunk, base_row, row_count } of readback_segments) {
+          const frag_views = chunk.fragment_views[frag_id];
+          if (!frag_views) continue;
+          const target_view = frag_views[field_key];
+          if (!target_view) continue;
+
+          const offset_bytes = base_row * this.byte_stride;
+          const element_count = (row_count * this.byte_stride) / spec.ctor.BYTES_PER_ELEMENT;
+          const slice = new spec.ctor(mapped_range, offset_bytes, element_count);
+          target_view.set(slice.subarray(0, Math.min(element_count, target_view.length)), 0);
+        }
+      }
+    } catch (readback_error) {
+      throw Buffer.create_readback_error(cpu_buf, readback_error);
+    } finally {
+      // Never clear updates queued while this readback was awaiting its map.
+      readback_segments.length = 0;
+      this.readback_in_progress = false;
+      if (cpu_buf.mapState === "mapped") {
+        cpu_buf.unmap();
       }
     }
-
-    // Unmap and clear segments
-    gpu_buffer.unmap();
-
-    segments.length = 0;
   }
 
   _resize_buffer(new_max_rows) {
     if (new_max_rows == this.max_rows) return;
 
     this.max_rows = new_max_rows;
-    const new_size = this.max_rows * this.byte_stride;
+    const new_size =
+      this.max_rows * (this.byte_stride / 4) * this.capacity_multiplier;
 
     // resize GPU buffer
     this.buffer = Buffer.create({
@@ -448,25 +444,16 @@ export class FragmentGpuBuffer {
       usage: this.usage,
       force: true,
       dispatch: this.dispatch,
+      cpu_readback: this.cpu_readback,
     });
+    // The replacement is repopulated by the full flush below. Pending ranges
+    // for its predecessor cannot be read from the new staging buffers yet.
+    this.pending_sync_segments.length = 0;
     // NOTE: Data from the old buffer is NOT automatically copied here.
     // If resizing needs to preserve existing data, a GPU copy operation
     // from old_buffer to the new this.buffer would be needed before
     // releasing the old_buffer. For simplicity, assuming buffers are
     // fully updated after resize or that data preservation isn't needed here.
-
-    // resize CPU buffers as well
-    if (this.cpu_buffer_count > 0) {
-      for (let i = 0; i < this.cpu_buffer_count; ++i) {
-        this.cpu_buffers[i] = Buffer.create({
-          name: `${this.name}_cpu_${i}`,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-          size: new_size,
-          force: true,
-          dispatch: this.dispatch,
-        });
-      }
-    }
 
     if (this.global_binding) {
       Renderer.get().refresh_global_shader_bindings();
@@ -485,7 +472,7 @@ export class FragmentGpuBuffer {
       index_map_buffer_name, // name
       this.initial_max_rows, // max_rows
       4, // 4 bytes per row (Uint32)
-      0, // cpu_buffer_count
+      false, // cpu_readback
       true, // dispatch
       GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       null, // fragment_class_ref
@@ -533,7 +520,8 @@ export class FragmentGpuBuffer {
           const has_valid_gpu_data =
             typeof buffer_config.gpu_data === "function" ||
             typeof buffer_config.gpu_data === "string";
-          if (!buffer_config || (!has_valid_fields && !has_valid_gpu_data)) {
+          const has_valid_global_data = typeof buffer_config.global_data === "function";
+          if (!buffer_config || (!has_valid_fields && !has_valid_gpu_data && !has_valid_global_data)) {
             error(
               `Invalid config for custom GPU buffer '${buffer_key}' in fragment '${Name.string(frag_id)}'`
             );
@@ -559,22 +547,38 @@ export class FragmentGpuBuffer {
 
           const valid_buffer =
             buffer_config.stride > 0 &&
-            ((fields_in_buffer.length > 0 && !has_valid_gpu_data) || has_valid_gpu_data);
+            (
+              (fields_in_buffer.length > 0 && !has_valid_gpu_data && !has_valid_global_data) ||
+              has_valid_gpu_data ||
+              has_valid_global_data
+            );
 
           // use offline-computed stride
           if (valid_buffer) {
             const actual_gpu_buffer_key = buffer_config.buffer_name;
             fragment_class.field_key_map.set(buffer_key, actual_gpu_buffer_key);
 
+            // Determine initial row capacity using max buffer_multiplier across included fields
+            let effective_multiplier = 1;
+            for (let j = 0; j < fields_in_buffer.length; j++) {
+              const fname = fields_in_buffer[j];
+              const fspec = fragment_class.fields[fname];
+              const m = typeof fspec?.buffer_multiplier === "number" ? fspec.buffer_multiplier : 1;
+              if (m > effective_multiplier) effective_multiplier = m;
+            }
+
             const flat_buf = new FragmentGpuBuffer(
               actual_gpu_buffer_key,
               FragmentGpuBuffer.initial_max_rows,
               buffer_config.stride,
-              buffer_config.cpu_readback ? MAX_BUFFERED_FRAMES : 0,
+              buffer_config.cpu_readback,
               dispatch,
               buffer_config.usage,
               fragment_class,
-              buffer_key
+              buffer_key,
+              null,
+              false,
+              effective_multiplier
             );
 
             fragment_class.buffer_data.set(buffer_config.buffer_name, {
@@ -619,15 +623,20 @@ export class FragmentGpuBuffer {
         const actual_gpu_buffer_key = field_spec.buffer_name;
         fragment_class.field_key_map.set(field_name, actual_gpu_buffer_key);
 
+        const multiplier = typeof field_spec.buffer_multiplier === "number" ? field_spec.buffer_multiplier : 1;
+
         const flat_buf = new FragmentGpuBuffer(
           actual_gpu_buffer_key,
           FragmentGpuBuffer.initial_max_rows,
           byte_stride,
-          field_spec.cpu_readback ? MAX_BUFFERED_FRAMES : 0,
+          field_spec.cpu_readback,
           dispatch,
           field_spec.usage,
           fragment_class,
-          field_name
+          field_name,
+          null,
+          false,
+          multiplier
         );
 
         fragment_class.buffer_data.set(field_spec.buffer_name, {
@@ -643,143 +652,101 @@ export class FragmentGpuBuffer {
         entity_flags_buffer_name, // name
         FragmentGpuBuffer.initial_max_rows, // max rows
         4, // 4 bytes per row (Uint32 flags)
-        MAX_BUFFERED_FRAMES, // CPU-readback count
+        true, // CPU-readback
         dispatch, // dispatch events?
         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         null, // fragment_class_ref
         null, // config_key_within_fragment
         (chunk) => chunk.flags_meta // sync_target_accessor for entity_flags
       );
-
-      Renderer.get().mark_bind_groups_dirty(true);
     }
   }
 
   /**
    * Flush all fragment SSBOs.
-   * - Build a global row→dense_index table and repack *every* buffer tightly by that index.
+   * - Upload dirty chunks into stable chunk-sized regions keyed by row field.
+   * - Only fall back to a full flush when buffers are recreated/resized.
    */
   static flush_gpu_buffers(allocator) {
     // if nothing dirty and no buffer requested a full-chunk repack, bail
     if (Chunk.dirty.size === 0 && !FragmentGpuBuffer.need_full_flush) return;
 
-    // Build row→dense_index map
     const total_rows = Chunk.max_allocated_row();
-    const dense_map = (FragmentGpuBuffer.cpu_dense_map = new Uint32Array(total_rows));
-    const row_map = allocator.row_to_entity_id;
-    let next_dense = 0;
-    for (let r = 0; r < total_rows; r++) {
-      dense_map[r] =
-        row_map.get(r) !== undefined && row_map.get(r) !== null ? next_dense++ : 0xffffffff;
-    }
-    // Upload the lookup SSBO
-    this.entity_index_map_buffer.update_chunk(0, dense_map, total_rows);
+    const resized = this._ensure_all_buffer_capacity(total_rows);
+    const force_full_flush = FragmentGpuBuffer.need_full_flush || resized;
 
-    // Instead of full repack, only update those chunks that were dirtied
-    for (const chunk of Chunk.dirty) {
-      const chunk_base = this._get_dense_chunk_base(chunk);
-      if (chunk_base === 0xffffffff) continue; // truly empty chunk
+    const chunks_to_upload = force_full_flush
+      ? Chunk.all_chunks.filter(Boolean)
+      : Array.from(Chunk.dirty);
 
-      // Pack & upload entity flags
-      const flags_packed = new Uint32Array(DEFAULT_CHUNK_CAPACITY);
-      let packed_size = 0;
-      for (let local_index = 0; local_index < DEFAULT_CHUNK_CAPACITY; local_index++) {
-        const row = chunk.chunk_index * DEFAULT_CHUNK_CAPACITY + local_index;
-        const di = dense_map[row];
-        if (di === 0xffffffff) continue;
-        flags_packed[packed_size++] = chunk.flags_meta[local_index];
-      }
-      this.entity_flags_buffer.update_chunk(chunk_base, flags_packed, packed_size, chunk);
+    this._flush_global_gpu_buffers(force_full_flush);
 
-      // 1) Combined buffers on this chunk
-      for (let i = 0; i < chunk.fragments.length; i++) {
-        const fragment = chunk.fragments[i];
-        if (!fragment) continue;
-
-        if (fragment.gpu_buffers) {
-          for (const [buffer_key, cfg] of Object.entries(fragment.gpu_buffers)) {
-            const buf_data = fragment.buffer_data.get(cfg.buffer_name);
-            const packed =
-              typeof cfg.gpu_data === "function"
-                ? cfg.gpu_data.call(this, chunk, fragment)
-                : this._pack_combined_chunk_data(chunk, fragment, buffer_key);
-            if (packed?.packed_data.byteLength) {
-              buf_data.buffer.update_chunk(chunk_base, packed.packed_data, packed.row_count, chunk);
-            }
-          }
-        }
-
-        // 2) Individual field buffers
-        for (const [field_name, spec] of Object.entries(fragment.fields)) {
-          if (!spec.gpu_buffer) continue;
-          const buf_data = fragment.buffer_data.get(spec.buffer_name);
-          const packed = this._pack_chunk_field_data(chunk, fragment.id, field_name);
-          if (packed?.packed_data.byteLength) {
-            buf_data.buffer.update_chunk(chunk_base, packed.packed_data, packed.row_count, chunk);
-          }
-        }
-      }
+    for (let i = 0; i < chunks_to_upload.length; i++) {
+      const chunk = chunks_to_upload[i];
+      this._upload_chunk_index_map(allocator, chunk);
+      this._upload_chunk_buffers(chunk, force_full_flush);
     }
 
-    // If we need a full flush, repack all chunks
-    if (FragmentGpuBuffer.need_full_flush) {
-      for (let i = 0; i < Chunk.all_chunks.length; i++) {
-        const chunk = Chunk.all_chunks[i];
-        if (!chunk || Chunk.dirty.has(chunk)) continue;
+    FragmentGpuBuffer.need_full_flush = false;
+  }
 
-        const chunk_base = this._get_dense_chunk_base(chunk);
-        if (chunk_base === 0xffffffff) continue; // truly empty chunk
+  static _flush_global_gpu_buffers(force = false) {
+    const dirty_global_buffers = new Set();
 
-        // Pack & upload entity flags
-        const flags_packed = new Uint32Array(DEFAULT_CHUNK_CAPACITY);
-        let packed_size = 0;
-        for (let local_index = 0; local_index < DEFAULT_CHUNK_CAPACITY; local_index++) {
-          const row = chunk.chunk_index * DEFAULT_CHUNK_CAPACITY + local_index;
-          const di = dense_map[row];
-          if (di === 0xffffffff) continue;
-          flags_packed[packed_size++] = chunk.flags_meta[local_index];
-        }
-        this.entity_flags_buffer.update_chunk(chunk_base, flags_packed, packed_size, chunk);
-
-        // 1) Combined buffers on this chunk
+    if (!force) {
+      for (const chunk of Chunk.dirty) {
         for (let i = 0; i < chunk.fragments.length; i++) {
           const fragment = chunk.fragments[i];
-          if (!fragment) continue;
-
-          if (fragment.gpu_buffers) {
-            for (const [buffer_key, cfg] of Object.entries(fragment.gpu_buffers)) {
-              const buf_data = fragment.buffer_data.get(cfg.buffer_name);
-              const packed =
-                typeof cfg.gpu_data === "function"
-                  ? cfg.gpu_data.call(this, chunk, fragment)
-                  : this._pack_combined_chunk_data(chunk, fragment, buffer_key);
-              if (packed?.packed_data.byteLength) {
-                buf_data.buffer.update_chunk(
-                  chunk_base,
-                  packed.packed_data,
-                  packed.row_count,
-                  chunk
-                );
-              }
-            }
+          if (!fragment?.gpu_buffers) {
+            continue;
           }
 
-          // 2) Individual field buffers
-          for (const [field_name, spec] of Object.entries(fragment.fields)) {
-            if (!spec.gpu_buffer) continue;
-            const buf_data = fragment.buffer_data.get(spec.buffer_name);
-            const packed = this._pack_chunk_field_data(chunk, fragment.id, field_name);
-            if (packed?.packed_data.byteLength) {
-              buf_data.buffer.update_chunk(chunk_base, packed.packed_data, packed.row_count, chunk);
+          for (const [buffer_key, cfg] of Object.entries(fragment.gpu_buffers)) {
+            if (typeof cfg.global_data !== "function") {
+              continue;
+            }
+
+            if (chunk.dirty_buffers.has(buffer_key)) {
+              dirty_global_buffers.add(`${fragment.id}:${buffer_key}`);
             }
           }
         }
       }
-      // clear our full-flush set
-      FragmentGpuBuffer.need_full_flush = false;
     }
 
-    Renderer.get().mark_bind_groups_dirty(true);
+    const processed = new Set();
+
+    for (let i = 0; i < FragmentGpuBuffer.all_buffers.length; i++) {
+      const gpu_buffer = FragmentGpuBuffer.all_buffers[i];
+      const fragment = gpu_buffer.fragment_class_ref;
+      const buffer_key = gpu_buffer.config_key_within_fragment;
+      const cfg = fragment?.gpu_buffers?.[buffer_key];
+
+      if (!cfg || typeof cfg.global_data !== "function") {
+        continue;
+      }
+
+      const global_buffer_id = `${fragment.id}:${buffer_key}`;
+      if (processed.has(global_buffer_id)) {
+        continue;
+      }
+
+      if (!force && !dirty_global_buffers.has(global_buffer_id)) {
+        continue;
+      }
+
+      const buf_data = fragment.buffer_data.get(cfg.buffer_name);
+      if (!buf_data) {
+        continue;
+      }
+
+      const packed = cfg.global_data.call(this, fragment);
+      if (packed?.packed_data && packed.row_count > 0) {
+        buf_data.buffer.update_chunk(0, packed.packed_data, packed.row_count);
+      }
+
+      processed.add(global_buffer_id);
+    }
   }
 
   /**
@@ -810,22 +777,12 @@ export class FragmentGpuBuffer {
   }
 
   /**
-   * Copies all GPU buffers to the CPU.
-   * @param {GPUCommandEncoder} encoder - The command encoder.
-   */
-  static copy_to_cpu_buffers(encoder) {
-    for (let i = 0; i < this.all_buffers.length; i++) {
-      this.all_buffers[i].copy_to_cpu_buffers(encoder);
-    }
-  }
-
-  /**
    * Sync all GPU buffers down to the CPU.
    */
   static async sync_all_buffers() {
     for (let i = 0; i < this.all_buffers.length; i++) {
       const buffer = this.all_buffers[i];
-      BufferSync.request_sync(buffer);
+      BufferSync.request_readback(buffer);
     }
   }
 
@@ -846,24 +803,9 @@ export class FragmentGpuBuffer {
     if (!field_view) {
       return null;
     }
-    // Pack the field data based on dense mapping to avoid stale holes
-    const row_capacity = DEFAULT_CHUNK_CAPACITY;
-    const total_elements = field_view.length;
-    const elements_per_row = total_elements / row_capacity;
-    const packed_buffer = new field_view.constructor(total_elements);
-    const dense_map = FragmentGpuBuffer.cpu_dense_map;
-    let packed_index = 0;
-    for (let local_index = 0; local_index < row_capacity; local_index++) {
-      const row = chunk.chunk_index * row_capacity + local_index;
-      if (dense_map[row] === 0xffffffff) continue;
-      const src_start = local_index * elements_per_row;
-      const src_end = src_start + elements_per_row;
-      const dest_offset = packed_index * elements_per_row;
-      packed_buffer.set(field_view.subarray(src_start, src_end), dest_offset);
-      packed_index++;
-    }
-    return { packed_data: packed_buffer, row_count: packed_index };
+    return { packed_data: field_view, row_count: DEFAULT_CHUNK_CAPACITY };
   }
+
 
   /**
    * Packs data for a specific combined buffer definition of a fragment type.
@@ -927,13 +869,8 @@ export class FragmentGpuBuffer {
     const total_elements = row_count * num_buffer_elements;
     const packed_buffer = new first_field.ctor(total_elements);
 
-    // Iterate rows and pack based on dense mapping to avoid stale holes
-    const dense_map = FragmentGpuBuffer.cpu_dense_map;
-    let packed_index = 0;
     for (let local_index = 0; local_index < row_count; local_index++) {
-      const row = chunk.chunk_index * row_count + local_index;
-      if (dense_map[row] === 0xffffffff) continue;
-      const dest_row_base_offset = packed_index * num_buffer_elements;
+      const dest_row_base_offset = local_index * num_buffer_elements;
       for (let j = 0; j < field_details.length; j++) {
         const field_detail = field_details[j];
         const src_start = local_index * field_detail.element_size;
@@ -941,488 +878,106 @@ export class FragmentGpuBuffer {
         const dest_offset = dest_row_base_offset + field_detail.offset_in_stride;
         packed_buffer.set(field_detail.view.subarray(src_start, src_end), dest_offset);
       }
-      packed_index++;
     }
 
-    return { packed_data: packed_buffer, row_count: packed_index };
+    return { packed_data: packed_buffer, row_count: row_count };
   }
 
-  static _get_dense_chunk_base(chunk) {
-    const dense_map = FragmentGpuBuffer.cpu_dense_map;
-    const chunk_global_start = chunk.chunk_index * DEFAULT_CHUNK_CAPACITY;
-    let chunk_base = 0xffffffff;
-    for (let local = 0; local < DEFAULT_CHUNK_CAPACITY; local++) {
-      const g = chunk_global_start + local;
-      if (dense_map[g] !== 0xffffffff) {
-        chunk_base = dense_map[g];
-        break;
+  static _ensure_all_buffer_capacity(total_rows) {
+    let resized = false;
+    for (let i = 0; i < FragmentGpuBuffer.all_buffers.length; i++) {
+      const gpu_buffer = FragmentGpuBuffer.all_buffers[i];
+      const cfg =
+        gpu_buffer.fragment_class_ref?.gpu_buffers?.[gpu_buffer.config_key_within_fragment] ?? null;
+      if (cfg && typeof cfg.global_data === "function") {
+        continue;
+      }
+      if (gpu_buffer.max_rows < total_rows) {
+        gpu_buffer._resize_buffer(npot(total_rows));
+        resized = true;
       }
     }
-    return chunk_base;
-  }
-}
-
-/**
- * EntityLinearDataContainer is a memory management system for variable-sized entity fragment data.
- *
- * This class provides efficient storage and retrieval of entity-related data using a paged memory
- * allocation strategy. It organizes data into fixed-size pages (TypedArrays) and manages free space
- * within these pages using linked lists of free blocks.
- *
- * Key features:
- * - Paged memory allocation to avoid large contiguous memory requirements
- * - Free list management for efficient space reuse
- * - Support for variable-sized data per entity
- * - Automatic page allocation when existing pages are full
- * - Memory compaction to reduce fragmentation
- *
- * The container is particularly useful for storing component data in an ECS (Entity Component System)
- * architecture, where entities may have varying amounts of data that need to be efficiently stored
- * and accessed.
- *
- * @example
- * // Create a container for Float32 data with 1024 elements per page
- * const transform_data = new EntityLinearDataContainer(Float32Array, 1024);
- *
- * // Allocate space for an entity's transform data
- * const data = new Float32Array([x, y, z, rx, ry, rz, rw, sx, sy, sz]);
- * transform_data.allocate(entity_id, data);
- *
- * // Later, retrieve or update the data
- * const entity_data = transform_data.get_data(entity_id);
- */
-
-// Simple structure to represent a free block within a page
-class FreeBlock {
-  constructor(start, count) {
-    this.start = start;
-    this.count = count;
-    this.next = null; // For linking in a free list
-  }
-}
-
-export class EntityLinearDataContainer {
-  static DEFAULT_PAGE_SIZE = 1024; // Or choose a suitable size
-
-  constructor(
-    container_type = Uint32Array,
-    page_size = EntityLinearDataContainer.DEFAULT_PAGE_SIZE
-  ) {
-    this.container_type = container_type;
-    this.page_size = page_size;
-    this.pages = []; // Array of TypedArrays (pages)
-    this.page_free_lists = []; // Array of linked lists (heads) of FreeBlocks for each page
-    this.entity_indices = new Map(); // entity -> { page_index, start_in_page, count }
+    return resized;
   }
 
-  /**
-   * Allocates space for a new data item and stores the data.
-   * @param {number} entity - The entity ID.
-   * @param {ArrayBufferView} data - A TypedArray containing the new data.
-   * @returns {object | null} The allocation details or null on failure.
-   */
-  allocate(entity, data) {
-    if (this.entity_indices.has(entity)) {
-      warn(`Entity ${entity} already has data allocated. Use update() instead.`);
-      return this.get_metadata(entity);
-    }
-    const count = data.length;
-    const allocation_info = this._find_or_allocate_space(count);
-
-    if (!allocation_info) return null; // Allocation failed
-
-    const { page_index, block, prev_block } = allocation_info;
-    const start_in_page = this._use_free_block(page_index, block, prev_block, count);
-
-    // Store data
-    this.pages[page_index].set(data, start_in_page);
-
-    // Store metadata
-    const metadata = { page_index, start_in_page, count };
-    this.entity_indices.set(entity, metadata);
-
-    return metadata;
+  static _get_chunk_base(chunk) {
+    return chunk.chunk_index * DEFAULT_CHUNK_CAPACITY;
   }
 
-  /**
-   * Removes an entity's data, marking the space as free.
-   * @param {number} entity - The entity ID.
-   */
-  remove(entity) {
-    const metadata = this.entity_indices.get(entity);
-    if (!metadata) return;
+  static _build_chunk_index_map_data(allocator, chunk) {
+    const row_map = allocator.row_to_entity_id;
+    const chunk_base = this._get_chunk_base(chunk);
+    const index_map = new Uint32Array(DEFAULT_CHUNK_CAPACITY);
+    index_map.fill(FragmentGpuBuffer.invalid_row);
 
-    // Mark the space as free
-    this._add_to_free_list(metadata.page_index, metadata.start_in_page, metadata.count);
-
-    // Remove entity metadata
-    this.entity_indices.delete(entity);
-  }
-
-  /**
-   * Updates the data for an existing entity. This might involve reallocation if size changes significantly.
-   * @param {number} entity - The entity ID.
-   * @param {ArrayBufferView} new_data - A TypedArray containing the new data.
-   */
-  update(entity, new_data) {
-    const current_metadata = this.entity_indices.get(entity);
-    if (!current_metadata) {
-      // If entity doesn't exist, allocate new space for it
-      this.allocate(entity, new_data);
-      return;
+    for (let local_index = 0; local_index < DEFAULT_CHUNK_CAPACITY; local_index++) {
+      const row = chunk_base + local_index;
+      if (row_map.get(row) !== undefined && row_map.get(row) !== null) {
+        index_map[local_index] = row;
+      }
     }
 
-    const new_count = new_data.length;
-
-    // If the new data fits exactly in the old spot
-    if (new_count === current_metadata.count) {
-      this.pages[current_metadata.page_index].set(new_data, current_metadata.start_in_page);
-      // Metadata (page_index, start_in_page, count) remains the same
-    } else {
-      // Size changed, requires re-allocation
-      // 1. Free the old block
-      this.remove(entity); // remove handles freeing the block and deleting old metadata
-      // 2. Allocate a new block
-      this.allocate(entity, new_data); // allocate handles finding space, copying data, and setting new metadata
-    }
+    return index_map;
   }
 
-  /**
-   * Retrieves the metadata for a specific entity.
-   * @param {number} entity - The entity ID.
-   * @returns {{page_index: number, start_in_page: number, count: number}|null} Metadata or null if not found.
-   */
-  get_metadata(entity) {
-    return this.entity_indices.get(entity) || null;
-  }
-
-  /**
-   * Retrieves the data for a specific entity as a Subarray.
-   * Note: Modifying the returned subarray directly modifies the underlying page data.
-   * @param {number} entity - The entity ID.
-   * @returns {TypedArray|null} A subarray view of the entity's data or null if not found.
-   */
-  get_data_for_entity(entity) {
-    const metadata = this.get_metadata(entity);
-    if (!metadata) return null;
-
-    return this.pages[metadata.page_index].subarray(
-      metadata.start_in_page,
-      metadata.start_in_page + metadata.count
+  static _upload_chunk_index_map(allocator, chunk) {
+    const chunk_base = this._get_chunk_base(chunk);
+    const index_map = this._build_chunk_index_map_data(allocator, chunk);
+    this.entity_index_map_buffer.update_chunk(
+      chunk_base,
+      index_map,
+      DEFAULT_CHUNK_CAPACITY,
+      chunk
     );
   }
 
-  /**
-   * (Optional) Consolidates data by moving allocations to fill gaps and potentially freeing pages.
-   * This is a potentially expensive operation and should be used sparingly.
-   */
-  compact() {
-    if (this.entity_indices.size === 0) {
-      // Nothing to compact
-      this.pages = [];
-      this.page_free_lists = [];
-      return;
-    }
+  static _upload_chunk_buffers(chunk, force_full_flush = false) {
+    const chunk_base = this._get_chunk_base(chunk);
 
-    const new_pages = [];
-    const new_page_free_lists = [];
-    let current_new_page_index = 0;
-    let current_offset_in_new_page = 0;
+    this.entity_flags_buffer.update_chunk(
+      chunk_base,
+      chunk.flags_meta,
+      DEFAULT_CHUNK_CAPACITY,
+      chunk
+    );
 
-    // Allocate the first new page
-    const allocate_first_new_page = () => {
-      const new_page = new this.container_type(this.page_size);
-      new_pages.push(new_page);
-      // Initialize free list for the new page (will be updated later)
-      new_page_free_lists.push(null); // Start with no free blocks explicitly tracked during compaction
-      current_new_page_index = new_pages.length - 1;
-      current_offset_in_new_page = 0;
-    };
+    for (let i = 0; i < chunk.fragments.length; i++) {
+      const fragment = chunk.fragments[i];
+      if (!fragment) continue;
 
-    allocate_first_new_page();
+      if (fragment.gpu_buffers) {
+        for (const [buffer_key, cfg] of Object.entries(fragment.gpu_buffers)) {
+          if (typeof cfg.global_data === "function") {
+            continue;
+          }
 
-    // Create a sorted list of entities based on their original allocation order (optional but potentially better locality)
-    // For simplicity here, we iterate directly through the map. Order might not be guaranteed.
-    // A more robust approach might involve sorting keys if order matters.
-    const new_entity_indices = new Map();
+          if (!force_full_flush && !chunk.dirty_buffers.has(buffer_key)) {
+            continue;
+          }
 
-    for (const [entity, old_metadata] of this.entity_indices) {
-      const { page_index: old_page_index, start_in_page: old_start, count } = old_metadata;
-
-      // Ensure count is valid
-      if (count <= 0) {
-        warn(`Skipping entity ${entity} with zero or negative count during compaction.`);
-        continue;
+          const buf_data = fragment.buffer_data.get(cfg.buffer_name);
+          const packed =
+            typeof cfg.gpu_data === "function"
+              ? cfg.gpu_data.call(this, chunk, fragment)
+              : this._pack_combined_chunk_data(chunk, fragment, buffer_key);
+          if (packed?.packed_data.byteLength) {
+            buf_data.buffer.update_chunk(chunk_base, packed.packed_data, packed.row_count, chunk);
+          }
+        }
       }
 
-      // Check if data fits in the current new page
-      if (current_offset_in_new_page + count > this.page_size) {
-        // Data doesn't fit, finalize the current new page's free list
-        const remaining_space = this.page_size - current_offset_in_new_page;
-        if (remaining_space > 0) {
-          // This assumes _add_to_free_list can handle an initially null list head
-          this._add_to_free_list_internal(
-            new_page_free_lists,
-            current_new_page_index,
-            current_offset_in_new_page,
-            remaining_space
-          );
+      for (const [field_name, spec] of Object.entries(fragment.fields)) {
+        if (!spec.gpu_buffer) continue;
+        if (!force_full_flush && !chunk.dirty_buffers.has(field_name)) {
+          continue;
         }
 
-        // Allocate a new page
-        allocate_first_new_page(); // This resets indices and offset
-      }
-
-      // Copy data from the old page to the new page
-      const data_to_copy = this.pages[old_page_index].subarray(old_start, old_start + count);
-      new_pages[current_new_page_index].set(data_to_copy, current_offset_in_new_page);
-
-      // Update metadata for the entity in the new map
-      new_entity_indices.set(entity, {
-        page_index: current_new_page_index,
-        start_in_page: current_offset_in_new_page,
-        count: count,
-      });
-
-      // Move the offset for the next allocation
-      current_offset_in_new_page += count;
-    }
-
-    // After the loop, finalize the free list for the last used page
-    const last_page_remaining_space = this.page_size - current_offset_in_new_page;
-    if (last_page_remaining_space > 0) {
-      this._add_to_free_list_internal(
-        new_page_free_lists,
-        current_new_page_index,
-        current_offset_in_new_page,
-        last_page_remaining_space
-      );
-    }
-
-    // Replace old structures with the new, compacted ones
-    this.pages = new_pages;
-    this.page_free_lists = new_page_free_lists;
-    this.entity_indices = new_entity_indices;
-
-    // Optional: Clean up empty pages at the end if the last page ended up unused after allocation
-    // (More complex logic needed if compaction might create empty pages *before* the last one)
-    while (
-      this.pages.length > 0 &&
-      this.page_free_lists[this.pages.length - 1]?.start === 0 &&
-      this.page_free_lists[this.pages.length - 1]?.count === this.page_size
-    ) {
-      const is_page_empty = ![...this.entity_indices.values()].some(
-        (meta) => meta.page_index === this.pages.length - 1
-      );
-      if (is_page_empty) {
-        this.pages.pop();
-        this.page_free_lists.pop();
-      } else {
-        break; // Stop if the last page actually contains data
-      }
-    }
-
-    // this._debug_print_free_lists(); // Uncomment for debugging
-  }
-
-  /**
-   * Allocates a new page and adds it to the container.
-   * @returns {number} The index of the newly allocated page.
-   */
-  _allocate_new_page() {
-    const page_index = this.pages.length;
-    const new_page = new this.container_type(this.page_size);
-    this.pages.push(new_page);
-
-    // Initialize free list for the new page with one block covering the whole page
-    const initial_free_block = new FreeBlock(0, this.page_size);
-    this.page_free_lists.push(initial_free_block);
-
-    return page_index;
-  }
-
-  /**
-   * Finds a suitable free block or allocates a new page if necessary.
-   * @param {number} required_count - The number of elements needed.
-   * @returns {{page_index: number, block: FreeBlock, prev_block: FreeBlock | null } | null} Details of the allocated block or null if allocation failed.
-   */
-  _find_or_allocate_space(required_count) {
-    if (required_count > this.page_size) {
-      error(
-        `Requested size (${required_count}) exceeds page size (${this.page_size}). Increase page size or handle large allocations differently.`
-      );
-      return null; // Or throw error, or handle large allocations via multiple pages (more complex)
-    }
-
-    // Try finding space in existing pages
-    for (let page_index = 0; page_index < this.pages.length; page_index++) {
-      let current_block = this.page_free_lists[page_index];
-      let prev_block = null;
-
-      while (current_block) {
-        if (current_block.count >= required_count) {
-          // Found a suitable block
-          return { page_index, block: current_block, prev_block };
+        const buf_data = fragment.buffer_data.get(spec.buffer_name);
+        const packed = this._pack_chunk_field_data(chunk, fragment.id, field_name);
+        if (packed?.packed_data.byteLength) {
+          buf_data.buffer.update_chunk(chunk_base, packed.packed_data, packed.row_count, chunk);
         }
-        prev_block = current_block;
-        current_block = current_block.next;
       }
-    }
-
-    // No suitable block found, allocate a new page
-    const new_page_index = this._allocate_new_page();
-    // The new page has one large free block, which must be sufficient (checked above)
-    return {
-      page_index: new_page_index,
-      block: this.page_free_lists[new_page_index],
-      prev_block: null,
-    };
-  }
-
-  /**
-   * Uses a free block for allocation, potentially splitting it if it's larger than needed.
-   * @param {number} page_index - The index of the page containing the block.
-   * @param {FreeBlock} block - The free block to use.
-   * @param {FreeBlock | null} prev_block - The block before 'block' in the free list.
-   * @param {number} required_count - The number of elements to allocate.
-   * @returns {number} The starting index within the page for the allocated data.
-   */
-  _use_free_block(page_index, block, prev_block, required_count) {
-    const allocated_start = block.start;
-
-    if (block.count > required_count) {
-      // Split the block: Adjust the existing block's start and count
-      block.start += required_count;
-      block.count -= required_count;
-    } else {
-      // Use the entire block: Remove it from the free list
-      if (prev_block) {
-        prev_block.next = block.next;
-      } else {
-        // This was the head of the list
-        this.page_free_lists[page_index] = block.next;
-      }
-    }
-    return allocated_start;
-  }
-
-  /**
-   * Adds a block back to the free list for a given page, merging if possible.
-   * @param {number} page_index - Index of the page.
-   * @param {number} start - Start index of the freed block.
-   * @param {number} count - Count of elements in the freed block.
-   */
-  _add_to_free_list(page_index, start, count) {
-    const new_free_block = new FreeBlock(start, count);
-    let current = this.page_free_lists[page_index];
-    let prev = null;
-
-    // Find the correct position to insert (maintaining sorted order by start index)
-    while (current && current.start < new_free_block.start) {
-      prev = current;
-      current = current.next;
-    }
-
-    // Attempt to merge with previous block
-    if (prev && prev.start + prev.count === new_free_block.start) {
-      prev.count += new_free_block.count;
-      // Now, also check if the newly merged 'prev' can merge with 'current'
-      if (current && prev.start + prev.count === current.start) {
-        prev.count += current.count;
-        prev.next = current.next; // Skip 'current'
-      }
-      // Merge complete, no need to insert the new_free_block
-      return;
-    }
-
-    // Attempt to merge with next block
-    if (current && new_free_block.start + new_free_block.count === current.start) {
-      current.start = new_free_block.start;
-      current.count += new_free_block.count;
-      // Merge complete, no need to insert the new_free_block
-      return;
-    }
-
-    // No merges possible, insert the new block
-    new_free_block.next = current;
-    if (prev) {
-      prev.next = new_free_block;
-    } else {
-      // Insert at the head
-      this.page_free_lists[page_index] = new_free_block;
-    }
-  }
-
-  /**
-   * Internal helper for adding to a specific free list array during compaction.
-   * @param {Array} free_list_array - The array of free list heads (e.g., new_page_free_lists).
-   * @param {number} page_index - Index of the page.
-   * @param {number} start - Start index of the freed block.
-   * @param {number} count - Count of elements in the freed block.
-   */
-  _add_to_free_list_internal(free_list_array, page_index, start, count) {
-    // This largely duplicates _add_to_free_list but operates on a passed-in array
-    const new_free_block = new FreeBlock(start, count);
-    let current = free_list_array[page_index];
-    let prev = null;
-
-    // Handle the case where the list is initially empty for the page
-    if (!current) {
-      free_list_array[page_index] = new_free_block;
-      return;
-    }
-
-    // Find the correct position to insert (maintaining sorted order by start index)
-    while (current && current.start < new_free_block.start) {
-      prev = current;
-      current = current.next;
-    }
-
-    // Attempt to merge with previous block
-    if (prev && prev.start + prev.count === new_free_block.start) {
-      prev.count += new_free_block.count;
-      // Now, also check if the newly merged 'prev' can merge with 'current'
-      if (current && prev.start + prev.count === current.start) {
-        prev.count += current.count;
-        prev.next = current.next; // Skip 'current'
-      }
-      // Merge complete, no need to insert the new_free_block
-      return;
-    }
-
-    // Attempt to merge with next block
-    if (current && new_free_block.start + new_free_block.count === current.start) {
-      current.start = new_free_block.start;
-      current.count += new_free_block.count;
-      // Merge complete, no need to insert the new_free_block
-      return;
-    }
-
-    // No merges possible, insert the new block
-    new_free_block.next = current;
-    if (prev) {
-      prev.next = new_free_block;
-    } else {
-      // Insert at the head
-      free_list_array[page_index] = new_free_block;
-    }
-  }
-
-  /**
-   * For debugging: Prints the state of the free lists.
-   */
-  _debug_print_free_lists() {
-    log("Free Lists:");
-    for (let i = 0; i < this.page_free_lists.length; i++) {
-      const head = this.page_free_lists[i];
-      let str = `Page ${i}: `;
-      let current = head;
-      while (current) {
-        str += `[${current.start}, ${current.count}] -> `;
-        current = current.next;
-      }
-      str += "null";
-      log(str);
     }
   }
 }

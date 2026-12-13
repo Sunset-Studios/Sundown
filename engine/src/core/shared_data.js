@@ -1,332 +1,907 @@
+import { Renderer } from "../renderer/renderer.js";
 import { Buffer } from "../renderer/buffer.js";
 import { Texture } from "../renderer/texture.js";
-import { Renderer } from "../renderer/renderer.js";
-import { mat4, vec4, quat, vec3, vec2 } from "gl-matrix";
-import { WORLD_UP, WORLD_FORWARD } from "./minimal.js";
+import { RingBufferAllocator } from "../memory/allocator.js";
+import { ResizableBitArray, TypedStack } from "../memory/container.js";
+import { RenderTaskQueue } from "../renderer/task_queues/render_task_queue.js";
+import { mat4, vec4, vec3, vec2 } from "gl-matrix";
+import { WORLD_FORWARD, WORLD_UP } from "./minimal.js";
+import { radians } from "../utility/math.js";
 
-const vertex_buffer_name = "vertex_buffer";
 const view_buffer_name = "view_buffer";
 const frame_info_buffer_name = "frame_info_buffer";
+const temporal_jitter_sample_count = 2;
+const temporal_jitter_sample_offsets = [
+  [-0.25, 0.25],
+  [0.25, -0.25],
+];
 
-export class SharedVertexBuffer {
-  static buffer = null;
-  static vertex_data = [];
-  static size = 0;
-
-  static add_vertex_data(data) {
-    const offset = this.vertex_data.length;
-    this.vertex_data.push(...data);
-    this.size = this._get_byte_size();
-    this.build();
-    return offset;
-  }
-
-  static _get_byte_size() {
-    return (
-      this.vertex_data.map((v) => v.position.concat(v.normal, v.tangent, v.bitangent, v.uv)).flat()
-        .length * 4
-    );
-  }
-
-  static build() {
-    this.buffer = Buffer.create({
-      name: vertex_buffer_name,
-      data: this.vertex_data
-        .map((v) => v.position.concat(v.normal, v.tangent, v.bitangent, v.uv))
-        .flat(),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      force: true,
-    });
-    Renderer.get().refresh_global_shader_bindings();
+function apply_projection_jitter(projection_matrix, jitter_ndc) {
+  for (let col = 0; col < 4; col++) {
+    const row_base = col * 4;
+    projection_matrix[row_base + 0] += jitter_ndc[0] * projection_matrix[row_base + 3];
+    projection_matrix[row_base + 1] += jitter_ndc[1] * projection_matrix[row_base + 3];
   }
 }
 
 export class SharedViewBuffer {
-  static view_data = [];
-  static type_size_bytes = 0;
-  static raw_data = null;
+  // --- Field Offsets (in floats) ---
+  static offsets = {
+    view_matrix: 0,
+    prev_view_matrix: 16,
+    projection_matrix: 32,
+    prev_projection_matrix: 48,
+    view_projection_matrix: 64,
+    inverse_view_projection_matrix: 80,
+    prev_inverse_view_projection_matrix: 96,
+    view_direction: 112,
+    near: 116,
+    far: 117,
+    culling_enabled: 118,
+    occlusion_enabled: 119,
+    frustum: 120,
+    view_position: 144,
+    view_rotation: 148,
+    view_right: 152,
+    fov: 156,
+    aspect_ratio: 157,
+    distance_check_enabled: 158,
+    velocity: 159,
+    zoom: 163,
+    clipmap_count: 164,
+  };
+
+  // --- Per-view Access Wrapper ---
+  /**
+   * JS wrapper to read/write parts of raw_data
+   */
+  static View = class {
+    idx = 0;
+
+    get base() {
+      return this.idx * SharedViewBuffer.floats_per_view;
+    }
+    get view_matrix() {
+      const f = SharedViewBuffer.offsets.view_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set view_matrix(m) {
+      const f = SharedViewBuffer.offsets.view_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get prev_view_matrix() {
+      const f = SharedViewBuffer.offsets.prev_view_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set prev_view_matrix(m) {
+      const f = SharedViewBuffer.offsets.prev_view_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get projection_matrix() {
+      const f = SharedViewBuffer.offsets.projection_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set projection_matrix(m) {
+      const f = SharedViewBuffer.offsets.projection_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get prev_projection_matrix() {
+      const f = SharedViewBuffer.offsets.prev_projection_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set prev_projection_matrix(m) {
+      const f = SharedViewBuffer.offsets.prev_projection_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get view_projection_matrix() {
+      const f = SharedViewBuffer.offsets.view_projection_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set view_projection_matrix(m) {
+      const f = SharedViewBuffer.offsets.view_projection_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get inverse_view_projection_matrix() {
+      const f = SharedViewBuffer.offsets.inverse_view_projection_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set inverse_view_projection_matrix(m) {
+      const f = SharedViewBuffer.offsets.inverse_view_projection_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get prev_inverse_view_projection_matrix() {
+      const f = SharedViewBuffer.offsets.prev_inverse_view_projection_matrix;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 16);
+    }
+    set prev_inverse_view_projection_matrix(m) {
+      const f = SharedViewBuffer.offsets.prev_inverse_view_projection_matrix;
+      SharedViewBuffer.raw_data.set(m, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get view_position() {
+      const f = SharedViewBuffer.offsets.view_position;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+    }
+    set view_position(v) {
+      const f = SharedViewBuffer.offsets.view_position;
+      const pos = SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+      if (v && !vec4.equals(pos, v)) {
+        SharedViewBuffer.raw_data.set(v, this.base + f);
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get view_rotation() {
+      const f = SharedViewBuffer.offsets.view_rotation;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+    }
+    set view_rotation(v) {
+      const f = SharedViewBuffer.offsets.view_rotation;
+      const rot = SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+      if (v && !vec4.equals(rot, v)) {
+        SharedViewBuffer.raw_data.set(v, this.base + f);
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get forward() {
+      const f = SharedViewBuffer.offsets.view_direction;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+    }
+    set forward(v) {
+      const f = SharedViewBuffer.offsets.view_direction;
+      SharedViewBuffer.raw_data.set(v, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get right() {
+      const f = SharedViewBuffer.offsets.view_right;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+    }
+    set right(v) {
+      const f = SharedViewBuffer.offsets.view_right;
+      SharedViewBuffer.raw_data.set(v, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get frustum() {
+      const f = SharedViewBuffer.offsets.frustum;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 24);
+    }
+    set frustum(fr) {
+      const f = SharedViewBuffer.offsets.frustum;
+      SharedViewBuffer.raw_data.set(fr, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get fov() {
+      const f = SharedViewBuffer.offsets.fov;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set fov(fo) {
+      const f = SharedViewBuffer.offsets.fov;
+      if (fo !== undefined && fo !== null && SharedViewBuffer.raw_data[this.base + f] !== fo) {
+        SharedViewBuffer.raw_data[this.base + f] = fo;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get aspect_ratio() {
+      const f = SharedViewBuffer.offsets.aspect_ratio;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set aspect_ratio(a) {
+      const f = SharedViewBuffer.offsets.aspect_ratio;
+      if (a && SharedViewBuffer.raw_data[this.base + f] !== a) {
+        SharedViewBuffer.raw_data[this.base + f] = a;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get near() {
+      const f = SharedViewBuffer.offsets.near;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set near(n) {
+      const f = SharedViewBuffer.offsets.near;
+      if (n && SharedViewBuffer.raw_data[this.base + f] !== n) {
+        SharedViewBuffer.raw_data[this.base + f] = n;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get far() {
+      const f = SharedViewBuffer.offsets.far;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set far(fa) {
+      const f = SharedViewBuffer.offsets.far;
+      if (fa && SharedViewBuffer.raw_data[this.base + f] !== fa) {
+        SharedViewBuffer.raw_data[this.base + f] = fa;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get culling_enabled() {
+      const f = SharedViewBuffer.offsets.culling_enabled;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set culling_enabled(enabled) {
+      const f = SharedViewBuffer.offsets.culling_enabled;
+      if (SharedViewBuffer.raw_data[this.base + f] !== enabled) {
+        SharedViewBuffer.raw_data[this.base + f] = enabled;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get occlusion_enabled() {
+      const f = SharedViewBuffer.offsets.occlusion_enabled;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set occlusion_enabled(enabled) {
+      const f = SharedViewBuffer.offsets.occlusion_enabled;
+      if (SharedViewBuffer.raw_data[this.base + f] !== enabled) {
+        SharedViewBuffer.raw_data[this.base + f] = enabled;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get distance_check_enabled() {
+      const f = SharedViewBuffer.offsets.distance_check_enabled;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set distance_check_enabled(enabled) {
+      const f = SharedViewBuffer.offsets.distance_check_enabled;
+      if (SharedViewBuffer.raw_data[this.base + f] !== enabled) {
+        SharedViewBuffer.raw_data[this.base + f] = enabled;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get velocity() {
+      const f = SharedViewBuffer.offsets.velocity;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
+    }
+    set velocity(v) {
+      const f = SharedViewBuffer.offsets.velocity;
+      SharedViewBuffer.raw_data.set(v, this.base + f);
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get zoom() {
+      const f = SharedViewBuffer.offsets.zoom;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set zoom(z) {
+      const f = SharedViewBuffer.offsets.zoom;
+      SharedViewBuffer.raw_data[this.base + f] = z;
+      SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    get custom_projection_enabled() {
+      return SharedViewBuffer.custom_projection_matrix_enabled.get(this.idx);
+    }
+    set custom_projection_enabled(enabled) {
+      if (SharedViewBuffer.custom_projection_matrix_enabled.get(this.idx) !== enabled) {
+        SharedViewBuffer.custom_projection_matrix_enabled.set(this.idx, enabled);
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get custom_view_matrix_enabled() {
+      return SharedViewBuffer.custom_view_matrix_enabled.get(this.idx);
+    }
+    set custom_view_matrix_enabled(enabled) {
+      if (SharedViewBuffer.custom_view_matrix_enabled.get(this.idx) !== enabled) {
+        SharedViewBuffer.custom_view_matrix_enabled.set(this.idx, enabled);
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    get renderable_state() {
+      return SharedViewBuffer.is_render_active(this.idx);
+    }
+    set renderable_state(state) {
+      SharedViewBuffer.set_render_active(this.idx, state);
+    }
+    get clipmap_count() {
+      const f = SharedViewBuffer.offsets.clipmap_count;
+      return SharedViewBuffer.raw_data[this.base + f];
+    }
+    set clipmap_count(count) {
+      const f = SharedViewBuffer.offsets.clipmap_count;
+      if (SharedViewBuffer.raw_data[this.base + f] !== count) {
+        SharedViewBuffer.raw_data[this.base + f] = count;
+        SharedViewBuffer.dirty_states.set(this.idx, 1);
+      }
+    }
+    set_index(index) {
+      this.idx = index;
+      return this;
+    }
+    get_index() {
+      return this.idx;
+    }
+    destroy() {
+      SharedViewBuffer.remove_view_data(this.idx);
+    }
+  };
+
+  // --- Layout Configuration ---
+  // floats per view: 7x16 matrix + 4x4 vector + 6x4 frustum + 4 floats = 156
+  static floats_per_view = 168;
+  static type_size_bytes = SharedViewBuffer.floats_per_view * 4;
+
+  // --- Raw Data & Dirty Flags ---
+  static raw_data = new Float32Array(0);
+  static dirty_states = new ResizableBitArray(256);
+  static renderable_states = new ResizableBitArray(256);
+  static moved_states = new ResizableBitArray(256);
+  static custom_projection_matrix_enabled = new ResizableBitArray(256);
+  static custom_view_matrix_enabled = new ResizableBitArray(256);
+  static free_list = new TypedStack(16, Uint32Array);
+  static temporal_jitter_enabled = false;
+
+  // --- View Pool & GPU Resources ---
+  static buffer = null;
   static buffer_size = 0;
+  static views = new RingBufferAllocator(256, SharedViewBuffer.View);
 
-  // Adds a view data to the buffer and returns the index. Should be called during setup, before the simulation begins.
-  static add_view_data(view_data = {}) {
-    this.view_data.push({
-      position: view_data.position ?? vec4.create(),
-      rotation: view_data.rotation ?? quat.create(),
-      fov: view_data.fov ?? 75,
-      aspect_ratio: view_data.aspect_ratio ?? 1,
-      near: view_data.near ?? 0.001,
-      far: view_data.far ?? 1000,
-      view_forward: view_data.view_forward ?? vec4.create(),
-      view_right: view_data.view_right ?? vec4.create(),
-      view_matrix: view_data.view_matrix ?? mat4.create(),
-      projection_matrix: view_data.projection_matrix ?? mat4.create(),
-      frustum: view_data.frustum ?? Array(24).fill(0),
-      prev_view_matrix: view_data.prev_view_matrix ?? mat4.create(),
-      prev_projection_matrix: view_data.prev_projection_matrix ?? mat4.create(),
-      view_projection_matrix: view_data.view_projection_matrix ?? mat4.create(),
-      inverse_view_projection_matrix:
-        view_data.inverse_view_projection_matrix_direction_only ?? mat4.create(),
-    });
+  // --- Data Management Methods ---
+  /** Allocate a new view record (identity/default) and return its wrapper */
+  static add_view_data() {
+    let idx;
 
-    const flattened_data = this.view_data.map((x) => this._get_gpu_type_layout(x)).flat();
-    this.raw_data = new Float32Array(flattened_data.length);
-    this.raw_data.set(flattened_data);
+    // reuse a freed slot if available
+    if (!SharedViewBuffer.free_list.is_empty()) {
+      idx = SharedViewBuffer.free_list.pop();
+    } else {
+      // append new slot
+      const old = SharedViewBuffer.raw_data;
+      idx = old.length / SharedViewBuffer.floats_per_view;
+      const new_data = new Float32Array(old.length + SharedViewBuffer.floats_per_view);
+      new_data.set(old, 0);
+      SharedViewBuffer.raw_data = new_data;
+    }
 
-    this.build();
+    const base = idx * SharedViewBuffer.floats_per_view;
 
-    return this.view_data.length - 1;
+    SharedViewBuffer.raw_data.set(mat4.create(), base + SharedViewBuffer.offsets.view_matrix);
+    SharedViewBuffer.raw_data.set(mat4.create(), base + SharedViewBuffer.offsets.prev_view_matrix);
+    SharedViewBuffer.raw_data.set(mat4.create(), base + SharedViewBuffer.offsets.projection_matrix);
+    SharedViewBuffer.raw_data.set(
+      mat4.create(),
+      base + SharedViewBuffer.offsets.prev_projection_matrix
+    );
+    SharedViewBuffer.raw_data.set(
+      mat4.create(),
+      base + SharedViewBuffer.offsets.view_projection_matrix
+    );
+    SharedViewBuffer.raw_data.set(
+      mat4.create(),
+      base + SharedViewBuffer.offsets.inverse_view_projection_matrix
+    );
+    SharedViewBuffer.raw_data.set(
+      mat4.create(),
+      base + SharedViewBuffer.offsets.prev_inverse_view_projection_matrix
+    );
+    SharedViewBuffer.raw_data.set(
+      vec4.fromValues(0, 0, 0, 1),
+      base + SharedViewBuffer.offsets.view_position
+    );
+    SharedViewBuffer.raw_data.set(
+      vec4.fromValues(0, 0, 0, 0),
+      base + SharedViewBuffer.offsets.view_rotation
+    );
+    SharedViewBuffer.raw_data.set(WORLD_FORWARD, base + SharedViewBuffer.offsets.view_direction);
+    SharedViewBuffer.raw_data.set(
+      vec4.fromValues(1, 0, 0, 0),
+      base + SharedViewBuffer.offsets.view_right
+    );
+    SharedViewBuffer.raw_data.set(Array(24).fill(0), base + SharedViewBuffer.offsets.frustum);
+    SharedViewBuffer.raw_data.set([radians(90.0)], base + SharedViewBuffer.offsets.fov);
+    SharedViewBuffer.raw_data.set([1.0], base + SharedViewBuffer.offsets.aspect_ratio);
+    SharedViewBuffer.raw_data.set([0.1], base + SharedViewBuffer.offsets.near);
+    SharedViewBuffer.raw_data.set([10000.0], base + SharedViewBuffer.offsets.far);
+    SharedViewBuffer.raw_data.set([1], base + SharedViewBuffer.offsets.culling_enabled);
+    SharedViewBuffer.raw_data.set([1], base + SharedViewBuffer.offsets.occlusion_enabled);
+    SharedViewBuffer.raw_data.set([1], base + SharedViewBuffer.offsets.distance_check_enabled);
+    SharedViewBuffer.raw_data.set([0, 0, 0, 0], base + SharedViewBuffer.offsets.velocity);
+    SharedViewBuffer.raw_data.set([1.0], base + SharedViewBuffer.offsets.zoom);
+    SharedViewBuffer.raw_data.set([1], base + SharedViewBuffer.offsets.clipmap_count);
+
+    SharedViewBuffer.custom_projection_matrix_enabled.set(idx, 0);
+    SharedViewBuffer.custom_view_matrix_enabled.set(idx, 0);
+    SharedViewBuffer.dirty_states.set(idx, 1);
+    SharedViewBuffer.renderable_states.set(idx, 0);
+    SharedViewBuffer.moved_states.set(idx, 0);
+
+    if (
+      !SharedViewBuffer.buffer ||
+      SharedViewBuffer.raw_data.byteLength > SharedViewBuffer.buffer_size
+    ) {
+      SharedViewBuffer.build();
+    }
+
+    const view = SharedViewBuffer.views.allocate();
+
+    return view.set_index(idx);
   }
 
-  static remove_view_data(index) {
-    this.view_data.splice(index, 1);
-    this.build();
+  /** Remove a view, compact raw_data, and rebuild GPU buffer */
+  static remove_view_data(idx) {
+    const length = SharedViewBuffer.raw_data.length / SharedViewBuffer.floats_per_view;
+
+    const last = length - 1;
+    const last_dirty_state = SharedViewBuffer.dirty_states.get(last);
+    const last_renderable_state = SharedViewBuffer.is_render_active(last);
+    const last_moved_state = SharedViewBuffer.moved_states.get(last);
+
+    SharedViewBuffer.set_render_active(idx, false);
+
+    // Swap with last view if not the last view
+    if (idx !== last) {
+      SharedViewBuffer.set_render_active(last, false);
+
+      const src = last * SharedViewBuffer.floats_per_view;
+      const dst = idx * SharedViewBuffer.floats_per_view;
+      SharedViewBuffer.raw_data.copyWithin(dst, src, src + SharedViewBuffer.floats_per_view);
+
+      SharedViewBuffer.dirty_states.set(idx, last_dirty_state);
+      SharedViewBuffer.set_render_active(idx, last_renderable_state);
+      SharedViewBuffer.moved_states.set(idx, last_moved_state);
+    }
+
+    SharedViewBuffer.raw_data = SharedViewBuffer.raw_data.subarray(
+      0,
+      last * SharedViewBuffer.floats_per_view
+    );
   }
 
-  static get_view_data(index) {
-    console.assert(index < this.view_data.length && index >= 0, "View data index out of bounds");
-    return this.view_data[index];
+  /** Get a view by index */
+  static get_view_data(i) {
+    const view = SharedViewBuffer.views.allocate();
+    return view.set_index(i);
   }
 
+  /** Get the number of views */
   static get_view_data_count() {
-    return this.view_data.length;
+    return SharedViewBuffer.raw_data.length / SharedViewBuffer.floats_per_view;
   }
 
-  // Updates the view data at the given index. Can be called during setup or at runtime.
-  static set_view_data(index, view_data) {
-    let dirty = false;
-    if (view_data.position && !vec4.equals(this.view_data[index].position, view_data.position)) {
-      this.view_data[index].position = vec4.clone(view_data.position);
-      dirty = true;
-    }
-    if (view_data.rotation && !quat.equals(this.view_data[index].rotation, view_data.rotation)) {
-      this.view_data[index].rotation = quat.clone(view_data.rotation);
-      dirty = true;
-    }
-    if (view_data.fov && this.view_data[index].fov !== view_data.fov) {
-      this.view_data[index].fov = view_data.fov;
-      dirty = true;
-    }
-    if (view_data.aspect_ratio && this.view_data[index].aspect_ratio !== view_data.aspect_ratio) {
-      this.view_data[index].aspect_ratio = view_data.aspect_ratio;
-      dirty = true;
-    }
-    if (view_data.near && this.view_data[index].near !== view_data.near) {
-      this.view_data[index].near = view_data.near;
-      dirty = true;
-    }
-    if (view_data.far && this.view_data[index].far !== view_data.far) {
-      this.view_data[index].far = view_data.far;
-      dirty = true;
-    }
-    this.view_data[index].dirty |= dirty;
+  /** Check if a specific view is active. */
+  static is_render_active(view_index) {
+    return !!SharedViewBuffer.renderable_states.get(view_index);
   }
 
-  // Updates the view transforms at the given index, given the view data previously set. Can be called during setup or at runtime.
-  static update_transforms(index) {
-    if (index >= this.view_data.length) {
+  /** Check if a specific view was moved. */
+  static was_moved(view_index) {
+    return !!SharedViewBuffer.moved_states.get(view_index);
+  }
+
+  static set_temporal_jitter_enabled(enabled) {
+    const new_enabled = !!enabled;
+    if (SharedViewBuffer.temporal_jitter_enabled === new_enabled) {
       return;
     }
 
-    if (this.view_data[index].dirty) {
-      if (this.view_data[index].projection_matrix) {
-        this.view_data[index].prev_projection_matrix = mat4.clone(
-          this.view_data[index].projection_matrix
-        );
+    SharedViewBuffer.temporal_jitter_enabled = new_enabled;
+    const count = SharedViewBuffer.get_view_data_count();
+    for (let i = 0; i < count; i++) {
+      SharedViewBuffer.dirty_states.set(i, 1);
+    }
+  }
+
+  static get_temporal_jitter(frame_index, resolution) {
+    if (!SharedViewBuffer.temporal_jitter_enabled) {
+      return vec2.fromValues(0.0, 0.0);
+    }
+
+    const sample_index =
+      ((Math.floor(frame_index) % temporal_jitter_sample_count) +
+        temporal_jitter_sample_count) %
+      temporal_jitter_sample_count;
+    const sample_offset = temporal_jitter_sample_offsets[sample_index];
+    const jitter_x = sample_offset[0] * 2.0 / Math.max(1.0, resolution[0]);
+    const jitter_y = sample_offset[1] * 2.0 / Math.max(1.0, resolution[1]);
+    return vec2.fromValues(jitter_x, jitter_y);
+  }
+
+  /** Request cull update for a specific view index. */
+  static set_render_active(view_index, active = true) {
+    const old_state = SharedViewBuffer.renderable_states.get(view_index);
+    const new_state = active ? 1 : 0;
+    if (old_state === new_state) return;
+
+    const clipmap_count = SharedViewBuffer.raw_data[
+      view_index * SharedViewBuffer.floats_per_view + SharedViewBuffer.offsets.clipmap_count
+    ];
+
+    for (let i = 0; i < clipmap_count; i++) {
+      if (active) {
+        RenderTaskQueue.allocate_view_data(view_index, i);
+      } else {
+        RenderTaskQueue.deallocate_view_data(view_index, i);
       }
-      if (this.view_data[index].view_matrix) {
-        this.view_data[index].prev_view_matrix = mat4.clone(this.view_data[index].view_matrix);
+    }
+
+    SharedViewBuffer.renderable_states.set(view_index, new_state);
+  }
+
+  /** Recompute view_projection/inverse/frustum for all or selected views */
+  static update_transforms(indices = null) {
+    const count = SharedViewBuffer.raw_data.length / SharedViewBuffer.floats_per_view;
+    const list = indices ?? Array.from({ length: count }, (_, i) => i);
+    const active_view_index = SharedFrameInfoBuffer.get_view_index();
+    const frame_index = SharedFrameInfoBuffer.get_frame_index();
+    const resolution = SharedFrameInfoBuffer.frame_info.resolution;
+
+    for (let i = 0; i < list.length; ++i) {
+      const idx = list[i];
+      const base = idx * SharedViewBuffer.floats_per_view;
+      const temporal_jitter_update =
+        SharedViewBuffer.temporal_jitter_enabled &&
+        idx === active_view_index &&
+        !SharedViewBuffer.custom_projection_matrix_enabled.get(idx);
+
+      if (
+        !SharedViewBuffer.dirty_states.get(idx) &&
+        !SharedViewBuffer.moved_states.get(idx) &&
+        !temporal_jitter_update
+      ) {
+        continue;
+      }
+      
+      if (!SharedViewBuffer.dirty_states.get(idx)) {
+        SharedViewBuffer.moved_states.set(idx, 0);
       }
 
-      mat4.perspective(
-        this.view_data[index].projection_matrix,
-        this.view_data[index].fov,
-        this.view_data[index].aspect_ratio,
-        this.view_data[index].near,
-        this.view_data[index].far
+      // Copy previous view and projection matrices
+      SharedViewBuffer.raw_data.copyWithin(
+        base + SharedViewBuffer.offsets.prev_view_matrix,
+        base + SharedViewBuffer.offsets.view_matrix,
+        base + SharedViewBuffer.offsets.view_matrix + 16
+      );
+      SharedViewBuffer.raw_data.copyWithin(
+        base + SharedViewBuffer.offsets.prev_projection_matrix,
+        base + SharedViewBuffer.offsets.projection_matrix,
+        base + SharedViewBuffer.offsets.projection_matrix + 16
       );
 
-      {
-        this.view_data[index].view_forward = vec4.transformQuat(
-          vec4.create(),
-          WORLD_FORWARD,
-          this.view_data[index].rotation
+      let projection_matrix;
+
+      if (SharedViewBuffer.custom_projection_matrix_enabled.get(idx)) {
+        // Use the projection matrix supplied by the user
+        projection_matrix = SharedViewBuffer.raw_data.subarray(
+          base + SharedViewBuffer.offsets.projection_matrix,
+          base + SharedViewBuffer.offsets.projection_matrix + 16
         );
-        this.view_data[index].view_forward = vec4.normalize(
-          vec4.create(),
-          this.view_data[index].view_forward
-        );
-
-        const right = vec3.cross(vec3.create(), this.view_data[index].view_forward, WORLD_UP);
-        this.view_data[index].view_right = vec4.fromValues(right[0], right[1], right[2], 0);
-        this.view_data[index].view_right = vec4.normalize(
-          vec4.create(),
-          this.view_data[index].view_right
-        );
-
-        const view_target = vec4.create();
-        vec4.scaleAndAdd(
-          view_target,
-          this.view_data[index].position,
-          this.view_data[index].view_forward,
-          1.0
-        );
-
-        mat4.lookAt(
-          this.view_data[index].view_matrix,
-          this.view_data[index].position,
-          view_target,
-          WORLD_UP
-        );
-      }
-
-      {
-        mat4.mul(
-          this.view_data[index].view_projection_matrix,
-          this.view_data[index].projection_matrix,
-          this.view_data[index].view_matrix
-        );
-        mat4.invert(
-          this.view_data[index].inverse_view_projection_matrix,
-          this.view_data[index].view_projection_matrix
-        );
-      }
-
-      {
-        const vp = this.view_data[index].view_projection_matrix;
-
-        // Left clipping plane
-        const frustum = Array(24).fill(0);
-        const tmp = vec3.create();
-        vec3.set(tmp, vp[3] + vp[0], vp[7] + vp[4], vp[11] + vp[8]);
-        let l = vec3.length(tmp);
-        frustum[0] = tmp[0] / l;
-        frustum[1] = tmp[1] / l;
-        frustum[2] = tmp[2] / l;
-        frustum[3] = (vp[15] + vp[12]) / l;
-        // Right clipping plane
-        vec3.set(tmp, vp[3] - vp[0], vp[7] - vp[4], vp[11] - vp[8]);
-        l = vec3.length(tmp);
-        frustum[4] = tmp[0] / l;
-        frustum[5] = tmp[1] / l;
-        frustum[6] = tmp[2] / l;
-        frustum[7] = (vp[15] - vp[12]) / l;
-        // Top clipping plane
-        vec3.set(tmp, vp[3] - vp[1], vp[7] - vp[5], vp[11] - vp[9]);
-        l = vec3.length(tmp);
-        frustum[8] = tmp[0] / l;
-        frustum[9] = tmp[1] / l;
-        frustum[10] = tmp[2] / l;
-        frustum[11] = (vp[15] - vp[13]) / l;
-        // Bottom clipping plane
-        vec3.set(tmp, vp[3] + vp[1], vp[7] + vp[5], vp[11] + vp[9]);
-        l = vec3.length(tmp);
-        frustum[12] = tmp[0] / l;
-        frustum[13] = tmp[1] / l;
-        frustum[14] = tmp[2] / l;
-        frustum[15] = (vp[15] + vp[13]) / l;
-        // Near clipping plane
-        vec3.set(tmp, vp[3] + vp[2], vp[7] + vp[6], vp[11] + vp[10]);
-        l = vec3.length(tmp);
-        frustum[16] = tmp[0] / l;
-        frustum[17] = tmp[1] / l;
-        frustum[18] = tmp[2] / l;
-        frustum[19] = (vp[15] + vp[14]) / l;
-        // Far clipping plane
-        vec3.set(tmp, vp[3] - vp[2], vp[7] - vp[6], vp[11] - vp[10]);
-        l = vec3.length(tmp);
-        frustum[20] = tmp[0] / l;
-        frustum[21] = tmp[1] / l;
-        frustum[22] = tmp[2] / l;
-        frustum[23] = (vp[15] - vp[14]) / l;
-
-        this.view_data[index].frustum = frustum;
-      }
-
-      if (this.buffer) {
-        this.buffer.write(this.view_data.map(this._get_gpu_type_layout));
       } else {
-        this.build();
+        // Compute projection matrix (perspective or orthographic)
+        projection_matrix = mat4.create();
+
+        if (SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.fov] > 0.0) {
+          mat4.perspective(
+            projection_matrix,
+            SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.fov],
+            SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.aspect_ratio],
+            SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.near],
+            SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.far]
+          );
+        } else {
+          const far = SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.far];
+          const zoom = SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.zoom];
+          const aspect_ratio = SharedViewBuffer.raw_data[base + SharedViewBuffer.offsets.aspect_ratio];
+          const height = far * zoom;
+          const width = height * aspect_ratio;
+          mat4.ortho(
+            projection_matrix,
+            -width,
+            width,
+            -height,
+            height,
+            -far,
+            far
+          );
+        }
+
+        // Store computed projection back to raw_data
+        SharedViewBuffer.raw_data.set(
+          projection_matrix,
+          base + SharedViewBuffer.offsets.projection_matrix
+        );
       }
 
-      this.view_data[index].dirty = false;
+      if (temporal_jitter_update) {
+        apply_projection_jitter(
+          projection_matrix,
+          SharedViewBuffer.get_temporal_jitter(frame_index, resolution)
+        );
+        SharedViewBuffer.raw_data.set(
+          projection_matrix,
+          base + SharedViewBuffer.offsets.projection_matrix
+        );
+      }
+
+      // Compute view direction vector
+      const view_rotation = SharedViewBuffer.raw_data.subarray(
+        base + SharedViewBuffer.offsets.view_rotation,
+        base + SharedViewBuffer.offsets.view_rotation + 4
+      );
+      let view_direction = vec4.create();
+      vec4.transformQuat(view_direction, WORLD_FORWARD, view_rotation);
+      vec4.normalize(view_direction, view_direction);
+      SharedViewBuffer.raw_data.set(view_direction, base + SharedViewBuffer.offsets.view_direction);
+
+      // Compute view right vector
+      let right = vec3.cross(vec3.create(), view_direction, WORLD_UP);
+      right = vec4.fromValues(right[0], right[1], right[2], 0);
+      vec4.normalize(right, right);
+      SharedViewBuffer.raw_data.set(right, base + SharedViewBuffer.offsets.view_right);
+
+      // Compute view target
+      const view_position = SharedViewBuffer.raw_data.subarray(
+        base + SharedViewBuffer.offsets.view_position,
+        base + SharedViewBuffer.offsets.view_position + 4
+      );
+      const view_target = vec4.create();
+      vec4.scaleAndAdd(view_target, view_position, view_direction, 1.0);
+
+      let view_matrix;
+      if (SharedViewBuffer.custom_view_matrix_enabled.get(idx)) {
+        // Use the view matrix supplied by the user
+        view_matrix = SharedViewBuffer.raw_data.subarray( 
+          base + SharedViewBuffer.offsets.view_matrix,
+          base + SharedViewBuffer.offsets.view_matrix + 16
+        );
+      } else {
+        // Compute view matrix
+        view_matrix = mat4.create();
+        mat4.lookAt(view_matrix, view_position, view_target, WORLD_UP);
+        SharedViewBuffer.raw_data.set(view_matrix, base + SharedViewBuffer.offsets.view_matrix);
+      }
+
+      // Compute view projection matrix and inverse
+      const view_projection_matrix = mat4.create();
+      mat4.mul(view_projection_matrix, projection_matrix, view_matrix);
+      SharedViewBuffer.raw_data.set(
+        view_projection_matrix,
+        base + SharedViewBuffer.offsets.view_projection_matrix
+      );
+      const inverse_view_projection_matrix = mat4.create();
+      mat4.invert(inverse_view_projection_matrix, view_projection_matrix);
+      SharedViewBuffer.raw_data.set(
+        inverse_view_projection_matrix,
+        base + SharedViewBuffer.offsets.inverse_view_projection_matrix
+      );
+
+      const prev_view_matrix = SharedViewBuffer.raw_data.subarray(
+        base + SharedViewBuffer.offsets.prev_view_matrix,
+        base + SharedViewBuffer.offsets.prev_view_matrix + 16
+      );
+      const prev_projection_matrix = SharedViewBuffer.raw_data.subarray(
+        base + SharedViewBuffer.offsets.prev_projection_matrix,
+        base + SharedViewBuffer.offsets.prev_projection_matrix + 16
+      );
+      const prev_view_projection_matrix = mat4.create();
+      mat4.mul(prev_view_projection_matrix, prev_projection_matrix, prev_view_matrix);
+      const prev_inverse_view_projection_matrix = mat4.create();
+      mat4.invert(prev_inverse_view_projection_matrix, prev_view_projection_matrix);
+      SharedViewBuffer.raw_data.set(
+        prev_inverse_view_projection_matrix,
+        base + SharedViewBuffer.offsets.prev_inverse_view_projection_matrix
+      );
+
+      // Frustum planes
+      const fr = Array(24).fill(0);
+      const tmpv = vec3.create();
+      // Left plane
+      vec3.set(
+        tmpv,
+        view_projection_matrix[3] + view_projection_matrix[0],
+        view_projection_matrix[7] + view_projection_matrix[4],
+        view_projection_matrix[11] + view_projection_matrix[8]
+      );
+      let l = vec3.length(tmpv);
+      fr[0] = tmpv[0] / l;
+      fr[1] = tmpv[1] / l;
+      fr[2] = tmpv[2] / l;
+      fr[3] = (view_projection_matrix[15] + view_projection_matrix[12]) / l;
+      // Right
+      vec3.set(
+        tmpv,
+        view_projection_matrix[3] - view_projection_matrix[0],
+        view_projection_matrix[7] - view_projection_matrix[4],
+        view_projection_matrix[11] - view_projection_matrix[8]
+      );
+      l = vec3.length(tmpv);
+      fr[4] = tmpv[0] / l;
+      fr[5] = tmpv[1] / l;
+      fr[6] = tmpv[2] / l;
+      fr[7] = (view_projection_matrix[15] - view_projection_matrix[12]) / l;
+      // Top
+      vec3.set(
+        tmpv,
+        view_projection_matrix[3] - view_projection_matrix[1],
+        view_projection_matrix[7] - view_projection_matrix[5],
+        view_projection_matrix[11] - view_projection_matrix[9]
+      );
+      l = vec3.length(tmpv);
+      fr[8] = tmpv[0] / l;
+      fr[9] = tmpv[1] / l;
+      fr[10] = tmpv[2] / l;
+      fr[11] = (view_projection_matrix[15] - view_projection_matrix[13]) / l;
+      // Bottom
+      vec3.set(
+        tmpv,
+        view_projection_matrix[3] + view_projection_matrix[1],
+        view_projection_matrix[7] + view_projection_matrix[5],
+        view_projection_matrix[11] + view_projection_matrix[9]
+      );
+      l = vec3.length(tmpv);
+      fr[12] = tmpv[0] / l;
+      fr[13] = tmpv[1] / l;
+      fr[14] = tmpv[2] / l;
+      fr[15] = (view_projection_matrix[15] + view_projection_matrix[13]) / l;
+      // Near
+      vec3.set(
+        tmpv,
+        view_projection_matrix[3] + view_projection_matrix[2],
+        view_projection_matrix[7] + view_projection_matrix[6],
+        view_projection_matrix[11] + view_projection_matrix[10]
+      );
+      l = vec3.length(tmpv);
+      fr[16] = tmpv[0] / l;
+      fr[17] = tmpv[1] / l;
+      fr[18] = tmpv[2] / l;
+      fr[19] = (view_projection_matrix[15] + view_projection_matrix[14]) / l;
+      // Far
+      vec3.set(
+        tmpv,
+        view_projection_matrix[3] - view_projection_matrix[2],
+        view_projection_matrix[7] - view_projection_matrix[6],
+        view_projection_matrix[11] - view_projection_matrix[10]
+      );
+      l = vec3.length(tmpv);
+      fr[20] = tmpv[0] / l;
+      fr[21] = tmpv[1] / l;
+      fr[22] = tmpv[2] / l;
+      fr[23] = (view_projection_matrix[15] - view_projection_matrix[14]) / l;
+      SharedViewBuffer.raw_data.set(fr, base + SharedViewBuffer.offsets.frustum);
+
+      // Compute view velocity as the difference between camera positions
+      // extracted from the previous and current view matrices.
+      // Invert both matrices to get the camera transform (whose translation is the camera position)
+      const inv_prev_view = mat4.invert(mat4.create(), prev_view_matrix);
+      const inv_new_view = mat4.invert(mat4.create(), view_matrix);
+
+      // Extract camera positions (translation components are at indices 12, 13, 14)
+      const prev_camera_position = vec3.fromValues(
+          inv_prev_view[12], inv_prev_view[13], inv_prev_view[14]
+      );
+      const new_camera_position = vec3.fromValues(
+          inv_new_view[12], inv_new_view[13], inv_new_view[14]
+      );
+
+      // Compute velocity as difference (optionally divide by delta time if available)
+      const velocity = vec3.subtract(vec3.create(), new_camera_position, prev_camera_position);
+      SharedViewBuffer.raw_data.set(velocity, base + SharedViewBuffer.offsets.velocity);
+
+      // upload full view block using element-count write
+      const view_slice = SharedViewBuffer.raw_data.subarray(
+        base,
+        base + SharedViewBuffer.floats_per_view
+      );
+      SharedViewBuffer.buffer.write(view_slice, base * 4);
+
+      if (SharedViewBuffer.dirty_states.get(idx)) {
+        SharedViewBuffer.dirty_states.set(idx, 0);
+        SharedViewBuffer.moved_states.set(idx, 1);
+      }
     }
   }
 
-  // Builds the GPU resident view buffer. Should be called during setup, before the simulation begins.
+  /** Rebuild the GPU buffer from raw_data */
   static build() {
-    if (this.buffer) {
-      this.buffer.destroy();
+    if (
+      !SharedViewBuffer.buffer ||
+      SharedViewBuffer.raw_data.byteLength > SharedViewBuffer.buffer_size
+    ) {
+      const buffer_length = SharedViewBuffer.raw_data.byteLength * 2;
+      SharedViewBuffer.buffer = Buffer.create({
+        name: view_buffer_name,
+        size: buffer_length,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        force: true,
+      });
+      SharedViewBuffer.buffer_size = buffer_length;
+
+      Renderer.get().refresh_global_shader_bindings();
     }
 
-    const data = this.view_data.map(this._get_gpu_type_layout);
-    this.buffer = Buffer.create({
-      name: view_buffer_name,
-      data: data,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-
-    this.buffer_size = data.byteLength;
-
-    Renderer.get().refresh_global_shader_bindings();
-  }
-
-  static _get_gpu_type_layout(item) {
-    return Array.of(
-      ...item.view_matrix,
-      ...item.prev_view_matrix,
-      ...item.projection_matrix,
-      ...item.prev_projection_matrix,
-      ...item.view_projection_matrix,
-      ...item.inverse_view_projection_matrix,
-      ...item.position,
-      ...item.view_forward,
-      ...item.view_right,
-      ...item.frustum
-    );
+    // rewrite entire buffer using element-count write
+    SharedViewBuffer.buffer.write(SharedViewBuffer.raw_data, 0);
   }
 }
 
-export class SharedEnvironmentMapData {
+export class SharedEnvironmentData {
   static skybox = null;
-  static skybox_data = null;
-  static skybox_data_buffer = new Float32Array([1, 1, 1, 1]);
+  static skydome_data = null;
+
+  static skydome_data_buffer = new Float32Array([
+    1, 1, 1, 1, // color (for regular skybox)
+    2.99, // sunlight_intensity
+    0.9997966769, // sunlight_angular_radius
+    0.9, // atmospheric_rayleigh
+    2.542, // atmospheric_turbidity
+    0.002, // mie_coefficient
+    0.8, // mie_directional_g
+    0, // view index 
+    1, // sky_type (0 = skybox, 1 = skydome)
+  ]);
 
   static set_skybox(name, texture_paths) {
-    const skybox = Texture.load(texture_paths, {
+    this.skybox = Texture.load({
       name: name,
+      paths: texture_paths,
       format: "rgba8unorm",
       dimension: "cube",
       usage:
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.COPY_DST |
         GPUTextureUsage.RENDER_ATTACHMENT,
-      force: true,
     });
 
-    const skybox_data = Buffer.create({
-      name: name + "_data",
-      raw_data: this.skybox_data_buffer,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      force: true,
-    });
+    // Cached textures do not run Texture.load() again to invalidate bindings.
+    Renderer.get().mark_bind_groups_dirty(true);
 
-    this.skybox = skybox;
-    this.skybox_data = skybox_data;
+    // Update skydome buffer to indicate skybox mode
+    this.skydome_data_buffer[11] = 0; // sky_type = 0 (skybox)
+    if (!this.skydome_data) {
+      this.skydome_data = Buffer.create({
+        name: name + "_skydome_data",
+        raw_data: this.skydome_data_buffer,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        force: true,
+      });
+    } else {
+      this.skydome_data.write(this.skydome_data_buffer);
+    }
+    
+    return this.skybox;
+  }
 
-    return skybox;
+  static set_skydome(name) {
+    this.skybox = Texture.default_cube();
+    Renderer.get().mark_bind_groups_dirty(true);
+
+    // Skydome is enabled - update sky_type flag
+    this.skydome_data_buffer[11] = 1; // sky_type = 1 (skydome)
+    if (!this.skydome_data) {
+      this.skydome_data = Buffer.create({
+        name: name + "_skydome_data",
+        raw_data: this.skydome_data_buffer,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        force: true,
+      });
+    } else {
+      this.skydome_data.write(this.skydome_data_buffer);
+    }
   }
 
   static set_skybox_color(color) {
-    this.skybox_data_buffer.set(color);
-    this.skybox_data.write(this.skybox_data_buffer);
+    this.skydome_data_buffer[0] = color[0];
+    this.skydome_data_buffer[1] = color[1];
+    this.skydome_data_buffer[2] = color[2];
+    this.skydome_data_buffer[3] = color[3];
+    this.skydome_data.write(this.skydome_data_buffer);
+  }
+
+  static set_skydome_view(view_index) {
+    this.skydome_data_buffer[10] = view_index;
+    this.skydome_data.write(this.skydome_data_buffer);
   }
 
   static get_skybox() {
     return this.skybox;
   }
 
-  static get_skybox_data() {
-    return this.skybox_data;
+  static get_skydome_view() {
+    return this.skydome_data_buffer[10];
+  }
+
+  static get_skydome_data() {
+    return this.skydome_data;
   }
 }
 
@@ -334,8 +909,10 @@ export class SharedFrameInfoBuffer {
   static frame_info = {
     view_index: 0,
     time: 0,
+    frame_index: 0,
     resolution: vec2.create(),
     cursor_world_position: vec4.create(),
+    padding0: 0,
   };
   static buffer = null;
   static size = 0;
@@ -364,6 +941,19 @@ export class SharedFrameInfoBuffer {
     } else {
       this.buffer.write(this._get_gpu_type_layout(this.frame_info));
     }
+  }
+
+  static set_frame_index(frame_index) {
+    this.frame_info.frame_index = frame_index;
+    if (!this.buffer) {
+      this.build();
+    } else {
+      this.buffer.write(this._get_gpu_type_layout(this.frame_info));
+    }
+  }
+
+  static get_frame_index() {
+    return this.frame_info.frame_index;
   }
 
   static set_cursor_world_position(cursor_world_position) {
@@ -398,11 +988,18 @@ export class SharedFrameInfoBuffer {
       data: gpu_layout,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-
-    Renderer.get().refresh_global_shader_bindings();
   }
 
   static _get_gpu_type_layout(item) {
-    return Array.of(item.view_index, item.time, ...item.resolution, ...item.cursor_world_position);
+    return Array.of(
+      item.view_index,
+      item.time,
+      item.frame_index,
+      item.padding0,
+      ...item.resolution,
+      item.padding0,
+      item.padding0,
+      ...item.cursor_world_position,
+    );
   }
 }

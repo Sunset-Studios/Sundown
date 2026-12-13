@@ -3,7 +3,15 @@ node_modules
 executables/
 dist/
 out/
+diagnostics.json
 
 **/fonts/**/*.json
 **/fonts/**/*.png
-**/config/**/*.json
+**/*.meshlet.json
+**/*.meshlet.bin
+**/*.sbvh.json
+**/*.sbvh.bin
+**/*.cooked.json
+**/*.cooked.bin
+
+.DS_Store

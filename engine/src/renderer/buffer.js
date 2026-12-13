@@ -1,17 +1,23 @@
+import { MAX_BUFFERED_FRAMES } from "../core/minimal.js";
 import { Name } from "../utility/names.js";
+import { BufferFlags } from "./renderer_types.js";
 import { Renderer } from "./renderer.js";
 import { ResourceCache } from "./resource_cache.js";
 import { CacheTypes } from "./renderer_types.js";
 import { global_dispatcher } from "../core/dispatcher.js";
+import { warn } from "../utility/logging.js";
 
-const process_syncs_profile_key = "BufferSync.process_syncs";
+const unmapped_state = "unmapped";
 
 export class Buffer {
   config = null;
   buffer = null;
+  cpu_buffers = null;
 
   // Create a GPU buffer to store the data
   init(config) {
+    this._post_render_command = this._post_render_command.bind(this);
+
     const renderer = Renderer.get();
 
     this.config = config;
@@ -22,14 +28,18 @@ export class Buffer {
       buffer_data = config.raw_data;
     } else if (config.data) {
       const data = config.data.flat();
-      buffer_data = new Float32Array(data.length);
-      buffer_data.set(data);
-    } else if (this.config.size != undefined) {
+      try {
+        buffer_data = new Float32Array(data.length);
+        buffer_data.set(data);
+      } catch (error) {
+        throw new Error(`Failed to create buffer: ${this.config.name} with size: ${this.config.size}. Typed array may be too large in this environment.`);
+      }
+    } else if (this.config.own_readback) {
       buffer_data = new Float32Array(this.config.size);
-      this.config.size = buffer_data.byteLength;
+      config.raw_data = buffer_data;
     }
 
-    this.config.size = this.config.size || buffer_data.byteLength;
+    this.config.size = buffer_data ? buffer_data.byteLength : (this.config.size !== undefined ? this.config.size * 4 : 0);
 
     this.buffer = renderer.device.createBuffer({
       label: this.config.name,
@@ -37,12 +47,89 @@ export class Buffer {
       usage: this.config.usage,
     });
 
-    this.write(buffer_data);
+    if (buffer_data) {
+      this.write(buffer_data);
+    }
+
+    if (this.config.cpu_readback) {
+      this.cpu_buffers = new Array(MAX_BUFFERED_FRAMES);
+      for (let i = 0; i < MAX_BUFFERED_FRAMES; ++i) {
+        const cpu_buf_name = `${this.config.name}_cpu_${i}`;
+        this.cpu_buffers[i] = renderer.device.createBuffer({
+          label: cpu_buf_name,
+          size: this.config.size,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+      }
+
+      if (buffer_data) {
+        this.write_cpu(buffer_data);
+      }
+
+      Renderer.get().enqueue_post_commands(
+        this.config.name,
+        this._post_render_command,
+        true /*persistent*/
+      );
+    }
+
+    let keep_on_cpu = !!this.config.keep_cpu_data || !!this.config.own_readback;
+    if (!keep_on_cpu && this.config.raw_data) {
+      this.config.raw_data = null;
+    }
+
+    if (this.config.dispatch) {
+      global_dispatcher.dispatch(this.config.name, this);
+    }
+
+    if (this.config.flags !== undefined && (this.config.flags & BufferFlags.GlobalBinding) !== 0) {
+      Renderer.get().refresh_global_shader_bindings();
+    } else {
+      Renderer.get().mark_bind_groups_dirty(true);
+    }
   }
 
   destroy() {
+    if (this.config.cpu_readback) {
+      Renderer.get().unqueue_post_commands(this.config.name);
+    }
     ResourceCache.get().remove(CacheTypes.BUFFER, Name.from(this.config.name));
+
+    if (this.cpu_buffers) {
+      for (let i = 0; i < MAX_BUFFERED_FRAMES; ++i) {
+        const old_cpu_buffer = this.cpu_buffers[i];
+        if (!old_cpu_buffer) {
+          continue;
+        }
+        this._schedule_buffer_destruction(
+          old_cpu_buffer,
+          `buffer_cpu_${this.physical_id}_${i}_${performance.now()}`
+        );
+      }
+    }
+    if (this.buffer) {
+      const old_buffer = this.buffer;
+      this._schedule_buffer_destruction(
+        old_buffer,
+        `buffer_${this.physical_id}_${performance.now()}`
+      );
+    }
+    this.cpu_buffers = null;
     this.buffer = null;
+  }
+
+  _schedule_buffer_destruction(buffer, execution_id) {
+    const execution_queue = Renderer.get().execution_queue;
+    const destroy_buffer = () => {
+      // Frame delays retire GPU commands, not asynchronous CPU mappings.
+      // Reuse this callback until the readback releases its mapped range.
+      if (buffer.mapState !== unmapped_state) {
+        execution_queue.push_execution(destroy_buffer, execution_id);
+        return;
+      }
+      buffer.destroy();
+    };
+    execution_queue.push_execution(destroy_buffer, execution_id, MAX_BUFFERED_FRAMES + 1);
   }
 
   write(data, offset = 0, size = null, data_offset = 0, data_type = Float32Array) {
@@ -72,12 +159,69 @@ export class Buffer {
     }
   }
 
-  write_large(data, offset = 0) {
-    this.buffer.mapAsync(GPUMapMode.WRITE).then(() => {
-      const buffer_data = new Float32Array(this.buffer.getMappedRange());
-      buffer_data.set(data, offset);
-      this.buffer.unmap();
+  resize(required_element_count, preserve_contents = true) {
+    const required_size = Math.max(4, required_element_count * 4);
+    if (this.buffer && this.config.size >= required_size) {
+      return false;
+    }
+    if (this.config.cpu_readback) {
+      throw new Error(`Cannot resize CPU-readback buffer '${this.config.name}' in place.`);
+    }
+
+    const renderer = Renderer.get();
+    const old_buffer = this.buffer;
+    const old_size = this.config.size;
+    const new_buffer = renderer.device.createBuffer({
+      label: this.config.name,
+      size: required_size,
+      usage: this.config.usage,
     });
+
+    if (preserve_contents && old_buffer && old_size > 0) {
+      if (
+        (this.config.usage & GPUBufferUsage.COPY_SRC) === 0 ||
+        (this.config.usage & GPUBufferUsage.COPY_DST) === 0
+      ) {
+        throw new Error(
+          `Buffer '${this.config.name}' requires COPY_SRC and COPY_DST to preserve data while resizing.`
+        );
+      }
+      const encoder = renderer.device.createCommandEncoder({
+        label: `${this.config.name}_resize`,
+      });
+      encoder.copyBufferToBuffer(old_buffer, 0, new_buffer, 0, old_size);
+      renderer.device.queue.submit([encoder.finish()]);
+    }
+
+    this.buffer = new_buffer;
+    this.config.size = required_size;
+    if (old_buffer) {
+      this._schedule_buffer_destruction(
+        old_buffer,
+        `buffer_resize_${this.physical_id}_${performance.now()}`
+      );
+    }
+    renderer.mark_bind_groups_dirty(true);
+    if (this.config.dispatch) {
+      global_dispatcher.dispatch(this.config.name, this);
+    }
+    return true;
+  }
+
+  write_cpu(data, offset = 0, size = null, data_offset = 0, data_type = Float32Array) {
+    const renderer = Renderer.get();
+    const is_array_buffer = ArrayBuffer.isView(data);
+    const raw_data = is_array_buffer ? data : data.flat();
+    const buffer_data = is_array_buffer ? raw_data : new data_type(raw_data);
+    for (let i = 0; i < MAX_BUFFERED_FRAMES; i++) {
+      renderer.device.queue.writeBuffer(
+        this.cpu_buffers[i],
+        offset,
+        buffer_data,
+        data_offset,
+        size ?? buffer_data.length
+      );
+    }
 
     if (this.config.dispatch) {
       global_dispatcher.dispatch(this.config.name, this);
@@ -85,14 +229,42 @@ export class Buffer {
   }
 
   async read(data, data_length, offset = 0, data_offset = 0, data_type = Float32Array) {
-    await this.buffer.mapAsync(GPUMapMode.READ);
-    if (this.buffer) {
-      // Buffer could have been destroyed while waiting for the map
-      const mapped_range = this.buffer.getMappedRange(offset, data_length);
+    const buffered_frame = Renderer.get().get_buffered_frame_number();
+    const source_buffer = this.cpu_buffers ? this.cpu_buffers[buffered_frame] : this.buffer;
+    if (!source_buffer || source_buffer.mapState !== unmapped_state) {
+      return;
+    }
+    try {
+      await source_buffer.mapAsync(GPUMapMode.READ);
+      const mapped_range = source_buffer.getMappedRange(offset, data_length);
       const view = new data_type(mapped_range);
       data.set(view, data_offset);
-      this.buffer.unmap();
+    } catch (readback_error) {
+      throw Buffer.create_readback_error(source_buffer, readback_error, offset, data_length);
+    } finally {
+      if (source_buffer.mapState === "mapped") {
+        source_buffer.unmap();
+      }
     }
+  }
+
+  static create_readback_error(buffer, cause, offset = 0, size = buffer.size) {
+    return new Error(
+      `GPU buffer readback failed for '${buffer.label}' ` +
+        `(buffer size ${buffer.size} bytes, usage ${buffer.usage}, map state ${buffer.mapState}, ` +
+        `read offset ${offset}, read size ${size} bytes): ${cause.message}`,
+      { cause }
+    );
+  }
+
+  sync(encoder) {
+    if (!this.cpu_buffers || !this.buffer) return;
+    const buffered_frame = Renderer.get().get_buffered_frame_number();
+    const destination_buffer = this.cpu_buffers[buffered_frame];
+    if (!destination_buffer || destination_buffer.mapState !== unmapped_state) {
+      return;
+    }
+    encoder.copyBufferToBuffer(this.buffer, 0, destination_buffer, 0, this.config.size);
   }
 
   copy_texture(encoder, texture, bytes_per_row) {
@@ -116,8 +288,17 @@ export class Buffer {
       size ?? this.config.size
     );
   }
-  bind_vertex(encoder, slot = 0) {
-    encoder.setVertexBuffer(slot, this.buffer);
+
+  _post_render_command(graph, frame_data, encoder) {
+    this.sync(encoder);
+    if (this.config.own_readback) {
+      BufferSync.request_readback(this);
+    }
+  }
+
+  async readback_buffers() {
+    const data_type = this.config.raw_data?.constructor || Uint32Array;
+    await this.read(this.config.raw_data, this.config.size, 0, 0, data_type);
   }
 
   get physical_id() {
@@ -126,8 +307,9 @@ export class Buffer {
 
   static create(config) {
     let existing_buffer = ResourceCache.get().fetch(CacheTypes.BUFFER, Name.from(config.name));
+    let should_resize = this.should_force_buffer_resize(existing_buffer, config.size || config.raw_data?.length);
 
-    if (existing_buffer && config.force) {
+    if (existing_buffer && (config.force || should_resize)) {
       existing_buffer.destroy();
       existing_buffer = null;
       config.force = false;
@@ -141,19 +323,24 @@ export class Buffer {
 
     return existing_buffer;
   }
+
+  static should_force_buffer_resize(existing_buffer, required_element_count) {
+    const required_size_bytes = required_element_count * 4;
+    return !existing_buffer || existing_buffer.config.size < required_size_bytes;
+  }
 }
 
 export class BufferSync {
   static sync_targets = new Set();
 
-  static request_sync(target) {
+  static request_readback(target) {
     this.sync_targets.add(target);
   }
 
-  static async process_syncs() {
+  static async process_readbacks() {
     try {
       for (const target of BufferSync.sync_targets) {
-        await target.sync_buffers();
+        await target.readback_buffers();
       }
     } finally {
       BufferSync.sync_targets.clear();

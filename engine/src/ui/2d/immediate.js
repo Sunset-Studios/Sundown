@@ -1,8 +1,20 @@
+import { Renderer } from "../../renderer/renderer.js";
 import { InputProvider } from "../../input/input_provider.js";
 import { InputKey, InputRange, InputKeyToPrintableString } from "../../input/input_types.js";
 import { FrameAllocator, FrameStackAllocator } from "../../memory/allocator.js";
 import { profile_scope } from "../../utility/performance.js";
 import { clamp } from "../../utility/math.js";
+import {
+  SliderMode,
+  format_slider_value,
+  resolve_slider_value,
+  slider_ratio,
+  update_slider_interaction,
+} from "../slider.js";
+
+export { SliderMode } from "../slider.js";
+
+export const UI_Z_ORDER_CURSOR = 10000;
 
 const corner_radius_top_left = "corner_radius_top_left";
 const corner_radius_top_right = "corner_radius_top_right";
@@ -22,6 +34,30 @@ const column = "column";
 const row_reversed = "row_reversed";
 const column_reversed = "column_reversed";
 
+const shift_char_map = {
+  1: "!",
+  2: "@",
+  3: "#",
+  4: "$",
+  5: "%",
+  6: "^",
+  7: "&",
+  8: "*",
+  9: "(",
+  0: ")",
+  "-": "_",
+  "=": "+",
+  "[": "{",
+  "]": "}",
+  "\\": "|",
+  ";": ":",
+  "'": '"',
+  ",": "<",
+  ".": ">",
+  "/": "?",
+  "`": "~",
+};
+
 class LayoutStackContainer {
   x = 0;
   y = 0;
@@ -39,6 +75,7 @@ class LayoutStackContainer {
   auto_height = false;
   content_max_x = 0;
   content_max_y = 0;
+  z_order = 0;
 }
 
 const KeyboardKey = {
@@ -79,9 +116,13 @@ export const UIContext = {
    */
   draw_commands: [],
   /**
+   * Stable insertion order for draw commands. Used as a tie-breaker when z-order matches.
+   */
+  draw_command_order: 0,
+  /**
    * Global layout allocator.
    */
-  layout_allocator: new FrameAllocator(100, LayoutStackContainer),
+  layout_allocator: new FrameAllocator(1024, LayoutStackContainer),
   /**
    * Global layout stack.
    */
@@ -106,7 +147,7 @@ export const UIContext = {
   /**
    * Global input state must be updated externally by event handlers.
    * x, y are current mouse coordinates; pressed is true while the mouse button is down.
-   * wasClicked is toggled true for one frame after mouse–up.
+   * clicked is true for the frame in which the primary pointer action occurs.
    */
   input_state: {
     x: 0,
@@ -115,7 +156,7 @@ export const UIContext = {
     prev_y: 0,
     depth: 200,
     pressed: false,
-    was_clicked: false,
+    clicked: false,
     world_position: null, // assume this is a vec3 from a math library
     wheel: 0,
   },
@@ -123,6 +164,14 @@ export const UIContext = {
    * Global scroll state.
    */
   scroll_state: {},
+  /**
+   * Pointer capture shared by 2D and 3D sliders.
+   */
+  slider_state: {
+    active_widget_id: null,
+    drag_start_x: 0,
+    drag_start_value: 0,
+  },
   /**
    * Global keyboard events array.
 
@@ -185,6 +234,41 @@ function parse_dimension(value, base = 0) {
     return parseFloat(value);
   }
   return Number(value) || 0;
+}
+
+function resolve_z_order(config = {}, inherited_z_order = 0) {
+  const configured_z_order = config.z_order ?? config.z_index ?? inherited_z_order;
+  const z_order = Number(configured_z_order);
+  return Number.isFinite(z_order) ? z_order : inherited_z_order;
+}
+
+function get_current_z_order() {
+  const container_index = UIContext.layout_stack.peek();
+  if (container_index === null) {
+    return 0;
+  }
+
+  const container = UIContext.layout_allocator.get(container_index.value);
+  return container?.z_order ?? 0;
+}
+
+function push_draw_command(draw, config = {}, inherited_z_order = get_current_z_order()) {
+  const command = {
+    draw,
+    z_order: resolve_z_order(config, inherited_z_order),
+    order: UIContext.draw_command_order++,
+  };
+  UIContext.draw_commands.push(command);
+  return UIContext.draw_commands.length - 1;
+}
+
+function set_draw_command(index, draw, config = {}, inherited_z_order = get_current_z_order()) {
+  const existing_command = UIContext.draw_commands[index];
+  UIContext.draw_commands[index] = {
+    draw,
+    z_order: existing_command?.z_order ?? resolve_z_order(config, inherited_z_order),
+    order: existing_command?.order ?? UIContext.draw_command_order++,
+  };
 }
 
 function rounded_rect_path_corners(
@@ -471,7 +555,7 @@ function child_container_layout_update(container, x, y, width, height) {
         // For reversed row, track the minimum (leftmost) x position
         container.content_max_x = Math.max(
           container.content_max_x,
-          (container.x + container.width + container.padding_right) - container.cursor.x
+          container.x + container.width + container.padding_right - container.cursor.x
         );
       } else {
         container.content_max_x = Math.max(
@@ -485,7 +569,7 @@ function child_container_layout_update(container, x, y, width, height) {
         // For reversed column, track the minimum (topmost) y position
         container.content_max_y = Math.max(
           container.content_max_y,
-          (container.y + container.height + container.padding_bottom) - container.cursor.y
+          container.y + container.height + container.padding_bottom - container.cursor.y
         );
       } else {
         container.content_max_y = Math.max(
@@ -521,7 +605,11 @@ function element_handle_input(x, y, width, height, config, container) {
   const pressed = hovered && UIContext.input_state.pressed;
   let dragged = false;
 
-  if (!UIContext.drag_state.active && (clicked || pressed)) {
+  if (
+    !UIContext.drag_state.active &&
+    UIContext.slider_state.active_widget_id === null &&
+    (clicked || pressed)
+  ) {
     InputProvider.consume_action(InputKey.B_mouse_left);
   }
 
@@ -529,7 +617,12 @@ function element_handle_input(x, y, width, height, config, container) {
   // Drag-and-Drop Handling
   // ----------------------
   if (config.draggable) {
-    if (!UIContext.drag_state.active && hovered && UIContext.input_state.pressed) {
+    if (
+      !UIContext.drag_state.active &&
+      UIContext.slider_state.active_widget_id === null &&
+      hovered &&
+      UIContext.input_state.pressed
+    ) {
       UIContext.drag_state.active = true;
       UIContext.drag_state.widget_id = config.widget_id;
     }
@@ -616,6 +709,7 @@ function wrap_text(text, font, max_width) {
  */
 export function reset_ui(canvas_width = 0, canvas_height = 0) {
   UIContext.draw_commands = [];
+  UIContext.draw_command_order = 0;
   UIContext.layout_allocator.reset();
   UIContext.layout_stack.reset();
   UIContext.keyboard_events.reset();
@@ -630,10 +724,23 @@ export function reset_ui(canvas_width = 0, canvas_height = 0) {
  */
 export function flush_ui(ctx) {
   profile_scope("flush_ui", () => {
+    UIContext.draw_commands.sort((a, b) => {
+      const z_delta = (a?.z_order ?? 0) - (b?.z_order ?? 0);
+      return z_delta !== 0 ? z_delta : (a?.order ?? 0) - (b?.order ?? 0);
+    });
+
     for (let i = 0; i < UIContext.draw_commands.length; i++) {
-      UIContext.draw_commands[i](ctx);
+      const command = UIContext.draw_commands[i];
+      if (typeof command === "function") {
+        command(ctx);
+      } else if (typeof command?.draw === "function") {
+        command.draw(ctx);
+      }
     }
     UIContext.draw_commands.length = 0;
+
+    const canvas = Renderer.get()?.canvas_ui ?? ctx.canvas;
+    reset_ui(canvas.width, canvas.height);
   });
 }
 
@@ -667,6 +774,7 @@ export function begin_container(config = {}) {
           cursor: { x: 0, y: 0 },
           width: UIContext.canvas_size.width,
           height: UIContext.canvas_size.height,
+          z_order: 0,
         };
 
   // Determine auto-sizing flags for each dimension.
@@ -732,29 +840,30 @@ export function begin_container(config = {}) {
   container.padding_top = padding_top;
   container.padding_right = padding_right;
   container.padding_bottom = padding_bottom;
-  
+
   // Set initial cursor position based on layout type
   if (layout === row_reversed) {
     // For reversed row, start from the right side
-    container.cursor = { 
-      x: x + width - padding_right, 
-      y: y + padding_top 
+    container.cursor = {
+      x: x + width - padding_right,
+      y: y + padding_top,
     };
   } else if (layout === column_reversed) {
     // For reversed column, start from the bottom
-    container.cursor = { 
-      x: x + padding_left, 
-      y: y + height - padding_bottom 
+    container.cursor = {
+      x: x + padding_left,
+      y: y + padding_bottom,
     };
   } else {
     // Default cursor position (top-left corner)
-    container.cursor = { 
-      x: x + padding_left, 
-      y: y + padding_top 
+    container.cursor = {
+      x: x + padding_left,
+      y: y + padding_top,
     };
   }
-  
+
   container.config = config;
+  container.z_order = resolve_z_order(config, parent.z_order ?? 0);
 
   container._has_clip = false;
   // Set auto-sizing flags and prepare to track children extents.
@@ -773,7 +882,7 @@ export function begin_container(config = {}) {
   // Note that we reference container properties so that if they later change due to auto-sizing,
   // the final drawn background will use the updated dimensions.
   container._base_command_index = UIContext.draw_commands.length;
-  UIContext.draw_commands.push(null);
+  push_draw_command(null, config, container.z_order);
 
   // --- Begin Clipping (for "clip") ---
   // If requested, add a clip region so that children drawn afterward will be clipped
@@ -798,10 +907,14 @@ export function begin_container(config = {}) {
     }
 
     // Push a translation draw command so that children are drawn shifted.
-    UIContext.draw_commands.push((ctx) => {
-      ctx.save();
-      ctx.translate(0, container.scroll_offset);
-    });
+    push_draw_command(
+      (ctx) => {
+        ctx.save();
+        ctx.translate(0, container.scroll_offset);
+      },
+      config,
+      container.z_order
+    );
   }
   // --- End Scroll Translation ---
 }
@@ -821,7 +934,8 @@ export function end_container() {
     // calculate the content_max_x from the current cursor.
     // (This assumes that container.cursor.x represents the maximum X coordinate reached by its children.)
     if (container.layout === row_reversed) {
-      container.content_max_x = (container.x + container.width + container.padding_right) - container.cursor.x;
+      container.content_max_x =
+        container.x + container.width + container.padding_right - container.cursor.x;
     } else {
       container.content_max_x = container.cursor.x - (container.x + container.padding_left);
     }
@@ -834,23 +948,29 @@ export function end_container() {
     // calculate the content_max_y from the current cursor.
     // (This assumes that container.cursor.y represents the maximum Y coordinate reached by its children.)
     if (container.layout === column_reversed) {
-      container.content_max_y = (container.y + container.height + container.padding_bottom) - container.cursor.y;
+      container.content_max_y =
+        container.y + container.height + container.padding_bottom - container.cursor.y;
     } else {
       container.content_max_y = container.cursor.y - (container.y + container.padding_top);
     }
   }
 
   // --- Push base draw command for container ---
-  UIContext.draw_commands[container._base_command_index] = (ctx) => {
-    ctx.save();
-    let total_width = container.width + container.padding_left + container.padding_right;
-    let total_height = container.height + container.padding_top + container.padding_bottom;
-    base_draw(ctx, container.x, container.y, total_width, total_height, container.config);
+  set_draw_command(
+    container._base_command_index,
+    (ctx) => {
+      ctx.save();
+      let total_width = container.width + container.padding_left + container.padding_right;
+      let total_height = container.height + container.padding_top + container.padding_bottom;
+      base_draw(ctx, container.x, container.y, total_width, total_height, container.config);
 
-    if (!container._has_clip) {
-      ctx.restore();
-    }
-  };
+      if (!container._has_clip) {
+        ctx.restore();
+      }
+    },
+    container.config,
+    container.z_order
+  );
 
   // Remove the current container from the layout stack.
   UIContext.layout_stack.pop();
@@ -873,8 +993,11 @@ export function end_container() {
       } else if (parent.layout === row_reversed) {
         parent.cursor.x -= container.width + parent.gap;
         if (parent.auto_width) {
-          const rel_x = (parent.x + parent.width + parent.padding_right) - 
-                        (container.x + container.width + container.padding_right);
+          const rel_x =
+            parent.x +
+            parent.width +
+            parent.padding_right -
+            (container.x + container.width + container.padding_right);
           parent.content_max_x = Math.max(
             parent.content_max_x,
             rel_x + container.width + container.padding_left + container.padding_right
@@ -892,8 +1015,11 @@ export function end_container() {
       } else if (parent.layout === column_reversed) {
         parent.cursor.y -= container.height + parent.gap;
         if (parent.auto_height) {
-          const rel_y = (parent.y + parent.height + parent.padding_bottom) - 
-                        (container.y + container.height + container.padding_bottom);
+          const rel_y =
+            parent.y +
+            parent.height +
+            parent.padding_bottom -
+            (container.y + container.height + container.padding_bottom);
           parent.content_max_y = Math.max(
             parent.content_max_y,
             rel_y + container.height + container.padding_top + container.padding_bottom
@@ -905,16 +1031,24 @@ export function end_container() {
 
   // --- End Scroll Translation for scrollable containers ---
   if (container.config.scrollable) {
-    UIContext.draw_commands.push((ctx) => {
-      ctx.restore();
-    });
+    push_draw_command(
+      (ctx) => {
+        ctx.restore();
+      },
+      container.config,
+      container.z_order
+    );
   }
   // --- End Clipping for "clip" ---
   // If this container activated a clip, push draw command to restore the context.
   if (container._has_clip) {
-    UIContext.draw_commands.push((ctx) => {
-      ctx.restore();
-    });
+    push_draw_command(
+      (ctx) => {
+        ctx.restore();
+      },
+      container.config,
+      container.z_order
+    );
   }
 
   return element_handle_input(
@@ -977,16 +1111,11 @@ export function button(label, config = {}) {
           cursor: { x: 0, y: 0 },
           width: UIContext.canvas_size.width,
           height: UIContext.canvas_size.height,
+          z_order: 0,
         };
 
   const font = config.font || "16px sans-serif";
   const text_padding = config.text_padding || 0;
-
-  let lines = [label];
-  if (config.wrap) {
-    const max_text_width = container.width - text_padding * 2;
-    lines = wrap_text(label, font, max_text_width);
-  }
 
   // ------------------------------
   // Compute Dimensions: fit-content vs. fixed
@@ -1001,6 +1130,12 @@ export function button(label, config = {}) {
     width = metrics.width + text_padding * 2;
   } else {
     width = parse_dimension(config.width, container.width);
+  }
+
+  let lines = [label];
+  if (config.wrap) {
+    const max_text_width = width - text_padding * 2;
+    lines = wrap_text(label, font, max_text_width);
   }
 
   if (config.height === "fit-content") {
@@ -1046,126 +1181,483 @@ export function button(label, config = {}) {
   // ----------------------
   // Assemble the Draw Command
   // ----------------------
-  UIContext.draw_commands.push((ctx) => {
-    ctx.save();
-    base_draw(ctx, x, y, width, height, config);
+  push_draw_command(
+    (ctx) => {
+      ctx.save();
+      base_draw(ctx, x, y, width, height, config);
 
-    // Button content: render icon if provided; fall back to text otherwise.
-    if (config.icon) {
-      if (!UIContext.image_cache[config.icon]) {
-        const img = new Image();
-        img.src = config.icon;
-        UIContext.image_cache[config.icon] = img;
+      // Button content: render icon if provided; fall back to text otherwise.
+      if (config.icon) {
+        if (!UIContext.image_cache[config.icon]) {
+          const img = new Image();
+          img.src = config.icon;
+          UIContext.image_cache[config.icon] = img;
+        }
+        const img = UIContext.image_cache[config.icon];
+        if (img.complete) {
+          const icon_width = width * 0.8;
+          const icon_height = height * 0.8;
+          const icon_x = x + (width - icon_width) / 2;
+          const icon_y = y + (height - icon_height) / 2;
+          ctx.drawImage(img, icon_x, icon_y, icon_width, icon_height);
+        } else if (config.text || label) {
+          // Fallback to text drawing with alignment properties.
+          ctx.fillStyle = config.text_color || "#fff";
+          ctx.font = font;
+          const text_align = config.text_align || center;
+          const text_valign = config.text_valign || middle;
+          const text_padding = config.text_padding || 10;
+          let text_x, text_y;
+
+          if (text_align === left) {
+            text_x = x + text_padding;
+          } else if (text_align === right) {
+            text_x = x + width - text_padding;
+          } else {
+            text_x = x + width / 2;
+          }
+
+          if (config.wrap) {
+            const font_size_match = font.match(/(\d+)px/);
+            const font_size = font_size_match ? parseInt(font_size_match[1], 10) : 16;
+            const line_height = font_size * 1.2;
+            const total_text_height = lines.length * line_height;
+
+            let start_y;
+            if (text_valign === top) {
+              start_y = y + text_padding + line_height;
+            } else if (text_valign === bottom) {
+              start_y = y + height - total_text_height + line_height;
+            } else {
+              start_y = y + (height - total_text_height) / 2 + line_height;
+            }
+
+            for (let i = 0; i < lines.length; i++) {
+              ctx.fillText(lines[i], text_x, start_y + i * line_height);
+            }
+          } else {
+            if (text_valign === top) {
+              text_y = y + text_padding;
+            } else if (text_valign === bottom) {
+              text_y = y + height - text_padding;
+            } else {
+              text_y = y + height / 2;
+            }
+            ctx.textAlign = text_align;
+            ctx.textBaseline = text_valign === center ? middle : text_valign;
+            ctx.fillText(config.text || label, text_x, text_y);
+          }
+        }
+      } else {
+        if (config.text || label) {
+          // Fallback to text drawing with alignment properties.
+          ctx.fillStyle = config.text_color || "#fff";
+          ctx.font = font;
+          const text_align = config.text_align || center;
+          const text_valign = config.text_valign || middle;
+          const text_padding = config.text_padding || 10;
+          let text_x, text_y;
+
+          if (text_align === left) {
+            text_x = x + text_padding;
+          } else if (text_align === right) {
+            text_x = x + width - text_padding;
+          } else {
+            text_x = x + width / 2;
+          }
+
+          if (config.wrap) {
+            const font_size_match = font.match(/(\d+)px/);
+            const font_size = font_size_match ? parseInt(font_size_match[1], 10) : 16;
+            const line_height = font_size * 1.2;
+            const total_text_height = lines.length * line_height;
+
+            let start_y;
+            if (text_valign === top) {
+              start_y = y + text_padding + line_height;
+            } else if (text_valign === bottom) {
+              start_y = y + height - total_text_height + line_height;
+            } else {
+              start_y = y + (height - total_text_height) / 2 + line_height;
+            }
+
+            for (let i = 0; i < lines.length; i++) {
+              ctx.fillText(lines[i], text_x, start_y + i * line_height);
+            }
+          } else {
+            if (text_valign === top) {
+              text_y = y + text_padding;
+            } else if (text_valign === bottom) {
+              text_y = y + height - text_padding;
+            } else {
+              text_y = y + height / 2;
+            }
+            ctx.textAlign = text_align;
+            ctx.textBaseline = text_valign === center ? middle : text_valign;
+            ctx.fillText(config.text || label, text_x, text_y);
+          }
+        }
       }
-      const img = UIContext.image_cache[config.icon];
-      if (img.complete) {
-        const icon_width = width * 0.8;
-        const icon_height = height * 0.8;
-        const icon_x = x + (width - icon_width) / 2;
-        const icon_y = y + (height - icon_height) / 2;
-        ctx.drawImage(img, icon_x, icon_y, icon_width, icon_height);
-      } else if (config.text || label) {
-        // Fallback to text drawing with alignment properties.
-        ctx.fillStyle = config.text_color || "#fff";
-        ctx.font = font;
-        const text_align = config.text_align || center;
-        const text_valign = config.text_valign || middle;
-        const text_padding = config.text_padding || 10;
-        let text_x, text_y;
-
-        if (text_align === left) {
-          text_x = x + text_padding;
-        } else if (text_align === right) {
-          text_x = x + width - text_padding;
-        } else {
-          text_x = x + width / 2;
-        }
-
-        if (config.wrap) {
-          const font_size_match = font.match(/(\d+)px/);
-          const font_size = font_size_match ? parseInt(font_size_match[1], 10) : 16;
-          const line_height = font_size * 1.2;
-          const total_text_height = lines.length * line_height;
-
-          let start_y;
-          if (text_valign === top) {
-            start_y = y + text_padding + line_height;
-          } else if (text_valign === bottom) {
-            start_y = y + height - total_text_height + line_height;
-          } else {
-            start_y = y + (height - total_text_height) / 2 + line_height;
-          }
-
-          for (let i = 0; i < lines.length; i++) {
-            ctx.fillText(lines[i], text_x, start_y + i * line_height);
-          }
-        } else {
-          if (text_valign === top) {
-            text_y = y + text_padding;
-          } else if (text_valign === bottom) {
-            text_y = y + height - text_padding;
-          } else {
-            text_y = y + height / 2;
-          }
-          ctx.textAlign = text_align;
-          ctx.textBaseline = text_valign === center ? middle : text_valign;
-          ctx.fillText(config.text || label, text_x, text_y);
-        }
-      }
-    } else {
-      if (config.text || label) {
-        // Fallback to text drawing with alignment properties.
-        ctx.fillStyle = config.text_color || "#fff";
-        ctx.font = font;
-        const text_align = config.text_align || center;
-        const text_valign = config.text_valign || middle;
-        const text_padding = config.text_padding || 10;
-        let text_x, text_y;
-
-        if (text_align === left) {
-          text_x = x + text_padding;
-        } else if (text_align === right) {
-          text_x = x + width - text_padding;
-        } else {
-          text_x = x + width / 2;
-        }
-
-        if (config.wrap) {
-          const font_size_match = font.match(/(\d+)px/);
-          const font_size = font_size_match ? parseInt(font_size_match[1], 10) : 16;
-          const line_height = font_size * 1.2;
-          const total_text_height = lines.length * line_height;
-
-          let start_y;
-          if (text_valign === top) {
-            start_y = y + text_padding + line_height;
-          } else if (text_valign === bottom) {
-            start_y = y + height - total_text_height + line_height;
-          } else {
-            start_y = y + (height - total_text_height) / 2 + line_height;
-          }
-
-          for (let i = 0; i < lines.length; i++) {
-            ctx.fillText(lines[i], text_x, start_y + i * line_height);
-          }
-        } else {
-          if (text_valign === top) {
-            text_y = y + text_padding;
-          } else if (text_valign === bottom) {
-            text_y = y + height - text_padding;
-          } else {
-            text_y = y + height / 2;
-          }
-          ctx.textAlign = text_align;
-          ctx.textBaseline = text_valign === center ? middle : text_valign;
-          ctx.fillText(config.text || label, text_x, text_y);
-        }
-      }
-    }
-    ctx.restore();
-  });
+      ctx.restore();
+    },
+    config,
+    container.z_order
+  );
 
   return element_handle_input(x, y, width, height, config, container);
+}
+
+/**
+ * A clamped horizontal slider.
+ *
+ * `mode: "bar"` maps the pointer directly onto the visual bar. `mode: "numeric"`
+ * presents the formatted number as the primary visual and scrubs it horizontally.
+ *
+ * @param {number} value Current controlled value.
+ * @param {object} config Widget, range and style configuration.
+ * @returns {object} Interaction state including the current `value` and `changed`.
+ *
+ * @example
+ * speed = slider(speed, { id: "speed", min: 0, max: 10, step: 0.1 }).value;
+ * exposure = slider(exposure, { id: "exposure", mode: "numeric", min: -5, max: 5 }).value;
+ */
+export function slider(value, config = {}) {
+  config.widget_id = UIContext.get_unique_id();
+
+  const container_index = UIContext.layout_stack.peek();
+  const container =
+    container_index !== null
+      ? UIContext.layout_allocator.get(container_index.value)
+      : {
+          x: 0,
+          y: 0,
+          cursor: { x: 0, y: 0 },
+          width: UIContext.canvas_size.width,
+          height: UIContext.canvas_size.height,
+          z_order: 0,
+        };
+
+  const mode =
+    (config.mode ?? config.slider_type) === SliderMode.Numeric
+      ? SliderMode.Numeric
+      : SliderMode.Bar;
+  const width = parse_dimension(config.width ?? 160, container.width);
+  const height = parse_dimension(config.height ?? 24, container.height);
+  const offset_x =
+    config.x !== undefined
+      ? parse_dimension(config.x, container.width)
+      : container.auto_width
+        ? 0
+        : (container.width - width) / 2;
+  const offset_y =
+    config.y !== undefined
+      ? parse_dimension(config.y, container.height)
+      : container.auto_height
+        ? 0
+        : (container.height - height) / 2;
+  const x =
+    config.anchor_x === right
+      ? container.x + container.width - offset_x - width
+      : container.cursor.x + offset_x;
+  const y =
+    config.anchor_y === bottom
+      ? container.y + container.height - offset_y - height
+      : container.cursor.y + offset_y;
+
+  const input = element_handle_input(
+    x,
+    y,
+    width,
+    height,
+    { ...config, draggable: false },
+    container
+  );
+  const resolved = resolve_slider_value(value, config);
+  const interaction_id = `2d:${String(config.id ?? config.widget_id)}`;
+  const interaction = update_slider_interaction({
+    state: UIContext.slider_state,
+    widget_id: interaction_id,
+    mode,
+    value: resolved.value,
+    resolved,
+    config,
+    pointer: UIContext.input_state,
+    hovered: input.hovered && !UIContext.drag_state.active,
+    axis_start: { x, y: y + height * 0.5 },
+    axis_end: { x: x + width, y: y + height * 0.5 },
+  });
+  if (interaction.active && UIContext.input_state.pressed) {
+    InputProvider.consume_action(InputKey.B_mouse_left);
+  }
+  const ratio = slider_ratio(interaction.value, resolved);
+  const display_text = format_slider_value(interaction.value, resolved, config);
+
+  child_container_layout_update(container, x, y, width, height);
+
+  push_draw_command(
+    (ctx) => {
+      ctx.save();
+
+      const background_color =
+        interaction.active && config.active_color
+          ? config.active_color
+          : input.hovered && config.hover_color
+            ? config.hover_color
+            : (config.background_color ?? "#252a31");
+      const draw_config = {
+        corner_radius: config.corner_radius ?? Math.min(4, height * 0.25),
+        ...config,
+        background_color,
+      };
+      base_draw(ctx, x, y, width, height, draw_config);
+
+      const track_padding = Math.max(
+        0,
+        Number(config.track_padding ?? (mode === SliderMode.Bar ? 3 : 0))
+      );
+      const track_x = x + track_padding;
+      const track_y = y + track_padding;
+      const track_width = Math.max(0, width - track_padding * 2);
+      const track_height = Math.max(0, height - track_padding * 2);
+      const show_fill = mode === SliderMode.Bar || config.show_fill === true;
+
+      if (show_fill && track_width > 0 && track_height > 0 && ratio > 0) {
+        ctx.fillStyle = config.fill_color ?? "#4eaaff";
+        ctx.beginPath();
+        rounded_rect_path(
+          ctx,
+          track_x,
+          track_y,
+          track_width * ratio,
+          track_height,
+          Math.min(
+            Number(config.fill_corner_radius ?? draw_config.corner_radius),
+            track_height * 0.5
+          )
+        );
+        ctx.fill();
+      }
+
+      if (mode === SliderMode.Bar && config.show_handle !== false && track_width > 0) {
+        const handle_width = Math.min(track_width, Math.max(1, Number(config.handle_width ?? 8)));
+        const handle_height = Math.max(1, Number(config.handle_height ?? track_height));
+        const handle_x = Math.min(
+          track_x + track_width - handle_width,
+          Math.max(track_x, track_x + track_width * ratio - handle_width * 0.5)
+        );
+        const handle_y = y + (height - handle_height) * 0.5;
+        ctx.fillStyle = config.handle_color ?? "#f4f7fb";
+        ctx.beginPath();
+        rounded_rect_path(
+          ctx,
+          handle_x,
+          handle_y,
+          handle_width,
+          handle_height,
+          Math.min(Number(config.handle_corner_radius ?? handle_width * 0.5), handle_height * 0.5)
+        );
+        ctx.fill();
+      }
+
+      if (mode === SliderMode.Numeric || config.show_value === true) {
+        ctx.fillStyle = config.text_color ?? "#f4f7fb";
+        ctx.font = config.font ?? "16px sans-serif";
+        ctx.textAlign = config.text_align ?? center;
+        ctx.textBaseline = middle;
+        const text_padding = Number(config.text_padding ?? 8);
+        const text_x =
+          (config.text_align ?? center) === left
+            ? x + text_padding
+            : (config.text_align ?? center) === right
+              ? x + width - text_padding
+              : x + width * 0.5;
+        ctx.fillText(display_text, text_x, y + height * 0.5);
+      }
+
+      ctx.restore();
+    },
+    config,
+    container.z_order
+  );
+
+  const result = {
+    ...input,
+    ...interaction,
+    ratio,
+    mode,
+    formatted_value: display_text,
+    dragged: interaction.active && UIContext.input_state.pressed,
+  };
+  if (result.changed) {
+    config.on_change?.(result.value, result);
+  }
+  return result;
+}
+
+/**
+ * A compact row of numeric sliders for vector-like values.
+ *
+ * The helper owns the common label/component/slider layout while allowing each
+ * layer to be styled independently through config objects. Component changes are
+ * only committed by the actively scrubbed slider, avoiding idle quantization from
+ * overwriting neighboring values.
+ *
+ * @param {ArrayLike<number>} value Current vector value.
+ * @param {object} config Vector field configuration. Supports id, label,
+ *   components, on_change, group_config, label_config, row_config,
+ *   component_config(s), component_label_config/styles, slider_config and
+ *   component_slider_configs.
+ * @returns {object} Interaction state with { value, changed, changed_index, active, components }.
+ *
+ * @example
+ * const result = vector_field(direction, {
+ *   id: "light.direction",
+ *   label: "Direction",
+ *   components: ["X", "Y", "Z"],
+ *   slider_config: { min: -1, max: 1, step: 0.01, precision: 2 },
+ * });
+ * if (result.changed) direction = result.value;
+ */
+export function vector_field(value, config = {}) {
+  const source_value = Array.from(value ?? [], Number);
+  const default_components = ["X", "Y", "Z", "W"];
+  const component_labels = config.components ?? default_components.slice(0, source_value.length);
+  const component_count = Math.min(source_value.length, component_labels.length);
+  const next_value = source_value.slice();
+  const component_states = [];
+  const vector_id = String(config.id ?? `vector_field.${UIContext.id_counter}`);
+  const has_label = config.label !== undefined && config.label !== null && config.label !== "";
+  let changed = false;
+  let changed_index = -1;
+
+  const group_config = {
+    layout: "column",
+    gap: 4,
+    width: "100%",
+    height: has_label ? 52 : 30,
+    x: 0,
+    y: 0,
+    ...(config.group_config ?? {}),
+  };
+  const label_config = {
+    width: "100%",
+    height: 18,
+    x: 0,
+    y: 0,
+    font: "600 10px monospace",
+    text_color: "#8d9aa5",
+    text_align: "left",
+    text_valign: "middle",
+    text_padding: 2,
+    ...(config.label_config ?? {}),
+  };
+  const row_config = {
+    layout: "row",
+    gap: 6,
+    width: "100%",
+    height: 30,
+    x: 0,
+    y: 0,
+    ...(config.row_config ?? {}),
+  };
+
+  panel(group_config, () => {
+    if (has_label) {
+      label(String(config.label), label_config);
+    }
+
+    panel(row_config, () => {
+      const row_index = UIContext.layout_stack.peek();
+      const row_container = UIContext.layout_allocator.get(row_index.value);
+      const available_width = Math.max(0, row_container.width);
+      const component_gap = row_container.gap;
+      const default_component_width =
+        component_count > 0
+          ? Math.max(0, (available_width - component_gap * (component_count - 1)) / component_count)
+          : 0;
+
+      for (let index = 0; index < component_count; index++) {
+        const component_override = config.component_configs?.[index] ?? {};
+        const configured_component_width =
+          component_override.width ?? config.component_config?.width;
+        const component_width =
+          configured_component_width !== undefined
+            ? parse_dimension(configured_component_width, available_width)
+            : default_component_width;
+        const component_config = {
+          layout: "row",
+          gap: 0,
+          width: component_width,
+          height: row_container.height,
+          x: 0,
+          y: 0,
+          background_color: "rgba(255, 255, 255, 0.04)",
+          border: "1px solid rgba(255, 255, 255, 0.08)",
+          corner_radius: 5,
+          ...(config.component_config ?? {}),
+          ...component_override,
+          width: component_width,
+        };
+        const component_label_config = {
+          width: 24,
+          height: row_container.height,
+          x: 0,
+          y: 0,
+          font: "700 11px monospace",
+          text_color: "#aebbc5",
+          text_align: "center",
+          text_valign: "middle",
+          ...(config.component_label_config ?? {}),
+          ...(config.component_label_styles?.[index] ?? {}),
+        };
+        const component_label_width = parse_dimension(
+          component_label_config.width,
+          component_width
+        );
+        const component_slider_override = config.component_slider_configs?.[index] ?? {};
+        const component_slider_config = {
+          width: Math.max(0, component_width - component_label_width),
+          height: row_container.height,
+          x: 0,
+          y: 0,
+          mode: SliderMode.Numeric,
+          background_color: "rgba(255, 255, 255, 0.05)",
+          hover_color: "rgba(78, 170, 255, 0.14)",
+          active_color: "rgba(78, 170, 255, 0.22)",
+          text_color: "#f4f7fb",
+          font: "11px monospace",
+          corner_radius: 4,
+          ...(config.slider_config ?? {}),
+          ...component_slider_override,
+          id: `${vector_id}.${String(component_labels[index]).toLowerCase()}`,
+        };
+
+        panel(component_config, () => {
+          label(String(component_labels[index]), component_label_config);
+          const state = slider(source_value[index], component_slider_config);
+          component_states.push(state);
+
+          if (state.active && state.changed) {
+            next_value[index] = state.value;
+            changed = true;
+            changed_index = index;
+          }
+        });
+      }
+    });
+  });
+
+  const result = {
+    value: next_value,
+    changed,
+    changed_index,
+    active: component_states.some((state) => state.active),
+    components: component_states,
+  };
+  if (changed) {
+    config.on_change?.(next_value, changed_index, result);
+  }
+  return result;
 }
 
 /**
@@ -1189,17 +1681,12 @@ export function label(text, config = {}) {
           cursor: { x: 0, y: 0 },
           width: UIContext.canvas_size.width,
           height: UIContext.canvas_size.height,
+          z_order: 0,
         };
 
   // Determine the effective font, padding, etc.
   const font = config.font || "16px sans-serif";
   const text_padding = config.text_padding || 0;
-
-  let lines = [text];
-  if (config.wrap) {
-    const max_text_width = container.width - text_padding * 2;
-    lines = wrap_text(text, font, max_text_width);
-  }
 
   // ------------------------------
   // Compute Dimensions: fit-content vs. fixed
@@ -1214,6 +1701,12 @@ export function label(text, config = {}) {
     width = metrics.width + text_padding * 2;
   } else {
     width = parse_dimension(config.width, container.width);
+  }
+
+  let lines = [text];
+  if (config.wrap) {
+    const max_text_width = width - text_padding * 2;
+    lines = wrap_text(text, font, max_text_width);
   }
 
   if (config.height === "fit-content") {
@@ -1262,49 +1755,28 @@ export function label(text, config = {}) {
   // ------------------------------
   // Add the Draw Command
   // ------------------------------
-  UIContext.draw_commands.push((ctx) => {
-    ctx.save();
-    ctx.font = font;
+  push_draw_command(
+    (ctx) => {
+      ctx.save();
+      ctx.font = font;
 
-    // Draw the background, border, etc.
-    base_draw(ctx, x, y, width, height, config);
+      // Draw the background, border, etc.
+      base_draw(ctx, x, y, width, height, config);
 
-    // Set up tracking for text color, alignment, and padding.
-    ctx.fillStyle = config.text_color || "#000";
-    const text_align = config.text_align || left;
-    const text_valign = config.text_valign || top;
+      // Set up tracking for text color, alignment, and padding.
+      ctx.fillStyle = config.text_color || "#000";
+      const text_align = config.text_align || left;
+      const text_valign = config.text_valign || top;
 
-    let text_x;
-    if (text_align === left) {
-      text_x = x + text_padding;
-    } else if (text_align === right) {
-      text_x = x + width - text_padding;
-    } else {
-      text_x = x + width / 2;
-    }
-
-    if (config.wrap) {
-      // Estimate a line height by extracting the font size (assumes font in px).
-      const font_size_match = font.match(/(\d+)px/);
-      const font_size = font_size_match ? parseInt(font_size_match[1], 10) : 16;
-      const line_height = font_size;
-      const total_text_height = lines.length * (line_height + text_padding);
-
-      // Determine the starting y based on vertical alignment.
-      let start_y;
-      if (text_valign === top) {
-        start_y = y + text_padding + line_height;
-      } else if (text_valign === bottom) {
-        start_y = y + height - text_padding - total_text_height + line_height;
+      let text_x;
+      if (text_align === left) {
+        text_x = x + text_padding;
+      } else if (text_align === right) {
+        text_x = x + width - text_padding;
       } else {
-        start_y = y + (height - total_text_height) / 2 + line_height;
+        text_x = x + width / 2;
       }
 
-      for (let i = 0; i < lines.length; i++) {
-        ctx.fillText(lines[i], text_x, start_y + i * line_height);
-      }
-    } else {
-      // Fall-back: no wrapping, single-line text.
       let text_y;
       if (text_valign === top) {
         text_y = y + text_padding;
@@ -1313,13 +1785,55 @@ export function label(text, config = {}) {
       } else {
         text_y = y + height / 2;
       }
-      ctx.textAlign = text_align;
-      ctx.textBaseline = text_valign === center ? middle : text_valign;
-      ctx.fillText(text, text_x, text_y);
-    }
 
-    ctx.restore();
-  });
+      if (config.wrap) {
+        // Estimate a line height by extracting the font size (assumes font in px).
+        const font_size_match = font.match(/(\d+)px/);
+        const font_size = font_size_match ? parseInt(font_size_match[1], 10) : 16;
+        const line_height = font_size;
+        const total_text_height = lines.length * (line_height + text_padding);
+
+        // Determine the starting y based on vertical alignment.
+        let start_y;
+        if (text_valign === top) {
+          start_y = y + text_padding + line_height;
+        } else if (text_valign === bottom) {
+          start_y = y + height - text_padding - total_text_height + line_height;
+        } else {
+          start_y = y + (height - total_text_height) / 2 + line_height;
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+          ctx.fillText(lines[i], text_x, start_y + i * line_height);
+        }
+      } else {
+        // Fall-back: no wrapping, single-line text.
+        ctx.textAlign = text_align;
+        ctx.textBaseline = text_valign === center ? middle : text_valign;
+        ctx.fillText(text, text_x, text_y);
+      }
+
+      // ------------------------------
+      // Underline on Hover (optional)
+      // ------------------------------
+      if (config.underline_on_hover && is_input_within(x, y, width, height)) {
+        const measure_ctx = UIContext.get_measure_context();
+        measure_ctx.font = font;
+        const underline_width = measure_ctx.measureText(text).width;
+        ctx.beginPath();
+        ctx.strokeStyle = config.underline_color || "#4eaaff";
+        ctx.lineWidth = 2;
+        // Position the underline a couple pixels below the text baseline.
+        ctx.moveTo(text_x, text_y + height / 2);
+        ctx.lineTo(text_x + underline_width, text_y + height / 2);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    },
+    config,
+    container.z_order
+  );
 
   // Return the input handling results.
   return element_handle_input(x, y, width, height, config, container);
@@ -1348,6 +1862,7 @@ export function image(config = {}) {
           cursor: { x: 0, y: 0 },
           width: UIContext.canvas_size.width,
           height: UIContext.canvas_size.height,
+          z_order: 0,
         };
 
   let width = parse_dimension(config.width, container.width);
@@ -1405,37 +1920,41 @@ export function image(config = {}) {
   // Update the parent's layout (for auto–layout on containers).
   child_container_layout_update(container, x, y, width, height);
 
-  UIContext.draw_commands.push((ctx) => {
-    ctx.save();
+  push_draw_command(
+    (ctx) => {
+      ctx.save();
 
-    base_draw(ctx, x, y, width, height, config);
+      base_draw(ctx, x, y, width, height, config);
 
-    if (config.src) {
-      const img = UIContext.image_cache[config.src];
-      if (img.complete) {
-        if (config.cover) {
-          // Calculate scaling factors for both dimensions
-          const scale_x = width / img.width;
-          const scale_y = height / img.height;
-          // Use the larger scaling factor to ensure coverage
-          const scale = Math.max(scale_x, scale_y);
+      if (config.src) {
+        const img = UIContext.image_cache[config.src];
+        if (img.complete) {
+          if (config.cover) {
+            // Calculate scaling factors for both dimensions
+            const scale_x = width / img.width;
+            const scale_y = height / img.height;
+            // Use the larger scaling factor to ensure coverage
+            const scale = Math.max(scale_x, scale_y);
 
-          // Calculate dimensions at this scale
-          const scaled_width = img.width * scale;
-          const scaled_height = img.height * scale;
+            // Calculate dimensions at this scale
+            const scaled_width = img.width * scale;
+            const scaled_height = img.height * scale;
 
-          // Center the image
-          const offset_x = (width - scaled_width) / 2;
-          const offset_y = (height - scaled_height) / 2;
+            // Center the image
+            const offset_x = (width - scaled_width) / 2;
+            const offset_y = (height - scaled_height) / 2;
 
-          ctx.drawImage(img, x + offset_x, y + offset_y, scaled_width, scaled_height);
-        } else {
-          ctx.drawImage(img, x, y, width, height);
+            ctx.drawImage(img, x + offset_x, y + offset_y, scaled_width, scaled_height);
+          } else {
+            ctx.drawImage(img, x, y, width, height);
+          }
         }
       }
-    }
-    ctx.restore();
-  });
+      ctx.restore();
+    },
+    config,
+    container.z_order
+  );
 
   return element_handle_input(x, y, width, height, config, container);
 }
@@ -1450,6 +1969,9 @@ export function image(config = {}) {
  *
  * @param {string} name - A unique name to use for storing persistent input state.
  * @param {object} config - Configuration for appearance and initial value.
+ *   placeholder: Optional placeholder text shown while the value is empty.
+ *   placeholder_color: Optional color override for the placeholder text.
+ *   blur_on_click_away: Remove focus when a click lands outside the field.
  *
  * @returns {object} The updated state { value, isFocused }.
  */
@@ -1475,6 +1997,7 @@ export function input(name, config = {}) {
           cursor: { x: 0, y: 0 },
           width: UIContext.canvas_size.width,
           height: UIContext.canvas_size.height,
+          z_order: 0,
         };
 
   const input_state = UIContext.input_state;
@@ -1514,19 +2037,31 @@ export function input(name, config = {}) {
 
   const font = config.font || "14px sans-serif";
 
-  // Hit testing: if clicked, mark this widget as focused.
+  // Hit testing: clicks can focus the field or optionally blur it when they land elsewhere.
   const hovered =
     input_state.x >= x &&
     input_state.x <= x + width &&
     input_state.y >= y &&
     input_state.y <= y + height;
-  if (hovered && input_state.was_clicked) {
-    field_state.is_focused = true;
+  if (input_state.clicked) {
+    if (hovered) {
+      field_state.is_focused = true;
+    } else if (config.blur_on_click_away) {
+      field_state.is_focused = false;
+    }
   }
 
   if (field_state.is_focused) {
     const now = performance.now();
     const repeat_delay = config.repeat_delay || 500;
+    // Detect modifier keys and set up Shift transformations
+    const shift_down =
+      InputProvider.get_state(InputKey.K_LShift) || InputProvider.get_state(InputKey.K_RShift);
+    const ctrl_down =
+      InputProvider.get_state(InputKey.K_LControl) || InputProvider.get_state(InputKey.K_RControl);
+    const alt_down =
+      InputProvider.get_state(InputKey.K_LAlt) || InputProvider.get_state(InputKey.K_RAlt);
+
     for (let i = 0; i < UIContext.keyboard_events.length; i++) {
       const key = UIContext.keyboard_events.get(i);
       if (key.consumed) continue;
@@ -1538,7 +2073,18 @@ export function input(name, config = {}) {
         };
       } else if (InputKeyToPrintableString[key.key]) {
         action_callback = () => {
-          field_state.value += InputKeyToPrintableString[key.key];
+          const base_str = InputKeyToPrintableString[key.key];
+          if (!base_str) return;
+
+          // Avoid inserting characters when ctrl/alt are held (reserved for shortcuts)
+          if (ctrl_down || alt_down) return;
+
+          let out = base_str;
+          if (out.length === 1 && shift_down) {
+            out = shift_char_map[out] || out.toUpperCase();
+          }
+
+          field_state.value += out;
         };
       }
 
@@ -1554,32 +2100,42 @@ export function input(name, config = {}) {
     }
   }
 
-  UIContext.draw_commands.push((ctx) => {
-    ctx.save();
+  push_draw_command(
+    (ctx) => {
+      ctx.save();
 
-    base_draw(ctx, x, y, width, height, config);
+      base_draw(ctx, x, y, width, height, config);
 
-    ctx.fillStyle = config.text_color || "#fff";
-    ctx.font = font;
-    ctx.textAlign = left;
-    ctx.textBaseline = middle;
-    const text_x = x + 10;
-    const text_y = y + height / 2;
-    ctx.fillText(field_state.value, text_x, text_y);
+      const display_text =
+        field_state.value.length > 0 ? field_state.value : (config.placeholder ?? "");
+      const showing_placeholder = field_state.value.length === 0 && display_text.length > 0;
 
-    if (field_state.is_focused) {
-      const text_metrics = ctx.measureText(field_state.value);
-      const caret_x = text_x + text_metrics.width;
-      ctx.beginPath();
-      ctx.moveTo(caret_x, y + 5);
-      ctx.lineTo(caret_x, y + height - 5);
-      ctx.strokeStyle = config.cursor_color || "#fff";
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
+      ctx.fillStyle = showing_placeholder
+        ? (config.placeholder_color ?? "rgba(255, 255, 255, 0.5)")
+        : config.text_color || "#fff";
+      ctx.font = font;
+      ctx.textAlign = left;
+      ctx.textBaseline = middle;
+      const text_x = x + 10;
+      const text_y = y + height / 2;
+      ctx.fillText(display_text, text_x, text_y);
 
-    ctx.restore();
-  });
+      if (field_state.is_focused) {
+        const text_metrics = ctx.measureText(field_state.value);
+        const caret_x = text_x + text_metrics.width;
+        ctx.beginPath();
+        ctx.moveTo(caret_x, y + 5);
+        ctx.lineTo(caret_x, y + height - 5);
+        ctx.strokeStyle = config.cursor_color || "#fff";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    },
+    config,
+    container.z_order
+  );
 
   return field_state;
 }
@@ -1597,11 +2153,12 @@ export function input(name, config = {}) {
  */
 export function cursor(config = {}) {
   config.widget_id = UIContext.get_unique_id();
+  config.z_order ??= UI_Z_ORDER_CURSOR;
 
   const input_state = UIContext.input_state;
   input_state.depth += input_state.wheel;
 
-  UIContext.draw_commands.push((ctx) => {
+  push_draw_command((ctx) => {
     ctx.save();
 
     base_draw(ctx, input_state.x, input_state.y, config.width || 20, config.height || 20, config);
@@ -1641,7 +2198,7 @@ export function cursor(config = {}) {
     }
 
     ctx.restore();
-  });
+  }, config);
 }
 
 /**

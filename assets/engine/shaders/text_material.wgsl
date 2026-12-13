@@ -1,116 +1,153 @@
-#define CUSTOM_FS
-#define CUSTOM_VS
+#define CUSTOM_DEPTH_VS
+#define CUSTOM_RASTER_VS
+#define CUSTOM_VERTEX_POSITION
+#define CUSTOM_DEPTH_FRAGMENT_MASK
+#define CUSTOM_RASTER_FRAGMENT_MASK
+#define CUSTOM_FORWARD_FRAGMENT
+#define CUSTOM_RESOLVE_FRAGMENT
+#define CUSTOM_RESOLVE_WORLD_POSITION
 
-#include "gbuffer_base.wgsl"
-
-//------------------------------------------------------------------------------------
-// Data Structures
-//------------------------------------------------------------------------------------
-struct StringData {
-    text_color: vec4<precision_float>,
-    page_texture_size: vec2<precision_float>,
-    text_emissive: precision_float,
-};
+#include "visibility/visibility_draw_base.wgsl"
 
 struct GlyphData {
-    width:   u32,
-    height:  u32,
+    width: u32,
+    height: u32,
     x: i32,
     y: i32,
 };
 
-//------------------------------------------------------------------------------------
-// Buffers / Textures
-//------------------------------------------------------------------------------------
-@group(2) @binding(0) var<storage, read> text:            array<u32>;
-@group(2) @binding(1) var<storage, read> string_data:     array<StringData>;
-@group(2) @binding(2) var<storage, read> font_glyph_data: array<GlyphData>;
-@group(2) @binding(3) var font_page_texture: texture_2d<f32>;
+struct UIData {
+    origin: vec4<f32>,
+    x_axis: vec4<f32>,
+    y_axis: vec4<f32>,
+    uv_rect: vec4<f32>,
+    color: vec4<f32>,
+    border_color: vec4<f32>,
+    params: vec4<f32>,
+};
 
-//------------------------------------------------------------------------------------
-// VERTEX STAGE
-// We assume each glyph is drawn with 4 vertices (2 triangles), so we derive
-// the corner from `vertex_index & 3` and place it accordingly.
-//
-//   corner_id | offset (in normalized quad space)
-//     0       | (0,0)
-//     1       | (1,0)
-//     2       | (0,1)
-//     3       | (1,1)
-//------------------------------------------------------------------------------------
-fn vertex(v_out: ptr<function, VertexOutput>) -> VertexOutput {
-    let entity_row           = v_out.instance_id;
+@group(2) @binding(0) var<storage, read> ui_text_glyphs: array<u32>;
+@group(2) @binding(1) var<storage, read> font_glyph_data: array<GlyphData>;
+@group(2) @binding(2) var font_page_texture: texture_2d<f32>;
+@group(2) @binding(3) var<storage, read> ui_data: array<UIData>;
 
-    // Find which character in the text we are drawing
-    let string = string_data[entity_row];
-    let ch         = text[entity_row];
-    let glyph_data = font_glyph_data[ch];
+fn atlas_uv(entity_row: u32, corner_uv: vec2<f32>) -> vec2<f32> {
+    let data = ui_data[entity_row];
+    let glyph_data = font_glyph_data[ui_text_glyphs[entity_row]];
 
-    // Use the provided UV coordinates for corner offset
-    var corner_offset = v_out.uv.xy;
+    var corner_offset = corner_uv;
     corner_offset.y = 1.0 - corner_offset.y;
 
-    // Calculate UV coordinates for the glyph in the texture atlas
-    var uv_top_left = vec2<precision_float>(
-        precision_float(glyph_data.x),
-        precision_float(glyph_data.y)
-    ) / string.page_texture_size;
+    let page_texture_size = max(data.uv_rect.zw, vec2<f32>(1.0));
+    var uv_top_left = vec2<f32>(f32(glyph_data.x), f32(glyph_data.y)) / page_texture_size;
+    let uv_size = vec2<f32>(f32(glyph_data.width), f32(glyph_data.height)) / page_texture_size;
 
-    let uv_size = vec2<precision_float>(
-        precision_float(glyph_data.width),
-        precision_float(glyph_data.height)
-    ) / string.page_texture_size;
-
-    // Flip Y coordinate and apply the corner offset
     uv_top_left.y = 1.0 - uv_top_left.y - uv_size.y;
-    v_out.uv = uv_top_left + corner_offset * uv_size;
-
-    return *v_out;
+    return uv_top_left + corner_offset * uv_size;
 }
 
-//------------------------------------------------------------------------------------
-// FRAGMENT STAGE
-// This is where we do the MSDF decoding.  We take the median of the R, G, and B channels,
-// offset it by 0.5 (the boundary), and use smoothstep/fwidth for anti-aliasing.
-//
-// We store the final color/alpha in f_out.albedo (and .a), though you can customize
-// how you blend or store this in the g-buffer pipeline.
-//------------------------------------------------------------------------------------
-fn fragment(v_out: VertexOutput, f_out: ptr<function, FragmentOutput>) -> FragmentOutput {
-    // Sample the MSDF texture
-    let entity_row = v_out.instance_id;
+fn text_alpha(entity_row: u32, uv: vec2<f32>) -> f32 {
+    let sample_color = textureSample(font_page_texture, global_sampler, uv);
 
-    let sample_color = vec4<precision_float>(textureSample(font_page_texture, global_sampler, vec2<f32>(v_out.uv)));
-    let string_color = string_data[entity_row].text_color;
-    let emissive = string_data[entity_row].text_emissive;
-
-    let r = sample_color.r;
-    let g = sample_color.g;
-    let b = sample_color.b;
-
-    // Compute MSDF distance
-    let dist = median3(r, g, b);
-    // Shift by 0.5 so that the isocontour for the glyph edge is at 0.5
-    let sd = f32(dist) - 0.5;
-
-    // fwidth() calculates how quickly 'sd' changes across the pixel,
-    // and we use this to create a smooth transition.
+    let dist = median3(sample_color.r, sample_color.g, sample_color.b);
+    let sd = dist - 0.5;
     let w = fwidth(sd);
 
-    // Anti-aliased alpha
-    let alpha = smoothstep(-w, w, sd);
-    if (alpha <= 0.0) {
-        discard;
+    return smoothstep(-w, w, sd);
+}
+
+fn text_coverage_mask(position: vec4<f32>, entity_row: u32, uv: vec2<f32>) -> f32 {
+    let alpha = text_alpha(entity_row, atlas_uv(entity_row, uv));
+#if TRANSPARENT
+    return alpha;
+#else
+    return alpha - dither_mask(position.xy / frame_info.resolution, frame_info.resolution);
+#endif
+}
+
+fn ui_3d_local_position(uv: vec2<f32>, entity_id: u32) -> vec4<f32> {
+    let instance = ui_data[entity_id];
+    return vec4<f32>(
+        instance.origin.xyz + instance.x_axis.xyz * uv.x + instance.y_axis.xyz * uv.y,
+        1.0
+    );
+}
+
+fn ui_3d_world_position(uv: vec2<f32>, entity_id: u32, entity_transform: EntityTransform) -> vec4<f32> {
+    return entity_transform.transform * ui_3d_local_position(uv, entity_id);
+}
+
+#if MESHLET_DEPTH_PASS
+fn depth_vertex(v_out: ptr<function, DepthVertexOutput>) -> DepthVertexOutput {
+    var output = *v_out;
+    if output.entity_id == INVALID_IDX {
+        return output;
     }
+    let view_index = u32(frame_info.view_index);
+    output.position = view_buffer[view_index].view_projection_matrix * ui_3d_world_position(output.uv, output.entity_id, entity_transforms[output.entity_id]);
+    return output;
+}
 
-    f_out.albedo = vec4<precision_float>(string_color.rgb, precision_float(alpha));
-    f_out.emissive = vec4<precision_float>(emissive, emissive, emissive, 0.0);
+fn depth_fragment_mask(input: DepthVertexOutput) -> f32 {
+    return text_coverage_mask(input.position, input.entity_id, input.uv);
+}
 
+#endif
 
-    f_out.smra.r = 2555.0;
-    f_out.smra.g = 0.5;
-    f_out.smra.b = 0.3;
-    f_out.smra.a = 0.0;
+#if MESHLET_RASTER_PASS
+fn raster_vertex(v_out: ptr<function, RasterVertexOutput>) -> RasterVertexOutput {
+    var output = *v_out;
+    if output.entity_id == INVALID_IDX {
+        return output;
+    }
+    let view_index = u32(frame_info.view_index);
+    output.position = view_buffer[view_index].view_projection_matrix * ui_3d_world_position(output.uv, output.entity_id, entity_transforms[output.entity_id]);
+    return output;
+}
+
+fn raster_fragment_mask(input: RasterVertexOutput) -> f32 {
+    return text_coverage_mask(input.position, input.entity_id, input.uv);
+}
+
+fn forward_fragment(
+    input: RasterVertexOutput,
+    f_out: ptr<function, ForwardFragmentOutput>
+) -> ForwardFragmentOutput {
+    let data = ui_data[input.entity_id];
+    let alpha = text_alpha(input.entity_id, atlas_uv(input.entity_id, input.uv)) * data.color.a;
+    f_out.color = vec4<f32>(data.color.rgb, alpha);
+    return *f_out;
+}
+
+#endif
+
+#if MESHLET_RESOLVE_PASS
+fn resolve_world_position(
+    decoded: DecodedVertex,
+    entity_id: u32,
+    entity_transform: EntityTransform
+) -> vec4<f32> {
+    return ui_3d_world_position(decoded.uv, entity_id, entity_transform);
+}
+
+fn resolve_fragment(
+    input: ResolveFragmentInput,
+    f_out: ptr<function, ResolveFragmentOutput>
+) -> ResolveFragmentOutput {
+    let entity_row = input.entity_id;
+    let glyph_uv = atlas_uv(entity_row, input.uv);
+    let alpha = text_alpha(entity_row, glyph_uv);
+    let data = ui_data[entity_row];
+
+    f_out.albedo = vec4<f32>(data.color.rgb, alpha * data.color.a);
+    f_out.smra = vec4<f32>(1.0, 0.5, 0.1, 1.0);
+    f_out.normal = vec4<f32>(
+        safe_normalize(cross(data.x_axis.xyz, data.y_axis.xyz)),
+        1.0
+    );
+    f_out.motion_emissive.a = data.params.z;
 
     return *f_out;
 }
+
+#endif

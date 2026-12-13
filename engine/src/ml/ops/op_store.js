@@ -3,6 +3,8 @@ import { MLOp, MLHop, MLOpParams, MLOpType, MLHopType } from "./op_types.js";
 import { FrameAllocator, RandomAccessAllocator } from "../../memory/allocator.js";
 import { HopAPIAdapter } from "./hop_api_adapter.js";
 import { Layer } from "../layer.js";
+import { InputType } from "../ml_types.js";
+import { DataChannel } from "../data/data_provider.js";
 
 const default_reset_op = { type: MLHopType.RESET_MODEL };
 
@@ -32,6 +34,7 @@ export class MLOpStore {
     this.register_hop_handler(MLHopType.SET_SUBNET_CONTEXT, HopAPIAdapter.set_subnet_context);
     this.register_hop_handler(MLHopType.SET_SUBNET_CONTEXT_PROPERTY, HopAPIAdapter.set_subnet_context_property);
     this.register_hop_handler(MLHopType.ADD_INPUT, HopAPIAdapter.add_input);
+    this.register_hop_handler(MLHopType.SET_INPUT_CHANNEL_PROVIDER, HopAPIAdapter.set_input_channel_provider);
     this.register_hop_handler(MLHopType.ADD_LAYER, HopAPIAdapter.add_layer);
     this.register_hop_handler(MLHopType.ADD_ACTIVATION, HopAPIAdapter.add_activation);
     this.register_hop_handler(MLHopType.ADD_LOSS, HopAPIAdapter.add_loss);
@@ -44,6 +47,7 @@ export class MLOpStore {
     this.register_hop_handler(MLHopType.DISCONNECT_LAYER, HopAPIAdapter.disconnect_layer);
     this.register_hop_handler(MLHopType.DISCONNECT_LAYER_FROM_ALL, HopAPIAdapter.disconnect_layer_from_all);
     this.register_hop_handler(MLHopType.REORDER_LAYER, HopAPIAdapter.reorder_layer);
+    this.register_hop_handler(MLHopType.REMOVE_LAYER, HopAPIAdapter.remove_layer);
   }
 
   register_observer(observer) {
@@ -182,9 +186,10 @@ export class MLOpStore {
     const result = Tensor.zeros(new_shape, a.batch_size);
     op.type = MLOpType.EXTEND;
     op.param_start = this.params.length;
-    op.param_count = 2 + add_dims.length;
+    op.param_count = 3 + add_dims.length;
     op.result = result.id;
     this.params.add(a.id, 1);
+    this.params.add(add_dims.length, 1);
     this.params.add(add_dims, add_dims.length);
     this.params.add(fill_value, 1);
 
@@ -710,7 +715,33 @@ export class MLOpStore {
     return result;
   }
 
-  add_layer(type, input_size, output_size, parent = null, options = {}, params = null) {
+  set_input_channel_provider(source_layer_id, channel = DataChannel.INPUT, provider_or_kind = null, options = {}) {
+    const hop = this.hops.allocate();
+    hop.type = MLHopType.SET_INPUT_CHANNEL_PROVIDER;
+    hop.param_start = this.hops_params.length;
+    hop.param_count = 1;
+    hop.payload = { channel, provider: provider_or_kind, options };
+
+    let result = null;
+    if (this.hop_handlers.has(MLHopType.SET_INPUT_CHANNEL_PROVIDER)) {
+      result = this.hop_handlers.get(MLHopType.SET_INPUT_CHANNEL_PROVIDER)(
+        source_layer_id,
+        channel,
+        provider_or_kind,
+        options
+      );
+    }
+
+    hop.result = result;
+
+    this.hops_params.add(source_layer_id, 1);
+
+    this.notify_observers(hop);
+
+    return result;
+  }
+
+  add_layer(type, output_size, parent = null, options = {}, params = null) {
     const hop = this.hops.allocate();
     hop.type = MLHopType.ADD_LAYER;
     hop.param_start = this.hops_params.length;
@@ -718,7 +749,7 @@ export class MLOpStore {
 
     let result = null;
     if (this.hop_handlers.has(MLHopType.ADD_LAYER)) {
-      result = this.hop_handlers.get(MLHopType.ADD_LAYER)(type, input_size, output_size, parent, options, params);
+      result = this.hop_handlers.get(MLHopType.ADD_LAYER)(type, output_size, parent, options, params);
     }
 
     hop.result = result;
@@ -750,7 +781,7 @@ export class MLOpStore {
     return result;
   }
 
-  add_loss(type, enabled_logging = false, name = null, parent = null) {
+  add_loss(type, enabled_logging = false, name = null, parent = null, options = {}) {
     const hop = this.hops.allocate();
     hop.type = MLHopType.ADD_LOSS;
     hop.param_start = this.hops_params.length;
@@ -758,7 +789,7 @@ export class MLOpStore {
     
     let result = null;
     if (this.hop_handlers.has(MLHopType.ADD_LOSS)) {
-      result = this.hop_handlers.get(MLHopType.ADD_LOSS)(type, enabled_logging, name, parent);
+      result = this.hop_handlers.get(MLHopType.ADD_LOSS)(type, enabled_logging, name, parent, options);
     }
 
     hop.result = result;
@@ -770,21 +801,44 @@ export class MLOpStore {
     return result;
   }
 
-  push_samples(source_layer_id, data, shape, batch_size, input_type = InputType.NUMERIC) {
+  push_samples(
+    source_layer_id,
+    data,
+    shape,
+    batch_size,
+    input_type = InputType.NUMERIC,
+    target_data = null,
+    target_shape = null,
+    target_batch_size = null,
+    target_input_type = input_type,
+    combine_input_and_target = target_data === null
+  ) {
     const hop = this.hops.allocate();
     hop.type = MLHopType.PUSH_SAMPLES;
     hop.param_start = this.hops_params.length;
-    hop.param_count = 2;
+    hop.param_count = 3;
     
     let result = null;
     if (this.hop_handlers.has(MLHopType.PUSH_SAMPLES)) {
-      result = this.hop_handlers.get(MLHopType.PUSH_SAMPLES)(source_layer_id, data, shape, batch_size, input_type);
+      result = this.hop_handlers.get(MLHopType.PUSH_SAMPLES)(
+        source_layer_id,
+        data,
+        shape,
+        batch_size,
+        input_type,
+        target_data,
+        target_shape,
+        target_batch_size,
+        target_input_type,
+        combine_input_and_target
+      );
     }
 
     hop.result = result.id;
 
     this.hops_params.add(source_layer_id, 1);  
     this.hops_params.add(input_type, 1);  
+    this.hops_params.add(target_input_type, 1);
 
     this.notify_observers(hop);
 
@@ -821,6 +875,26 @@ export class MLOpStore {
     }
 
     hop.result = result;
+
+    this.notify_observers(hop);
+
+    return result;
+  }
+
+  remove_layer(layer_id) {
+    const hop = this.hops.allocate();
+    hop.type = MLHopType.REMOVE_LAYER;
+    hop.param_start = this.hops_params.length;
+    hop.param_count = 1;
+
+    let result = null;
+    if (this.hop_handlers.has(MLHopType.REMOVE_LAYER)) {
+      result = this.hop_handlers.get(MLHopType.REMOVE_LAYER)(layer_id);
+    }
+
+    hop.result = result;
+
+    this.hops_params.add(layer_id, 1);
 
     this.notify_observers(hop);
 
@@ -951,32 +1025,5 @@ export class MLOpStore {
 
   is_empty() {
     return this.ops.length === 0 && this.hops.length === 0;
-  }
-  
-  export_to_json() {
-    if (this.transient) return;
-    // TODO: Implement
-  }
-
-  export_to_onnx() {
-    if (this.transient) return;
-    // TODO: Implement
-  }
-  
-  static import_from_json(json_string) {
-    // TODO: Implement
-    return new MLOpStore();
-  }
-
-  static import_from_onnx(onnx_model) {
-    // TODO: Implement
-    return new MLOpStore();
-  }
-}
-
-// Base class for observers that want to be notified of model changes
-export class OpsObserver {
-  on_ops_changed(store, op) {
-    // To be implemented by concrete observers
   }
 }

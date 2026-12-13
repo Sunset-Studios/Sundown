@@ -17,12 +17,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "position",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     direction: {
       ctor: Float32Array,
@@ -30,12 +30,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "direction",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     color: {
       ctor: Float32Array,
@@ -43,12 +43,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "color",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     type: {
       ctor: Float32Array,
@@ -56,12 +56,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "type",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     intensity: {
       ctor: Float32Array,
@@ -69,12 +69,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "intensity",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     radius: {
       ctor: Float32Array,
@@ -82,12 +82,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "radius",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     attenuation: {
       ctor: Float32Array,
@@ -95,12 +95,12 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "attenuation",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     outer_angle: {
       ctor: Float32Array,
@@ -108,12 +108,25 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "outer_angle",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    shadow_casting: {
+      ctor: Float32Array,
+      elements: 1,
+      default: 1,
+      gpu_buffer: false,
+      buffer_name: "shadow_casting",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
     },
     active: {
       ctor: Float32Array,
@@ -121,46 +134,87 @@ export class LightFragment extends Fragment {
       default: 0,
       gpu_buffer: false,
       buffer_name: "active",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
-    padding1: {
+    view_index: {
       ctor: Float32Array,
       elements: 1,
       default: 0,
       gpu_buffer: false,
-      buffer_name: "padding1",
-      is_container: false,
+      buffer_name: "view_index",
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
-    padding2: {
+    shadow_index: {
+      ctor: Float32Array,
+      elements: 1,
+      default: -1,
+      gpu_buffer: false,
+      buffer_name: "shadow_index",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    shadow_clipmaps: {
+      ctor: Float32Array,
+      elements: 1,
+      default: 12,
+      gpu_buffer: false,
+      buffer_name: "shadow_clipmaps",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    is_primary_sun: {
       ctor: Float32Array,
       elements: 1,
       default: 0,
       gpu_buffer: false,
-      buffer_name: "padding2",
-      is_container: false,
+      buffer_name: "is_primary_sun",
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
       cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    shadows_dirty: {
+      ctor: Float32Array,
+      elements: 1,
+      default: 0,
+      gpu_buffer: false,
+      buffer_name: "shadows_dirty",
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
+      cpu_readback: false,
+      buffer_multiplier: 1,
     },
   };
   static buffer_data = new Map(); // key → { buffer: FragmentGpuBuffer, stride: number }
 
+  static total_shadow_casting_lights = 0;
+
   static gpu_buffers = {
     light_fragment: {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-      stride: 80,
+      stride: 96,
       buffer_name: "light_fragment",
       cpu_readback: false,
       fields: [
@@ -172,9 +226,13 @@ export class LightFragment extends Fragment {
         "radius",
         "attenuation",
         "outer_angle",
+        "shadow_casting",
         "active",
-        "padding1",
-        "padding2",
+        "view_index",
+        "shadow_index",
+        "shadow_clipmaps",
+        "is_primary_sun",
+        "shadows_dirty",
       ],
     },
   };

@@ -1,184 +1,93 @@
-import { Renderer } from "../renderer.js";
-import { FragmentGpuBuffer } from "../../core/ecs/solar/memory.js";
-import { Texture } from "../texture.js";
-import { RenderPassFlags, MaterialFamilyType } from "../renderer_types.js";
-import { EntityManager } from "../../core/ecs/entity.js";
-import { AABB } from "../../acceleration/aabb.js";
-import { MeshTaskQueue } from "../mesh_task_queue.js";
-import { ComputeTaskQueue } from "../compute_task_queue.js";
-import { ComputeRasterTaskQueue } from "../compute_raster_task_queue.js";
-import { TransformFragment } from "../../core/ecs/fragments/transform_fragment.js";
-import { LightFragment } from "../../core/ecs/fragments/light_fragment.js";
-import { SharedViewBuffer, SharedEnvironmentMapData } from "../../core/shared_data.js";
-import { Material } from "../material.js";
-import { PostProcessStack } from "../post_process_stack.js";
-import { npot, ppot, clamp } from "../../utility/math.js";
-import { profile_scope } from "../../utility/performance.js";
+// Core imports
 import { global_dispatcher } from "../../core/dispatcher.js";
+import { EntityManager } from "../../core/ecs/entity.js";
+import { FragmentGpuBuffer } from "../../core/ecs/solar/memory.js";
+import { SharedFrameInfoBuffer, SharedViewBuffer } from "../../core/shared_data.js";
+
+// ECS fragments
+import { TransformFragment } from "../../core/ecs/fragments/transform_fragment.js";
+import { TransformProcessor } from "../../core/subsystems/transform_processor.js";
+import { LightFragment } from "../../core/ecs/fragments/light_fragment.js";
+import { StaticMeshFragment } from "../../core/ecs/fragments/static_mesh_fragment.js";
+
+// Renderer components
+import { Renderer } from "../renderer.js";
+import { Texture } from "../texture.js";
+import { MeshData } from "../mesh_data.js";
+import { MaterialAllocationTable } from "../material_allocation_table.js";
+import { PostProcessStack } from "../post_process/post_process_stack.js";
+import { RenderTaskQueue } from "../task_queues/render_task_queue.js";
+import { ComputeTaskQueue } from "../task_queues/compute_task_queue.js";
+import { ComputeRasterTaskQueue } from "../task_queues/compute_raster_task_queue.js";
+import { CullingPipeline } from "../pipelines/culling_pipeline.js";
+import { DeferredDebugPipeline } from "../pipelines/deferred_debug_pipeline.js";
+import { DeferredLightingPipeline } from "../pipelines/deferred_lighting_pipeline.js";
+import { EnvironmentPipeline } from "../pipelines/environment_pipeline.js";
+import { GBufferTargetsPipeline } from "../pipelines/gbuffer_targets_pipeline.js";
+import { HistoryPipeline } from "../pipelines/history_pipeline.js";
+import { LightSamplingPipeline } from "../pipelines/light_sampling_pipeline.js";
+import { VisibilityBufferPipeline } from "../pipelines/visibility_buffer_pipeline.js";
+
+// Types and utilities
 import {
-  rgba8unorm_format,
+  RenderPassFlags,
+  MaterialFamilyType,
+  DebugDrawType,
+  GIStrategyType,
+  AOStrategyType,
+  ReflectionStrategyType,
+} from "../renderer_types.js";
+import { BVH } from "../../acceleration/bvh.js";
+import { MeshBLAS } from "../../acceleration/mesh_blas.js";
+import { SceneVoxelizer, SCENE_VOXEL_GRID_RESOLUTION } from "../../acceleration/scene_voxelizer.js";
+import { profile_scope } from "../../utility/performance.js";
+import { floor_to_multiple } from "../../utility/math.js";
+import {
   rgba16float_format,
-  r8unorm_format,
-  depth32float_format,
-  r32float_format,
-  rg32uint_format,
-  one_one_blend_config,
   src_alpha_one_minus_src_alpha_blend_config,
   load_op_load,
   load_op_clear,
 } from "../../utility/config_permutations.js";
-import { LineRenderer } from "../line_renderer.js";
+import { draw_quad } from "../draw_helpers.js";
 
-const use_depth_prepass = false;
+// Specialized renderer components
+import { RTGI } from "../global_illumination/rtgi.js";
+import { DDGI } from "../global_illumination/ddgi.js";
+import { SVLMBakedGI } from "../global_illumination/svlm_baked_gi.js";
+import { SparseVolumetricLightmapper } from "../global_illumination/svlm.js";
+import { VBAO } from "../global_illumination/vbao.js";
+import { RTAO } from "../global_illumination/rtao.js";
+import { AdaptiveSparseVirtualShadowMaps } from "../shadows/as_vsm.js";
+import { SSR } from "../reflections/ssr.js";
+import { Bloom } from "../post_process/bloom.js";
+import { TemporalAntiAliasing } from "../post_process/taa.js";
+import {
+  DEFAULT_LIGHT_CLIP_EXTENT,
+  MAX_CLIPMAP_LEVELS,
+  VSM_VIRTUAL_DIM,
+  ATLAS_SIZE,
+  TILE_SIZE,
+} from "../shadows/shadow_utils.js";
 
 const resolution_change_event_name = "resolution_change";
 const deferred_shading_profile_scope_name = "DeferredShadingStrategy.draw";
 const transforms_name = "transforms";
-const aabb_node_index_name = "aabb_node_index";
+const bounds_name = "bounds";
 const light_fragment_name = "light_fragment";
+const mesh_asset_id_name = "mesh_asset_id";
 
-const main_albedo_image_config = {
-  name: "main_albedo",
+const prev_lighting_image_config = {
+  name: "prev_lighting",
   format: rgba16float_format,
   width: 0,
   height: 0,
   usage:
     GPUTextureUsage.RENDER_ATTACHMENT |
     GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.STORAGE_BINDING,
-  force: false,
-};
-const main_emissive_image_config = {
-  name: "main_emissive",
-  format: rgba8unorm_format,
-  width: 0,
-  height: 0,
-  usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.STORAGE_BINDING,
-  force: false,
-};
-const main_smra_image_config = {
-  name: "main_smra",
-  format: rgba8unorm_format,
-  width: 0,
-  height: 0,
-  usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.STORAGE_BINDING,
-  force: false,
-};
-const main_normal_image_config = {
-  name: "main_normal",
-  format: rgba16float_format,
-  width: 0,
-  height: 0,
-  usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.STORAGE_BINDING,
-  force: false,
-};
-const main_position_image_config = {
-  name: "main_position",
-  format: rgba16float_format,
-  width: 0,
-  height: 0,
-  usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.STORAGE_BINDING,
-  force: false,
-};
-const main_transparency_accum_image_config = {
-  name: "main_transparency_accum",
-  format: rgba16float_format,
-  width: 0,
-  height: 0,
-  usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.STORAGE_BINDING,
-  blend: one_one_blend_config,
-  force: false,
-};
-const main_transparency_reveal_image_config = {
-  name: "main_transparency_reveal",
-  format: r8unorm_format,
-  width: 0,
-  height: 0,
-  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-  clear_value: { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
-  force: false,
-};
-const main_depth_image_config = {
-  name: "main_depth",
-  format: depth32float_format,
-  width: 0,
-  height: 0,
-  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-  force: false,
-};
-
-const skybox_shader_setup = {
-  pipeline_shaders: {
-    vertex: {
-      path: "skybox.wgsl",
-    },
-    fragment: {
-      path: "skybox.wgsl",
-    },
-  },
-  rasterizer_state: {
-    cull_mode: "none",
-  },
-  depth_write_enabled: false,
-};
-const skybox_output_image_config = {
-  name: "skybox_output",
-  format: rgba8unorm_format,
-  width: 0,
-  height: 0,
-  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-  force: false,
-};
-
-const compute_cull_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "cull.wgsl",
-    },
-  },
-};
-const draw_cull_data_config = {
-  name: `draw_cull_data`,
-  data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-};
-
-const depth_only_shader_setup = {
-  pipeline_shaders: {
-    vertex: {
-      path: "depth_only.wgsl",
-    },
-  },
-  depth_write_enabled: true,
-  depth_compare: "less",
-};
-
-const g_buffer_shader_setup = {
-  pipeline_shaders: {
-    vertex: {
-      path: "gbuffer_base.wgsl",
-    },
-    fragment: {
-      path: "gbuffer_base.wgsl",
-    },
-  },
-  depth_write_enabled: !use_depth_prepass,
-  depth_compare: use_depth_prepass ? "less-equal" : "less",
+    GPUTextureUsage.STORAGE_BINDING |
+    GPUTextureUsage.COPY_DST,
+  mip_levels: 0,
+  b_one_view_per_mip: true,
 };
 
 const transparency_composite_shader_setup = {
@@ -193,125 +102,10 @@ const transparency_composite_shader_setup = {
   attachment_blend: src_alpha_one_minus_src_alpha_blend_config,
 };
 
-const hzb_reduce_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "hzb_reduce.wgsl",
-    },
-  },
-};
-
-const dense_lights_buffer_config = {
-  name: "dense_lights",
-  size: 0,
-  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-};
-
-const light_count_buffer_config = {
-  name: "light_count",
-  size: Uint32Array.BYTES_PER_ELEMENT,
-  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-};
-
-const compact_lights_pass_name = "compact_lights";
-const compact_lights_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "system_compute/compact_lights.wgsl",
-    },
-  },
-};
-
-const deferred_lighting_shader_setup = {
-  pipeline_shaders: {
-    vertex: {
-      path: "deferred_lighting.wgsl",
-    },
-    fragment: {
-      path: "deferred_lighting.wgsl",
-    },
-  },
-};
-const post_lighting_image_config = {
-  name: "post_lighting",
-  format: rgba16float_format,
-  width: 0,
-  height: 0,
-  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-  force: false,
-};
-
-const line_transform_processing_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "system_compute/line_transform_processing.wgsl",
-    },
-  },
-};
-const line_draw_shader_setup = {
-  pipeline_shaders: {
-    vertex: {
-      path: "line.wgsl",
-    },
-    fragment: {
-      path: "line.wgsl",
-    },
-  },
-  rasterizer_state: {
-    cull_mode: "none",
-  },
-};
-
-const bloom_downsample_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "effects/bloom_downsample.wgsl",
-    },
-  },
-};
-const bloom_upsample_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "effects/bloom_upsample.wgsl",
-    },
-  },
-};
-const bloom_resolve_shader_setup = {
-  pipeline_shaders: {
-    vertex: {
-      path: "fullscreen.wgsl",
-    },
-    fragment: {
-      path: "effects/bloom_resolve.wgsl",
-    },
-  },
-};
-const bloom_resolve_params_config = {
-  name: "bloom_resolve_params",
-  data: [0.0, 0.0, 0.0, 0.0],
-  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-};
-const post_bloom_color_image_config = {
-  name: "post_bloom_color",
-  format: rgba8unorm_format,
-  width: 0,
-  height: 0,
-  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-  force: false,
-};
-const bloom_params = [
-  1.5 /* final exposure */, 0.3 /* bloom intensity */, 0.001 /* bloom threshold */,
-  0.0 /* bloom knee */,
-];
-
 const fullscreen_shader_setup = {
   pipeline_shaders: {
-    vertex: {
-      path: "fullscreen.wgsl",
-    },
-    fragment: {
-      path: "fullscreen.wgsl",
-    },
+    vertex: { path: "fullscreen.wgsl" },
+    fragment: { path: "fullscreen.wgsl" },
   },
 };
 
@@ -323,49 +117,92 @@ const clear_dirty_flags_shader_setup = {
   },
 };
 
-const hzb_image_config = {
-  name: "hzb",
-  format: r32float_format,
-  width: 0,
-  height: 0,
-  usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-  mip_levels: 0,
-  b_one_view_per_mip: true,
-  force: false,
-};
-const entity_id_image_config = {
-  name: "entity_id",
-  format: rg32uint_format,
-  width: 0,
-  height: 0,
-  usage:
-    GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-  force: false,
-};
-
 const swapchain_name = "swapchain";
-
 const clear_g_buffer_pass_name = "clear_g_buffer";
-const skybox_pass_name = "skybox_pass";
-const depth_prepass_name = "depth_prepass";
+const skydome_pass_name = "skydome_pass";
 const transparency_composite_pass_name = "transparency_composite";
 const reset_g_buffer_targets_pass_name = "reset_g_buffer_targets";
-const compute_cull_pass_name = "compute_cull";
-const lighting_pass_name = "lighting_pass";
-const bloom_resolve_pass_name = "bloom_resolve_pass";
 const fullscreen_present_pass_name = "fullscreen_present_pass";
 
+// Debug shader setups for AS-VSM debug views
 export class DeferredShadingStrategy {
   initialized = false;
-  hzb_image = null;
-  entity_id_image = null;
   force_recreate = false;
+  force_reinit = false;
+  culling_pipeline = null;
+  visibility_buffer_pipeline = null;
+  prev_lighting_image = null;
+  gi = null;
+  svlm = null;
+  vbao = null;
+  rtao = null;
+  reflections = null;
+  bloom = null;
+  taa = null;
+  as_vsm = null;
+  debug_pipeline = null;
+  deferred_lighting_pipeline = null;
+  gbuffer_targets_pipeline = null;
+  history_pipeline = null;
+  light_sampling_pipeline = null;
+  environment_pipeline = null;
+  scene_voxelizer = null;
+  scene_voxelizer_outputs = null;
+  scene_voxel_grid_origin = new Float32Array(3);
+
+  get_scene_data_handlers() {
+    this.svlm ??= new SparseVolumetricLightmapper();
+    return [this.svlm.get_scene_data_handler()];
+  }
 
   setup(render_graph) {
+    this.debug_pipeline ??= new DeferredDebugPipeline();
+    this.deferred_lighting_pipeline ??= new DeferredLightingPipeline();
+    this.culling_pipeline ??= new CullingPipeline();
+    this.environment_pipeline ??= new EnvironmentPipeline();
+    this.gbuffer_targets_pipeline ??= new GBufferTargetsPipeline();
+    this.history_pipeline ??= new HistoryPipeline();
+    this.light_sampling_pipeline ??= new LightSamplingPipeline();
+    this.visibility_buffer_pipeline ??= new VisibilityBufferPipeline();
+    this.scene_voxelizer ??= new SceneVoxelizer();
+    this.svlm ??= new SparseVolumetricLightmapper();
+
+    const gi_strategy_type = Renderer.get().get_gi_strategy_type();
+    switch (gi_strategy_type) {
+      case GIStrategyType.SVLM:
+        this.gi = new SVLMBakedGI(this.svlm);
+        break;
+      case GIStrategyType.DDGI:
+        this.gi = new DDGI();
+        break;
+      case GIStrategyType.RTGI:
+        this.gi = new RTGI();
+        break;
+    }
+    this.ao =
+      Renderer.get().get_ao_strategy_type() === AOStrategyType.RTAO ? new RTAO() : new VBAO();
+    this.reflections =
+      Renderer.get().get_reflection_strategy_type() === ReflectionStrategyType.SSR
+        ? new SSR()
+        : null;
+
+    this.bloom = new Bloom();
+    this.taa = new TemporalAntiAliasing();
+    this.as_vsm = new AdaptiveSparseVirtualShadowMaps({
+      atlas_size: ATLAS_SIZE,
+      tile_size: TILE_SIZE,
+      virtual_dim: VSM_VIRTUAL_DIM,
+      max_lods: MAX_CLIPMAP_LEVELS,
+      clip0_extent: DEFAULT_LIGHT_CLIP_EXTENT,
+    });
+
+    this.scene_voxel_grid_origin.set(this.scene_voxelizer.config.grid_origin);
+
     global_dispatcher.on(
       resolution_change_event_name,
       this._recreate_persistent_resources.bind(this)
     );
+
     this._recreate_persistent_resources(render_graph);
   }
 
@@ -376,297 +213,376 @@ export class DeferredShadingStrategy {
     );
   }
 
+  refresh(render_graph, reinit = false) {
+    this.force_recreate = true;
+    this.force_reinit = reinit;
+  }
+
   _draw_internal(render_graph) {
     profile_scope(deferred_shading_profile_scope_name, () => {
-      if (!this.initialized) {
+      if (!this.initialized || this.force_reinit) {
         this.setup(render_graph);
         this.initialized = true;
+        this.force_reinit = false;
       }
+
+      // ═══════════════════════════════════════════════════════════════════════════════
+      // ⚙️  SETUP & INITIALIZATION PHASE
+      // ═══════════════════════════════════════════════════════════════════════════════
+      // Async content (like glTF callbacks) can create entities between simulation
+      // flush and render; flush again here so culling sees a current dense row map.
+      EntityManager.flush_gpu_buffers();
+      RenderTaskQueue.sort_and_batch();
+      ComputeTaskQueue.compile_pre_rg_passes(render_graph);
+
+      this.culling_pipeline.reset();
 
       const renderer = Renderer.get();
 
-      MeshTaskQueue.sort_and_batch();
-      ComputeTaskQueue.compile_rg_passes(render_graph);
+      const current_view = SharedFrameInfoBuffer.get_view_index();
+      const current_buffered_frame = renderer.get_buffered_frame_number();
+      const draw_count = RenderTaskQueue.get_total_draw_count();
+      const meshlet_draw_count = RenderTaskQueue.get_total_meshlet_count();
+      const visibility_all_buckets = RenderTaskQueue.get_visibility_all_buckets();
+      const visibility_shader_buckets = RenderTaskQueue.get_visibility_shader_buckets();
+      const visibility_forward_buckets = RenderTaskQueue.get_visibility_forward_buckets();
+      const debug_view = renderer.get_debug_draw_type();
+      const image_extent = renderer.get_canvas_resolution();
 
+      const shadows_enabled = renderer.is_shadows_enabled();
+      const gi_enabled = renderer.is_gi_enabled();
+      const gi_strategy_type = renderer.get_gi_strategy_type();
+      const ao_enabled = renderer.is_ao_enabled();
+      const reflections_enabled = renderer.is_reflection_enabled();
+      const depth_prepass_enabled = renderer.is_depth_prepass_enabled();
+      const taa_enabled = renderer.is_taa_enabled();
+      const scene_voxelizer_enabled = renderer.is_scene_voxelizer_enabled();
+
+      SharedViewBuffer.set_temporal_jitter_enabled(taa_enabled);
+
+      if (this.force_recreate) {
+        render_graph.mark_pass_cache_bind_groups_dirty(true /* pass_only */);
+      }
+
+      const prev_lighting = render_graph.register_image(this.prev_lighting_image.config.name);
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 📋 Register Core Entity & Transform Buffers                                │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       const entity_flags_buffer = FragmentGpuBuffer.entity_flags_buffer;
       const entity_flags = render_graph.register_buffer(entity_flags_buffer.buffer.config.name);
+
+      const entity_index_map_buffer = FragmentGpuBuffer.entity_index_map_buffer;
+      const entity_index_lookup = render_graph.register_buffer(
+        entity_index_map_buffer.buffer.config.name
+      );
 
       const transforms_buffer = EntityManager.get_fragment_gpu_buffer(
         TransformFragment,
         transforms_name
       );
       const entity_transforms = render_graph.register_buffer(transforms_buffer.buffer.config.name);
-      const aabb_node_index_buffer = EntityManager.get_fragment_gpu_buffer(
-        TransformFragment,
-        aabb_node_index_name
-      );
-      const entity_aabb_node_indices = render_graph.register_buffer(
-        aabb_node_index_buffer.buffer.config.name
+      const compact_transforms_buffer = TransformProcessor.get_compact_transforms_buffer();
+      const compact_transforms = render_graph.register_buffer(
+        compact_transforms_buffer.config.name
       );
 
+      const bounds_buffer = EntityManager.get_fragment_gpu_buffer(TransformFragment, bounds_name);
+      const aabb_bounds = render_graph.register_buffer(bounds_buffer.buffer.config.name);
+
+      const aabb_gpu_data = BVH.to_gpu_data();
+      const tlas_bvh_info = render_graph.register_buffer(aabb_gpu_data.bvh_info_buffer.config.name);
+
+      const blas_gpu_data = MeshBLAS.to_gpu_data();
+      const blas_directory = render_graph.register_buffer(
+        blas_gpu_data.directory_buffer.config.name
+      );
+      const blas_bvh2_nodes = render_graph.register_buffer(
+        blas_gpu_data.bvh2_nodes_buffer.config.name
+      );
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🎯 Register Mesh & Instance Buffers                                        │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      const object_instances = render_graph.register_buffer(
+        RenderTaskQueue.get_object_instance_buffer().config.name
+      );
+      const meshlet_instances = render_graph.register_buffer(
+        RenderTaskQueue.get_meshlet_instance_buffer().config.name
+      );
+
+      const mesh_asset_ids = EntityManager.get_fragment_gpu_buffer(
+        StaticMeshFragment,
+        mesh_asset_id_name
+      );
+      const mesh_asset_ids_buffer = render_graph.register_buffer(mesh_asset_ids.buffer.config.name);
+
+      const material_offsets_buffer = EntityManager.get_fragment_gpu_buffer(
+        StaticMeshFragment,
+        "material_table_offset"
+      );
+      const material_table_offset = render_graph.register_buffer(
+        material_offsets_buffer.buffer.config.name
+      );
+
+      const mesh_gpu_data = MeshData.to_gpu_data();
+      const index_buffer = render_graph.register_buffer(MeshData.index_buffer.config.name);
+      const meshlet_buffer = render_graph.register_buffer(mesh_gpu_data.meshlet_buffer.config.name);
+      const meshlet_vertex_buffer = render_graph.register_buffer(
+        mesh_gpu_data.meshlet_vertex_buffer.config.name
+      );
+      const meshlet_triangle_buffer = render_graph.register_buffer(
+        mesh_gpu_data.meshlet_triangle_buffer.config.name
+      );
+      const material_palette = render_graph.register_buffer(
+        MaterialAllocationTable.palette_buffer.config.name
+      );
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 💡 Setup Lighting System                                                   │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       const light_fragment_buffer = EntityManager.get_fragment_gpu_buffer(
         LightFragment,
         light_fragment_name
       );
       const lights = render_graph.register_buffer(light_fragment_buffer.buffer.config.name);
 
-      dense_lights_buffer_config.size = light_fragment_buffer.buffer.config.size;
-      const dense_lights = render_graph.create_buffer(dense_lights_buffer_config);
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🖼️  Create G-Buffer & Main Render Targets                                  │
+      // └─────────────────────────────────────────────────────────────────────────────┘
 
-      const light_count = render_graph.create_buffer(light_count_buffer_config);
-
-      const aabb_gpu_data = AABB.to_gpu_data();
-      const aabb_bounds = render_graph.register_buffer(
-        aabb_gpu_data.node_bounds_buffer.config.name
-      );
+      const { main_hzb_image } = this.culling_pipeline.register_targets(render_graph);
+      const { visibility_entity_image, visibility_surface_image, visibility_bucket_image } =
+        this.visibility_buffer_pipeline.register_targets(render_graph);
+      let {
+        main_albedo_image,
+        main_smra_image,
+        main_normal_image,
+        main_motion_emissive_image,
+        main_depth_image,
+        prev_depth_image,
+        prev_normal_image,
+        main_transparency_accum_image,
+      } = this.gbuffer_targets_pipeline.create_targets(render_graph, {
+        image_extent,
+        force_recreate: this.force_recreate,
+        include_prev_depth: true,
+        include_prev_normal: true,
+        include_transparency_accum: true,
+      });
 
       let skybox_image = null;
       let post_lighting_image_desc = null;
-      let post_bloom_color_desc = null;
+      let scene_voxelizer_debug_image = null;
 
-      const image_extent = renderer.get_canvas_resolution();
+      this.culling_pipeline.register_views(render_graph, {
+        draw_count,
+        main_hzb_image,
+        aabb_bounds,
+        object_instances,
+        entity_index_lookup,
+      });
 
-      let main_hzb_image = render_graph.register_image(this.hzb_image.config.name);
-      let main_entity_id_image = render_graph.register_image(this.entity_id_image.config.name);
+      // ═══════════════════════════════════════════════════════════════════════════════
+      // 🎨 RENDERING PIPELINE BEGINS
+      // ═══════════════════════════════════════════════════════════════════════════════
 
-      main_albedo_image_config.width = image_extent.width;
-      main_albedo_image_config.height = image_extent.height;
-      main_albedo_image_config.force = this.force_recreate;
-      main_emissive_image_config.width = image_extent.width;
-      main_emissive_image_config.height = image_extent.height;
-      main_emissive_image_config.force = this.force_recreate;
-      main_smra_image_config.width = image_extent.width;
-      main_smra_image_config.height = image_extent.height;
-      main_smra_image_config.force = this.force_recreate;
-      main_normal_image_config.width = image_extent.width;
-      main_normal_image_config.height = image_extent.height;
-      main_normal_image_config.force = this.force_recreate;
-      main_position_image_config.width = image_extent.width;
-      main_position_image_config.height = image_extent.height;
-      main_position_image_config.force = this.force_recreate;
-      main_transparency_accum_image_config.width = image_extent.width;
-      main_transparency_accum_image_config.height = image_extent.height;
-      main_transparency_accum_image_config.force = this.force_recreate;
-      main_transparency_reveal_image_config.width = image_extent.width;
-      main_transparency_reveal_image_config.height = image_extent.height;
-      main_transparency_reveal_image_config.force = this.force_recreate;
-      main_depth_image_config.width = image_extent.width;
-      main_depth_image_config.height = image_extent.height;
-      main_depth_image_config.force = this.force_recreate;
-
-      let main_albedo_image = render_graph.create_image(main_albedo_image_config);
-      let main_emissive_image = render_graph.create_image(main_emissive_image_config);
-      let main_smra_image = render_graph.create_image(main_smra_image_config);
-      let main_normal_image = render_graph.create_image(main_normal_image_config);
-      let main_position_image = render_graph.create_image(main_position_image_config);
-      let main_transparency_accum_image = render_graph.create_image(
-        main_transparency_accum_image_config
-      );
-      let main_transparency_reveal_image = render_graph.create_image(
-        main_transparency_reveal_image_config
-      );
-      let main_depth_image = render_graph.create_image(main_depth_image_config);
-
-      if (this.force_recreate) {
-        render_graph.mark_pass_cache_bind_groups_dirty(true /* pass_only */);
+      this.scene_voxelizer_outputs = null;
+      if (scene_voxelizer_enabled) {
+        // Snap the camera-centered volume to voxel boundaries so small camera motion does not churn
+        // occupancy, while meshlet bounds reject geometry outside the active volume on the GPU.
+        this.scene_voxelizer_outputs = this.scene_voxelizer.add_passes(render_graph, {
+          grid_origin: this._update_scene_voxel_grid_origin(current_view),
+          meshlet_count: meshlet_draw_count,
+          entity_transforms,
+          entity_flags,
+          object_instances,
+          meshlet_instances,
+          entity_index_lookup,
+          meshlet_buffer,
+          meshlet_vertex_buffer,
+          meshlet_triangle_buffer,
+          force_recreate: this.force_recreate,
+        });
       }
 
-      // Clear G-Buffer Pass
-      {
-        render_graph.add_pass(
-          clear_g_buffer_pass_name,
-          RenderPassFlags.Graphics,
-          {
-            outputs: [
-              main_albedo_image,
-              main_emissive_image,
-              main_smra_image,
-              main_position_image,
-              main_normal_image,
-              main_entity_id_image,
-              main_transparency_accum_image,
-              main_transparency_reveal_image,
-              main_depth_image,
-            ],
-            b_skip_pass_pipeline_setup: true,
-            b_skip_pass_bind_group_setup: true,
-          },
-          (graph, frame_data, encoder) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🧹 PASS: Init Views                                                         │
+      // │    Initialize all views to a clean slate                                    │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.culling_pipeline.add_init_view_passes(render_graph, draw_count);
 
-            // Ensure all G-Buffer targets are set to clear on load
-            frame_data.g_buffer_data = {
-              albedo: graph.get_physical_image(main_albedo_image),
-              emissive: graph.get_physical_image(main_emissive_image),
-              smra: graph.get_physical_image(main_smra_image),
-              position: graph.get_physical_image(main_position_image),
-              normal: graph.get_physical_image(main_normal_image),
-              entity_id: graph.get_physical_image(main_entity_id_image),
-              transparency_accum: graph.get_physical_image(main_transparency_accum_image),
-              transparency_reveal: graph.get_physical_image(main_transparency_reveal_image),
-              depth: graph.get_physical_image(main_depth_image),
-            };
-          }
-        );
-      }
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🧹 PASS: Clear G-Buffer Targets                                            │
+      // │    Initialize all render targets to a clean slate                          │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.gbuffer_targets_pipeline.add_clear_pass(render_graph, {
+        pass_name: clear_g_buffer_pass_name,
+        targets: {
+          main_albedo_image,
+          main_smra_image,
+          main_normal_image,
+          main_motion_emissive_image,
+          main_depth_image,
+          main_transparency_accum_image,
+        },
+        visibility_targets: [
+          visibility_entity_image,
+          visibility_surface_image,
+          visibility_bucket_image,
+        ],
+      });
 
-      // Skybox Pass
-      skybox_output_image_config.width = image_extent.width;
-      skybox_output_image_config.height = image_extent.height;
-      skybox_output_image_config.force = this.force_recreate;
-      skybox_image = render_graph.create_image(skybox_output_image_config);
-
-      {
-        const skybox = SharedEnvironmentMapData.get_skybox();
-        const skybox_data = SharedEnvironmentMapData.get_skybox_data();
-
-        if (skybox) {
-          const skybox_data_buffer = render_graph.register_buffer(skybox_data.config.name);
-          const skybox_texture = render_graph.register_image(skybox.config.name);
-
-          render_graph.add_pass(
-            skybox_pass_name,
-            RenderPassFlags.Graphics,
-            {
-              inputs: [skybox_texture, skybox_data_buffer],
-              outputs: [skybox_image],
-              shader_setup: skybox_shader_setup,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-              MeshTaskQueue.draw_cube(pass);
-            }
-          );
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 💡 PASS: Compact Active Lights                                             │
+      // │    Pack sparse light data into dense buffers for efficient access         │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      const { dense_lights, emissive_lights } = this.light_sampling_pipeline.add_passes(
+        render_graph,
+        {
+          lights,
+          light_capacity: light_fragment_buffer.buffer.config.size / 4,
+          max_emissive_lights: Math.max(
+            this.svlm.config.max_emissive_lights,
+            this.gi?.config?.max_emissive_lights ?? 0
+          ),
+          tlas_bvh2_bounds: aabb_bounds,
+          tlas_bvh_info,
+          blas_directory,
+          index_buffer,
+          entity_transforms,
+          entity_index_lookup,
+          force_recreate: this.force_recreate,
         }
-      }
-
-      const object_instance_buffer = MeshTaskQueue.get_object_instance_buffer();
-      const object_instances = render_graph.register_buffer(object_instance_buffer.config.name);
-
-      const indirect_draw_buffer = MeshTaskQueue.get_indirect_draw_buffer();
-      const indirect_draws = render_graph.register_buffer(indirect_draw_buffer.config.name);
-
-      const compacted_object_instances = MeshTaskQueue.get_compacted_object_instance_buffer();
-      const compacted_object_instance_buffer = render_graph.register_buffer(
-        compacted_object_instances.config.name
       );
 
-      // Mesh cull pass
-      if (MeshTaskQueue.get_total_draw_count() > 0) {
-        // Compute cull pass
-        draw_cull_data_config.data.fill(0);
-        const draw_cull_data = render_graph.create_buffer(draw_cull_data_config);
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🌌 PASS: Skybox Rendering                                                  │
+      // │    Render the environment skybox (or analytic skydome) to provide           |
+      // |    distant lighting context                                                 │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      skybox_image = this.environment_pipeline.add_skybox_pass(render_graph, {
+        pass_name: skydome_pass_name,
+        image_extent,
+        force_recreate: this.force_recreate,
+      });
 
-        render_graph.add_pass(
-          compute_cull_pass_name,
-          RenderPassFlags.Compute,
-          {
-            shader_setup: compute_cull_shader_setup,
-            inputs: [
-              main_hzb_image,
-              aabb_bounds,
-              object_instances,
-              compacted_object_instance_buffer,
-              indirect_draws,
-              entity_aabb_node_indices,
-              draw_cull_data,
-            ],
-            outputs: [indirect_draws],
-          },
-          (graph, frame_data, encoder) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🔄 PASS: G-Buffer Load State Configuration                                 │
+      // │    Configure render targets to preserve existing content for next passes  │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.gbuffer_targets_pipeline.add_set_load_op_pass(render_graph, {
+        pass_name: reset_g_buffer_targets_pass_name,
+        targets: {
+          main_albedo_image,
+          main_smra_image,
+          main_normal_image,
+          main_motion_emissive_image,
+          main_depth_image,
+          main_transparency_accum_image,
+        },
+        visibility_entity_image,
+        visibility_surface_image,
+        visibility_bucket_image,
+        load_op: load_op_load,
+      });
 
-            const hzb = graph.get_physical_image(main_hzb_image);
-            const draw_cull = graph.get_physical_buffer(draw_cull_data);
-            const draw_count = MeshTaskQueue.get_total_draw_count();
-            const view_data = SharedViewBuffer.get_view_data(0);
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🎯 PASS: Frustum Culling (Phase 1 of 2-Pass Occlusion)                    │
+      // │    Eliminate objects outside the camera's view frustum                     │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      const culling_pass_outputs = this.culling_pipeline.add_frustum_cull_passes(render_graph, {
+        current_view,
+        draw_count,
+        meshlet_draw_count,
+        entity_transforms,
+        object_instances,
+        meshlet_instances,
+        entity_index_lookup,
+        entity_flags,
+        meshlet_buffer,
+        force_recreate: this.force_recreate,
+      });
+      const {
+        frustum_meshlet_list,
+        frustum_meshlet_draw_args,
+        occlusion_meshlet_list,
+        occlusion_meshlet_draw_args,
+      } = culling_pass_outputs;
 
-            let p00 = view_data.projection_matrix[0];
-            let p11 = view_data.projection_matrix[5];
-            draw_cull.write([
-              draw_count,
-              1 /* culling_enabled */,
-              1 /* occlusion_enabled */,
-              1 /* distance_check */,
-              view_data.near,
-              view_data.far,
-              p00,
-              p11,
-              hzb.config.width,
-              hzb.config.height,
-            ]);
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🏔️  PASS: Depth Pre-Pass                                                   │
+      // │    Fill depth buffer early for better GPU efficiency and HZB generation   │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      const frustum_bucket_draw_lists =
+        this.visibility_buffer_pipeline.build_bucket_meshlet_draw_lists(render_graph, {
+          current_view,
+          meshlet_draw_count,
+          object_instances,
+          source_meshlet_list: frustum_meshlet_list,
+          source_meshlet_draw_args: frustum_meshlet_draw_args,
+          buckets: visibility_shader_buckets,
+          stage_name: "frustum",
+          force_recreate: this.force_recreate,
+        });
 
-            pass.dispatch((draw_count + 255) / 256, 1, 1);
-          }
-        );
+      for (const bucket of visibility_shader_buckets) {
+        const bucket_draw_resources = frustum_bucket_draw_lists.get(bucket.key);
+        this.visibility_buffer_pipeline.add_depth_prepass(render_graph, {
+          enabled: depth_prepass_enabled && bucket.family !== MaterialFamilyType.Transparent,
+          meshlet_draw_count,
+          current_view,
+          depth_image: main_depth_image,
+          frustum_meshlet_draw_args: bucket_draw_resources.draw_args,
+          bucket,
+          inputs: [
+            entity_transforms,
+            object_instances,
+            bucket_draw_resources.meshlet_list,
+            meshlet_buffer,
+            meshlet_vertex_buffer,
+            meshlet_triangle_buffer,
+            entity_index_lookup,
+            entity_flags,
+          ],
+        });
       }
 
-      // TODO: Meshlet cull pass
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🌫️  PASS: Occlusion Culling (Phase 2 of 2-Pass Occlusion)                 │
+      // │    Use HZB to eliminate objects hidden behind other geometry               │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.culling_pipeline.add_occlusion_cull_passes(render_graph, {
+        current_view,
+        draw_count,
+        meshlet_draw_count,
+        depth_prepass_enabled,
+        main_hzb_image,
+        main_depth_image,
+        prev_depth_image,
+        entity_transforms,
+        object_instances,
+        entity_index_lookup,
+        meshlet_buffer,
+        culling_pass_outputs,
+      });
 
-      // G-Buffer set load pass
-      {
-        render_graph.add_pass(
-          reset_g_buffer_targets_pass_name,
-          RenderPassFlags.GraphLocal,
-          {},
-          (graph, frame_data, encoder) => {
-            if (frame_data.g_buffer_data) {
-              if (frame_data.g_buffer_data.albedo) {
-                frame_data.g_buffer_data.albedo.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.emissive) {
-                frame_data.g_buffer_data.emissive.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.smra) {
-                frame_data.g_buffer_data.smra.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.position) {
-                frame_data.g_buffer_data.position.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.normal) {
-                frame_data.g_buffer_data.normal.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.entity_id) {
-                frame_data.g_buffer_data.entity_id.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.transparency_accum) {
-                frame_data.g_buffer_data.transparency_accum.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.transparency_reveal) {
-                frame_data.g_buffer_data.transparency_reveal.config.load_op = load_op_load;
-              }
-              if (frame_data.g_buffer_data.depth) {
-                frame_data.g_buffer_data.depth.config.load_op = load_op_load;
-              }
-            }
-          }
-        );
-      }
+      const occlusion_bucket_draw_lists =
+        this.visibility_buffer_pipeline.build_bucket_meshlet_draw_lists(render_graph, {
+          current_view,
+          meshlet_draw_count,
+          object_instances,
+          source_meshlet_list: occlusion_meshlet_list,
+          source_meshlet_draw_args: occlusion_meshlet_draw_args,
+          buckets: visibility_all_buckets,
+          stage_name: "occlusion",
+          force_recreate: this.force_recreate,
+        });
 
-      // Depth prepass
-      if (use_depth_prepass) {
-        render_graph.add_pass(
-          depth_prepass_name,
-          RenderPassFlags.Graphics,
-          {
-            inputs: [entity_transforms, entity_flags, compacted_object_instance_buffer],
-            outputs: [main_depth_image],
-            shader_setup: depth_only_shader_setup,
-          },
-          (graph, frame_data, encoder) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
-            MeshTaskQueue.submit_indexed_indirect_draws(
-              pass,
-              frame_data,
-              false /* should_reset */,
-              true /* skip_material_bind */,
-              true /* opaque_only */
-            );
-          }
-        );
-      }
-
-      // Compute rasterization passes
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🖥️  PASS: Compute Rasterization                                            │
+      // │    Software rasterization for particles and small geometry                  │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       // TODO: Automatically run software rasterization over triangle clusters that fall within some maximum screen size
       {
         // Rasterize particle positions into the G-Buffer (albedo & depth)
@@ -676,382 +592,453 @@ export class DeferredShadingStrategy {
         ]);
       }
 
-      // GBuffer Base Pass
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🎨 PASS: G-Buffer Base Rendering                                           │
+      // │    Fill G-Buffer with geometry data (albedo, normals, material props)     │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       {
-        const material_buckets = MeshTaskQueue.get_material_buckets();
-        for (let i = 0; i < material_buckets.length; i++) {
-          const material_id = material_buckets[i];
-          const material = Material.get(material_id);
+        for (const bucket of visibility_shader_buckets) {
+          const bucket_draw_resources = occlusion_bucket_draw_lists.get(bucket.key);
+          this.visibility_buffer_pipeline.add_visibility_raster_pass(render_graph, {
+            meshlet_draw_count,
+            depth_prepass_enabled,
+            current_view,
+            depth_image: main_depth_image,
+            occlusion_meshlet_draw_args: bucket_draw_resources.draw_args,
+            bucket,
+            inputs: [
+              entity_transforms,
+              object_instances,
+              bucket_draw_resources.meshlet_list,
+              meshlet_buffer,
+              meshlet_vertex_buffer,
+              meshlet_triangle_buffer,
+              entity_index_lookup,
+              entity_flags,
+            ],
+          });
 
-          render_graph.add_pass(
-            `g_buffer_${material.template.name}_${material_id}`,
-            RenderPassFlags.Graphics,
-            {
-              inputs: [entity_transforms, entity_flags, compacted_object_instance_buffer, lights],
-              outputs: [
-                material.family === MaterialFamilyType.Transparent
-                  ? main_transparency_accum_image
-                  : main_albedo_image,
-                main_emissive_image,
-                main_smra_image,
-                main_position_image,
-                main_normal_image,
-                material.writes_entity_id ? main_entity_id_image : null,
-                material.family === MaterialFamilyType.Transparent
-                  ? main_transparency_reveal_image
-                  : null,
-                main_depth_image,
-              ],
-              shader_setup: g_buffer_shader_setup,
-              b_skip_pass_pipeline_setup: true,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-
-              MeshTaskQueue.submit_material_indexed_indirect_draws(
-                pass,
-                frame_data,
-                material_id,
-                false /* should_reset */
-              );
-            }
-          );
+          this.visibility_buffer_pipeline.add_gbuffer_resolve_pass(render_graph, {
+            meshlet_draw_count,
+            current_view,
+            depth_image: main_depth_image,
+            bucket,
+            inputs: [
+              entity_transforms,
+              meshlet_buffer,
+              meshlet_vertex_buffer,
+              meshlet_triangle_buffer,
+            ],
+            outputs: [
+              bucket.family === MaterialFamilyType.Transparent
+                ? main_transparency_accum_image
+                : main_albedo_image,
+              main_smra_image,
+              main_normal_image,
+              main_motion_emissive_image,
+            ],
+          });
         }
       }
 
-      // Transparency Composite Pass
+      for (const bucket of visibility_forward_buckets) {
+        const bucket_draw_resources = occlusion_bucket_draw_lists.get(bucket.key);
+        this.visibility_buffer_pipeline.add_forward_raster_pass(render_graph, {
+          meshlet_draw_count,
+          current_view,
+          depth_image: main_depth_image,
+          occlusion_meshlet_draw_args: bucket_draw_resources.draw_args,
+          bucket,
+          inputs: [
+            entity_transforms,
+            object_instances,
+            bucket_draw_resources.meshlet_list,
+            meshlet_buffer,
+            meshlet_vertex_buffer,
+            meshlet_triangle_buffer,
+            entity_index_lookup,
+            entity_flags,
+          ],
+          outputs: [main_transparency_accum_image],
+        });
+      }
+
+      for (const bucket of visibility_forward_buckets) {
+        const bucket_draw_resources = occlusion_bucket_draw_lists.get(bucket.key);
+        this.visibility_buffer_pipeline.add_depth_prepass(render_graph, {
+          enabled: true,
+          meshlet_draw_count,
+          current_view,
+          depth_image: main_depth_image,
+          frustum_meshlet_draw_args: bucket_draw_resources.draw_args,
+          bucket,
+          inputs: [
+            entity_transforms,
+            object_instances,
+            bucket_draw_resources.meshlet_list,
+            meshlet_buffer,
+            meshlet_vertex_buffer,
+            meshlet_triangle_buffer,
+            entity_index_lookup,
+            entity_flags,
+          ],
+        });
+      }
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🌊 PASS: Transparency Composite                                            │
+      // │    Blend transparent objects using weighted-blended order-independent     │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       render_graph.add_pass(
         transparency_composite_pass_name,
         RenderPassFlags.Graphics,
         {
-          inputs: [main_transparency_accum_image, main_transparency_reveal_image],
+          inputs: [main_transparency_accum_image],
           outputs: [main_albedo_image],
           shader_setup: transparency_composite_shader_setup,
         },
-        (graph, frame_data, encoder) => {
+        (graph, frame_data) => {
           const pass = graph.get_physical_pass(frame_data.current_pass);
-
-          MeshTaskQueue.draw_quad(pass);
+          draw_quad(pass);
         }
       );
 
-      // Add line renderer pass
-      if (LineRenderer.enabled && LineRenderer.line_positions.length > 0) {
-        const { position_buffer, line_data_buffer, transform_buffer, visible_line_count } =
-          LineRenderer.to_gpu_data();
-        if (visible_line_count > 0) {
-          const line_position_buffer_rg = render_graph.register_buffer(position_buffer.config.name);
-          const line_data_buffer_rg = render_graph.register_buffer(line_data_buffer.config.name);
-          const line_transform_buffer_rg = render_graph.register_buffer(
-            transform_buffer.config.name
-          );
+      if (__DEV__) {
+        // ┌─────────────────────────────────────────────────────────────────────────────┐
+        // │ 📏 PASS: Debug Entity Bounds and BVH                                        │
+        // │    Render entity bounds and BVH for visualization                           │
+        // └─────────────────────────────────────────────────────────────────────────────┘
+        // SVLM is currently a dev-only bake/debug pipeline. It reuses the same
+        // TLAS/BLAS buffers produced for rendering so brick allocation stays
+        // GPU-driven and matches the scene the renderer actually sees.
+        this.svlm.add_bake_passes(render_graph, {
+          tlas_bvh_info,
+          tlas_bvh2_nodes: aabb_bounds,
+          entity_transforms,
+          compact_transforms,
+          entity_index_lookup,
+          blas_directory,
+          blas_bvh2_nodes,
+          index_buffer,
+          dense_lights,
+          emissive_lights,
+          force_recreate: this.force_recreate,
+        });
 
-          render_graph.add_pass(
-            "line_transform_processing",
-            RenderPassFlags.Compute,
-            {
-              inputs: [line_transform_buffer_rg, line_position_buffer_rg],
-              outputs: [line_transform_buffer_rg],
-              shader_setup: line_transform_processing_shader_setup,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-              pass.dispatch((visible_line_count + 63) / 64, 1, 1);
-            }
-          );
-
-          render_graph.add_pass(
-            "line_renderer_pass",
-            RenderPassFlags.Graphics,
-            {
-              inputs: [line_transform_buffer_rg, line_data_buffer_rg],
-              outputs: [
-                main_albedo_image,
-                main_emissive_image,
-                main_smra_image,
-                main_position_image,
-                main_normal_image,
-                main_depth_image,
-              ],
-              shader_setup: line_draw_shader_setup,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-              MeshTaskQueue.draw_quad(pass, visible_line_count);
-            }
-          );
-        }
+        this.debug_pipeline.add_geometry_passes(render_graph, {
+          debug_view,
+          draw_count,
+          current_view,
+          aabb_bounds,
+          blas_gpu_data,
+          blas_directory,
+          blas_bvh2_nodes,
+          object_instances,
+          entity_transforms,
+          mesh_asset_ids_buffer,
+          entity_index_lookup,
+          culling_pipeline: this.culling_pipeline,
+          main_albedo_image,
+          main_smra_image,
+          main_normal_image,
+          main_motion_emissive_image,
+          main_depth_image,
+          svlm: this.svlm,
+        });
       }
 
-      // HZB generation pass
-      {
-        let hzb_params_chain = [];
-        for (let i = 0; i < this.hzb_image.config.mip_levels; i++) {
-          hzb_params_chain.push(
-            render_graph.create_buffer({
-              name: `hzb_params_${i}`,
-              data: [0.0, 0.0, 0.0, 0.0],
-              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-            })
-          );
-        }
-
-        for (let i = 0; i < this.hzb_image.config.mip_levels; i++) {
-          const src_index = i === 0 ? 0 : i - 1;
-          const dst_index = i;
-
-          render_graph.add_pass(
-            `reduce_hzb_${i}`,
-            RenderPassFlags.Compute,
-            {
-              inputs: [
-                i === 0 ? main_depth_image : main_hzb_image,
-                main_hzb_image,
-                hzb_params_chain[dst_index],
-              ],
-              outputs: [main_hzb_image],
-              input_views: [src_index, dst_index],
-              shader_setup: hzb_reduce_shader_setup,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-
-              const depth = graph.get_physical_image(main_depth_image);
-              const hzb = graph.get_physical_image(main_hzb_image);
-
-              const hzb_params = graph.get_physical_buffer(hzb_params_chain[dst_index]);
-
-              const src_mip_width = Math.max(
-                1,
-                i === 0 ? depth.config.width : hzb.config.width >> src_index
-              );
-              const src_mip_height = Math.max(
-                1,
-                i === 0 ? depth.config.height : hzb.config.height >> src_index
-              );
-
-              const dst_mip_width = Math.max(1, hzb.config.width >> dst_index);
-              const dst_mip_height = Math.max(1, hzb.config.height >> dst_index);
-
-              hzb_params.write([src_mip_width, src_mip_height, dst_mip_width, dst_mip_height]);
-
-              pass.dispatch((dst_mip_width + 15) / 16, (dst_mip_height + 15) / 16, 1);
-            }
-          );
-        }
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🌟 PASS: Real-Time Global Illumination                                     │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      if (gi_enabled) {
+        this.gi.add_passes(
+          render_graph,
+          image_extent.width,
+          image_extent.height,
+          main_depth_image,
+          prev_depth_image,
+          main_normal_image,
+          prev_normal_image,
+          main_albedo_image,
+          main_smra_image,
+          main_motion_emissive_image,
+          aabb_bounds,
+          tlas_bvh_info,
+          blas_bvh2_nodes,
+          blas_directory,
+          entity_transforms,
+          compact_transforms,
+          index_buffer,
+          dense_lights,
+          emissive_lights,
+          draw_count,
+          main_hzb_image,
+          this.force_recreate
+        );
+      } else {
+        this.gi.reset();
       }
 
-      // Compact lights pass
-      {
-        // Compute pass to compact active lights to dense buffer
-        render_graph.add_pass(
-          compact_lights_pass_name,
-          RenderPassFlags.Compute,
-          {
-            shader_setup: compact_lights_shader_setup,
-            inputs: [lights, dense_lights, light_count],
-            outputs: [dense_lights, light_count],
-          },
-          (graph, frame_data, encoder) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
-            // Reset light count to zero
-            const count_buf = graph.get_physical_buffer(light_count);
-            count_buf.write(new Uint32Array([0]));
-            // Dispatch compute to compact lights
-            const max_light_count = EntityManager.get_max_rows();
-            pass.dispatch((max_light_count + 128 - 1) / 128, 1, 1);
-          }
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🌚 PASS: Adaptive Sparse Virtual Shadow Maps                               │
+      // │    High-quality, efficient shadow mapping with virtual memory management  │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      if (shadows_enabled) {
+        this.as_vsm.add_passes(render_graph, {
+          depth_texture: main_depth_image,
+          entity_flags: entity_flags,
+          aabb_bounds: aabb_bounds,
+          lights: lights,
+          dense_lights_buffer: dense_lights,
+          transforms_buffer: entity_transforms,
+          object_instances: object_instances,
+          meshlet_instances: meshlet_instances,
+          meshlet_buffer,
+          meshlet_vertex_buffer,
+          meshlet_triangle_buffer,
+          entity_index_lookup: entity_index_lookup,
+          visibility_entity_image,
+          visibility_surface_image,
+          meshlet_draw_count,
+          frustum_culler: this.culling_pipeline.get_frustum_culler(),
+          force_recreate: this.force_recreate,
+          debug_view: debug_view,
+          draw_count: draw_count,
+        });
+      }
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🌟 PASS: AO                                                                │
+      // │    Ambient Occlusion using Real-Time or Ground Truth methods                │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      if (ao_enabled) {
+        this.ao.add_passes(
+          render_graph,
+          image_extent.width,
+          image_extent.height,
+          main_normal_image,
+          prev_normal_image,
+          main_albedo_image,
+          main_smra_image,
+          main_motion_emissive_image,
+          main_depth_image,
+          prev_depth_image,
+          main_hzb_image,
+          aabb_bounds,
+          tlas_bvh_info,
+          blas_bvh2_nodes,
+          blas_directory,
+          entity_transforms,
+          compact_transforms,
+          index_buffer,
+          dense_lights,
+          this.force_recreate
         );
       }
 
-      // Lighting Pass
-      {
-        post_lighting_image_config.width = image_extent.width;
-        post_lighting_image_config.height = image_extent.height;
-        post_lighting_image_config.force = this.force_recreate;
-        post_lighting_image_desc = render_graph.create_image(post_lighting_image_config);
-
-        render_graph.add_pass(
-          lighting_pass_name,
-          RenderPassFlags.Graphics,
-          {
-            inputs: [
-              skybox_image,
-              main_albedo_image,
-              main_emissive_image,
-              main_smra_image,
-              main_normal_image,
-              main_position_image,
-              main_depth_image,
-              dense_lights,
-              light_count,
-            ],
-            outputs: [post_lighting_image_desc],
-            shader_setup: deferred_lighting_shader_setup,
-          },
-          (graph, frame_data, encoder) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
-            MeshTaskQueue.draw_quad(pass);
-          }
+      if (reflections_enabled) {
+        this.reflections.add_passes(
+          render_graph,
+          image_extent.width,
+          image_extent.height,
+          main_normal_image,
+          main_depth_image,
+          prev_normal_image,
+          prev_depth_image,
+          main_motion_emissive_image,
+          main_smra_image,
+          prev_lighting,
+          main_hzb_image,
+          this.force_recreate
         );
       }
 
-      // Bloom pass
-      const num_iterations = 4;
-      if (num_iterations > 0) {
-        const image_extent = renderer.get_canvas_resolution();
-        const extent_x = ppot(image_extent.width);
-        const extent_y = ppot(image_extent.height);
+      const gi_specular_texture = reflections_enabled
+        ? this.reflections.reflection_texture
+        : this.gi.final_gi_texture_indirect_specular;
 
-        let bloom_blur_chain = [];
-        let bloom_blur_params_chain = [];
-        for (let i = 0; i < num_iterations; i++) {
-          bloom_blur_chain.push(
-            render_graph.create_image({
-              name: `bloom_blur_${i}`,
-              format: rgba16float_format,
-              width: extent_x >> i,
-              height: extent_y >> i,
-              usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-              force: this.force_recreate,
-            })
-          );
-          bloom_blur_params_chain.push(
-            render_graph.create_buffer({
-              name: `bloom_blur_params_${i}`,
-              data: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-              force: this.force_recreate,
-            })
-          );
-        }
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 💡 PASS: Deferred Lighting                                                 │
+      // │    Combine G-Buffer data with lights to produce final shaded results      │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      post_lighting_image_desc = this.deferred_lighting_pipeline.add_pass(render_graph, {
+        image_extent,
+        current_buffered_frame,
+        force_recreate: this.force_recreate,
+        skybox_image,
+        main_albedo_image,
+        main_smra_image,
+        main_normal_image,
+        main_motion_emissive_image,
+        main_depth_image,
+        dense_lights,
+        gi_enabled,
+        gi_includes_ao: gi_strategy_type === GIStrategyType.RTGI,
+        gi_direct_texture: this.gi.final_gi_texture_direct,
+        gi_diffuse_texture: this.gi.final_gi_texture_indirect_diffuse,
+        gi_specular_texture,
+        shadows_enabled,
+        shadow_atlas: this.as_vsm.shadow_atlas_buf,
+        shadow_page_table: this.as_vsm.page_table,
+        shadow_page_offset: this.as_vsm.page_offset,
+        shadow_settings: this.as_vsm.settings_buf,
+        ao_enabled,
+        ao_texture: this.ao.ao_texture,
+        bent_normal_texture: this.ao.bent_normal_texture,
+      });
 
-        for (let i = 0; i < num_iterations; i++) {
-          const src_index = i === 0 ? 0 : i - 1;
-          const dst_index = i;
-
-          render_graph.add_pass(
-            `bloom_downsample_pass_${i}`,
-            RenderPassFlags.Compute,
-            {
-              inputs: [
-                i === 0 ? post_lighting_image_desc : bloom_blur_chain[src_index],
-                bloom_blur_chain[dst_index],
-                bloom_blur_params_chain[dst_index],
-              ],
-              outputs: [bloom_blur_chain[dst_index]],
-              shader_setup: bloom_downsample_shader_setup,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-
-              const bloom_blur_params = graph.get_physical_buffer(
-                bloom_blur_params_chain[dst_index]
-              );
-
-              const src_mip_width = clamp(extent_x >> src_index, 1, extent_x);
-              const src_mip_height = clamp(extent_y >> src_index, 1, extent_y);
-
-              const dst_mip_width = clamp(extent_x >> dst_index, 1, extent_x);
-              const dst_mip_height = clamp(extent_y >> dst_index, 1, extent_y);
-
-              bloom_blur_params.write([
-                src_mip_width,
-                src_mip_height,
-                dst_mip_width,
-                dst_mip_height,
-                0.0,
-                i,
-              ]);
-
-              pass.dispatch((dst_mip_width + 15) / 16, (dst_mip_height + 15) / 16, 1);
-            }
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🔍 PASS: GI Debug Visualizations                                          │
+      // │    - Surface Cache: Shows spatial hash cached radiance                      │
+      // │    (displayed via debug overlay, doesn't affect main rendering pipeline)  │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      if (__DEV__) {
+        if (
+          debug_view === DebugDrawType.GI_SurfaceCache ||
+          debug_view === DebugDrawType.GI_Probes
+        ) {
+          this.gi.add_debug_passes(
+            render_graph,
+            image_extent.width,
+            image_extent.height,
+            main_normal_image,
+            main_depth_image,
+            post_lighting_image_desc,
+            debug_view,
+            this.force_recreate
           );
         }
 
-        for (let i = num_iterations - 1; i > 0; --i) {
-          const src_index = i;
-          const dst_index = i - 1;
-
-          render_graph.add_pass(
-            `bloom_upsample_pass_${i}`,
-            RenderPassFlags.Compute,
-            {
-              inputs: [
-                bloom_blur_chain[src_index],
-                bloom_blur_chain[dst_index],
-                bloom_blur_params_chain[dst_index],
-              ],
-              outputs: [bloom_blur_chain[dst_index]],
-              shader_setup: bloom_upsample_shader_setup,
-            },
-            (graph, frame_data, encoder) => {
-              const pass = graph.get_physical_pass(frame_data.current_pass);
-
-              const bloom_blur_params = graph.get_physical_buffer(
-                bloom_blur_params_chain[dst_index]
-              );
-
-              const src_mip_width = clamp(extent_x >> src_index, 1, extent_x);
-              const src_mip_height = clamp(extent_y >> src_index, 1, extent_y);
-
-              const dst_mip_width = clamp(extent_x >> dst_index, 1, extent_x);
-              const dst_mip_height = clamp(extent_y >> dst_index, 1, extent_y);
-
-              bloom_blur_params.write([
-                src_mip_width,
-                src_mip_height,
-                dst_mip_width,
-                dst_mip_height,
-                0.005,
-                i,
-              ]);
-
-              pass.dispatch((dst_mip_width + 15) / 16, (dst_mip_height + 15) / 16, 1);
-            }
+        if (debug_view === DebugDrawType.SVLM_Probes) {
+          // Probe debug is generated after lighting so it can composite analytic
+          // probe spheres over the final scene color without touching GI shading.
+          this.svlm.add_probe_debug_passes(
+            render_graph,
+            image_extent.width,
+            image_extent.height,
+            main_depth_image,
+            post_lighting_image_desc,
+            this.force_recreate
           );
         }
 
-        post_bloom_color_image_config.width = image_extent.width;
-        post_bloom_color_image_config.height = image_extent.height;
-        post_bloom_color_image_config.force = this.force_recreate;
-        post_bloom_color_desc = render_graph.create_image(post_bloom_color_image_config);
-
-        let bloom_resolve_params_desc = render_graph.create_buffer(bloom_resolve_params_config);
-
-        render_graph.add_pass(
-          bloom_resolve_pass_name,
-          RenderPassFlags.Graphics,
-          {
-            inputs: [post_lighting_image_desc, bloom_blur_chain[0], bloom_resolve_params_desc],
-            outputs: [post_bloom_color_desc],
-            shader_setup: bloom_resolve_shader_setup,
-          },
-          (graph, frame_data, encoder) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
-
-            const bloom_resolve_params = graph.get_physical_buffer(bloom_resolve_params_desc);
-
-            bloom_resolve_params.write(bloom_params);
-
-            MeshTaskQueue.draw_quad(pass);
-          }
-        );
+        if (debug_view === DebugDrawType.SceneVoxelization) {
+          scene_voxelizer_debug_image = this.scene_voxelizer.add_debug_passes(render_graph, {
+            width: image_extent.width,
+            height: image_extent.height,
+            scene_color: post_lighting_image_desc,
+            force_recreate: this.force_recreate,
+          });
+        }
       }
 
-      const antialiased_scene_color_desc = post_bloom_color_desc;
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ ✨ PASS: Bloom Post-Processing                                             │
+      // │    Multi-pass gaussian blur to create beautiful light bleeding effects    │
+      // └─────────────────────────────────────────────────────────────────────────────┘
 
-      // Post Process Pass
+      let antialiased_scene_color_desc = post_lighting_image_desc;
+
+      if (taa_enabled) {
+        this.taa.add_passes(
+          render_graph,
+          image_extent.width,
+          image_extent.height,
+          post_lighting_image_desc,
+          prev_lighting,
+          main_motion_emissive_image,
+          main_depth_image,
+          prev_depth_image,
+          main_normal_image,
+          this.force_recreate
+        );
+        antialiased_scene_color_desc = this.taa.output_image;
+      } else if (this.taa) {
+        this.taa.reset_history();
+      }
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 📋 PIPELINE: Update History                                                │
+      // │    Copy current frame textures and build the previous-lighting mip chain   │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.history_pipeline.add_passes(render_graph, {
+        current_lighting_image: post_lighting_image_desc,
+        current_normal_image: main_normal_image,
+        current_depth_image: main_depth_image,
+        prev_lighting_image: prev_lighting,
+        prev_normal_image,
+        prev_depth_image,
+        lighting_mip_levels: this.prev_lighting_image.config.mip_levels,
+      });
+
+      this.bloom.add_passes(
+        render_graph,
+        image_extent.width,
+        image_extent.height,
+        antialiased_scene_color_desc,
+        this.force_recreate
+      );
+      const curr_post_bloom = this.bloom.output_image;
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🎭 PASS: Post-Processing Stack                                              │
+      // │    Apply final image enhancements (tone mapping, color grading, etc.)     │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       const post_processed_image = PostProcessStack.compile_passes(
         0,
         render_graph,
-        post_bloom_color_image_config,
-        antialiased_scene_color_desc,
+        this.deferred_lighting_pipeline.output_image_config,
+        curr_post_bloom,
         main_depth_image,
         main_normal_image
       );
 
-      // Fullscreen Present Pass
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🎭 PASS: Debug Overlay                                                     │
+      // │    Draw debug overlay on the final output image                            │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.debug_pipeline.add_overlay_pass(render_graph, {
+        debug_view,
+        image_extent,
+        debug_texture_level: renderer.get_debug_texture_level(),
+        post_processed_image,
+        post_lighting_image: post_lighting_image_desc,
+        prev_lighting_image: this.prev_lighting_image,
+        prev_lighting,
+        main_depth_image,
+        main_normal_image,
+        main_motion_emissive_image,
+        visibility_entity_image,
+        visibility_surface_image,
+        meshlet_buffer,
+        meshlet_vertex_buffer,
+        meshlet_triangle_buffer,
+        material_table_offset,
+        material_palette,
+        main_hzb_image,
+        culling_pipeline: this.culling_pipeline,
+        as_vsm: this.as_vsm,
+        bloom: this.bloom,
+        ao: this.ao,
+        gi: this.gi,
+        svlm: this.svlm,
+        scene_voxelizer_debug_image,
+        reflections: this.reflections,
+        reflections_enabled,
+        tlas_bvh2_bounds: aabb_bounds,
+        tlas_bvh_info,
+        blas_bvh2_nodes,
+        blas_directory,
+        compact_transforms,
+        index_buffer,
+        entity_index_lookup,
+        force_recreate: this.force_recreate,
+      });
+
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🖼️  PASS: Final Presentation                                               │
+      // │    Present the final rendered image to the screen swapchain               │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       {
         const swapchain_image = Texture.create_from_texture(
           renderer.context.getCurrentTexture(),
@@ -1068,54 +1055,37 @@ export class DeferredShadingStrategy {
             outputs: [rg_output_image],
             shader_setup: fullscreen_shader_setup,
           },
-          (graph, frame_data, encoder) => {
+          (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            MeshTaskQueue.draw_quad(pass);
+            draw_quad(pass);
           }
         );
       }
 
-      // G-Buffer set clear pass
-      {
-        render_graph.add_pass(
-          reset_g_buffer_targets_pass_name,
-          RenderPassFlags.GraphLocal,
-          {},
-          (graph, frame_data, encoder) => {
-            if (frame_data.g_buffer_data) {
-              if (frame_data.g_buffer_data.albedo) {
-                frame_data.g_buffer_data.albedo.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.emissive) {
-                frame_data.g_buffer_data.emissive.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.smra) {
-                frame_data.g_buffer_data.smra.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.position) {
-                frame_data.g_buffer_data.position.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.normal) {
-                frame_data.g_buffer_data.normal.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.entity_id) {
-                frame_data.g_buffer_data.entity_id.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.transparency_accum) {
-                frame_data.g_buffer_data.transparency_accum.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.transparency_reveal) {
-                frame_data.g_buffer_data.transparency_reveal.config.load_op = load_op_clear;
-              }
-              if (frame_data.g_buffer_data.depth) {
-                frame_data.g_buffer_data.depth.config.load_op = load_op_clear;
-              }
-            }
-          }
-        );
-      }
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🧽 PASS: G-Buffer Clear State Reset                                        │
+      // │    Reset render targets to clear state for next frame                     │
+      // └─────────────────────────────────────────────────────────────────────────────┘
+      this.gbuffer_targets_pipeline.add_set_load_op_pass(render_graph, {
+        pass_name: reset_g_buffer_targets_pass_name,
+        targets: {
+          main_albedo_image,
+          main_smra_image,
+          main_normal_image,
+          main_motion_emissive_image,
+          main_depth_image,
+          main_transparency_accum_image,
+        },
+        visibility_entity_image,
+        visibility_surface_image,
+        visibility_bucket_image,
+        load_op: load_op_clear,
+      });
 
-      // Clear dirty flags pass
+      // ┌─────────────────────────────────────────────────────────────────────────────┐
+      // │ 🚩 PASS: Clear Entity Dirty Flags                                          │
+      // │    Reset entity modification flags for next frame's change detection      │
+      // └─────────────────────────────────────────────────────────────────────────────┘
       {
         render_graph.add_pass(
           "clear_dirty_flags",
@@ -1125,19 +1095,42 @@ export class DeferredShadingStrategy {
             outputs: [entity_flags],
             shader_setup: clear_dirty_flags_shader_setup,
           },
-          (graph, frame_data, encoder) => {
+          (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
             pass.dispatch(Math.ceil(EntityManager.get_max_rows() / 128), 1, 1);
           }
         );
       }
 
+      // ═══════════════════════════════════════════════════════════════════════════════
+      // 🏁 PIPELINE FINALIZATION
+      // ═══════════════════════════════════════════════════════════════════════════════
+
       this.force_recreate = false;
 
+      ComputeTaskQueue.compile_post_rg_passes(render_graph);
       ComputeTaskQueue.reset();
 
       render_graph.submit();
     });
+  }
+
+  _update_scene_voxel_grid_origin(view_index) {
+    const view = SharedViewBuffer.get_view_data(view_index);
+    const view_position = view?.view_position;
+    if (!view_position) {
+      return this.scene_voxel_grid_origin;
+    }
+
+    const voxel_size = this.scene_voxelizer.config.voxel_size;
+    const half_extent = SCENE_VOXEL_GRID_RESOLUTION * voxel_size * 0.5;
+    for (let axis = 0; axis < 3; axis++) {
+      this.scene_voxel_grid_origin[axis] = floor_to_multiple(
+        view_position[axis] - half_extent,
+        voxel_size
+      );
+    }
+    return this.scene_voxel_grid_origin;
   }
 
   _recreate_persistent_resources(render_graph) {
@@ -1145,22 +1138,23 @@ export class DeferredShadingStrategy {
 
     const image_extent = Renderer.get().get_canvas_resolution();
 
-    const image_width_npot = npot(image_extent.width);
-    const image_height_npot = npot(image_extent.height);
-
-    hzb_image_config.mip_levels = Math.max(
-      Math.log2(image_width_npot),
-      Math.log2(image_height_npot)
+    prev_lighting_image_config.mip_levels = Math.max(
+      1,
+      Math.max(
+        Math.floor(Math.log2(image_extent.width)),
+        Math.floor(Math.log2(image_extent.height))
+      )
     );
-    hzb_image_config.width = image_width_npot;
-    hzb_image_config.height = image_height_npot;
-    hzb_image_config.force = this.force_recreate;
+    prev_lighting_image_config.width = image_extent.width;
+    prev_lighting_image_config.height = image_extent.height;
+    prev_lighting_image_config.force = this.force_recreate;
 
-    entity_id_image_config.width = image_extent.width;
-    entity_id_image_config.height = image_extent.height;
-    entity_id_image_config.force = this.force_recreate;
+    this.prev_lighting_image = Texture.create(prev_lighting_image_config);
 
-    this.hzb_image = Texture.create(hzb_image_config);
-    this.entity_id_image = Texture.create(entity_id_image_config);
+    this.culling_pipeline.recreate_persistent_resources(image_extent, this.force_recreate);
+    this.visibility_buffer_pipeline.recreate_persistent_resources(
+      image_extent,
+      this.force_recreate
+    );
   }
 }

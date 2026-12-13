@@ -2,40 +2,30 @@
   "name": "sundown",
   "version": "1.0.0",
   "description": "A WebGPU game engine for fun and games.",
-  "main": "dist/electron/main/index.js",
   "type": "module",
+  "main": "desktop/main.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "cook": "node tools/fragment_preprocessor.js && node tools/msdf_font_generator.js",
+    "cook": "node tools/texture_importer.js --apply && node tools/fragment_preprocessor.js && node tools/shader_preprocessor.js && node tools/meshlet_preprocessor.js && node tools/sbvh_preprocessor.js && node tools/msdf_font_generator.js",
+    "import:textures": "node tools/texture_importer.js",
     "predev": "npm run cook",
     "dev": "node tools/dev_server.js",
     "prebuild": "npm run cook",
     "build": "vite build",
     "predevtop": "npm run cook",
-    "devtop": "vite build && electron-vite dev",
+    "devtop": "node tools/desktop_dev.js",
     "prebuildtop": "npm run cook",
-    "buildtop": "vite build && electron-vite build",
+    "buildtop": "vite build && electron-builder --dir",
     "premake": "npm run cook",
-    "make": "vite build && electron-vite build && electron-forge make"
-  },
-  "build": {
-    "appId": "com.sunsetstudios.sundown",
-    "mac": {
-      "category": "simulation"
-    },
-    "win": {
-      "target": [
-        "nsis",
-        "msi"
-      ]
-    },
-    "linux": {
-      "target": [
-        "deb",
-        "rpm",
-        "AppImage"
-      ]
-    }
+    "make": "vite build && electron-builder",
+    "format:wgsl": "node tools/format_wgsl.js",
+    "app:init": "node tools/setup_app.js",
+    "smoke": "node tools/smoke.js",
+    "smoke:example": "node tools/smoke.js --catalog example/smoke.config.js",
+    "test:app-init": "node --test tools/tests/setup_app.test.js",
+    "test:example": "node --test example/tests/*.test.js",
+    "test:tray": "node --test tools/tests/tray_bounds.test.js",
+    "test:smoke": "node --test tools/tests/allocator.test.js tools/tests/smoke.test.js tools/tests/runtime_diagnostics.test.js tools/tests/smoke_catalog.test.js tools/tests/smoke_lifecycle.test.js tools/tests/renderer_bindings.test.js",
+    "test:smoke:electron": "node --test tools/tests/smoke_electron.test.js"
   },
   "keywords": [
     "WebGPU",
@@ -49,24 +39,71 @@
   "author": "Adrian Sanchez",
   "license": "MIT",
   "dependencies": {
-    "electron-squirrel-startup": "^1.0.1",
-    "gl-matrix": "^3.4.3",
+    "@h00w/basis-universal-transcoder": "^2.1.0",
+    "gl-matrix": "^3.4.3"
+  },
+  "devDependencies": {
+    "electron": "^45.2.3",
+    "electron-builder": "^26.18.0",
+    "@wasm-fmt/wgslfmt": "^0.1.0",
+    "express": "^4.21.2",
+    "ktx2-encoder": "^0.5.3",
+    "meshoptimizer": "^1.0.1",
+    "msdf-bmfont-xml": "^2.5.4",
+    "prettier": "^3.3.3",
+    "sharp": "^0.33.5",
     "vite": "^6.3.5",
     "wgsl_reflect": "^1.0.8"
   },
-  "devDependencies": {
-    "@electron-forge/cli": "^7.4.0",
-    "@electron-forge/maker-deb": "^7.4.0",
-    "@electron-forge/maker-rpm": "^7.4.0",
-    "@electron-forge/maker-squirrel": "^7.4.0",
-    "@electron-forge/maker-zip": "^7.4.0",
-    "@electron-forge/plugin-auto-unpack-natives": "^7.4.0",
-    "@electron-forge/plugin-fuses": "^7.4.0",
-    "@electron/fuses": "^1.8.0",
-    "electron": "^31.1.0",
-    "electron-vite": "^3.1.0",
-    "express": "^4.21.2",
-    "msdf-bmfont-xml": "^2.5.4",
-    "prettier": "^3.3.3"
+  "allowScripts": {
+    "electron": true,
+    "sharp@0.33.5": true,
+    "esbuild@0.25.12": true
+  },
+  "build": {
+    "appId": "com.ajadr.sundown",
+    "productName": "Sundown",
+    "directories": {
+      "output": "executables",
+      "buildResources": "desktop/icons"
+    },
+    "files": [
+      "desktop/config.js",
+      "desktop/icons/icon.png",
+      "desktop/main.js",
+      "desktop/protocol.js",
+      "desktop/smoke.js",
+      "desktop/smoke_preload.cjs",
+      "desktop/tray.js",
+      "desktop/tray_bounds.js",
+      "desktop/window.js",
+      "engine/src/utility/diagnostics_report.js",
+      "tools/smoke/scene_report.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "dist",
+        "to": "dist"
+      }
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.games"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Game"
+    }
   }
 }

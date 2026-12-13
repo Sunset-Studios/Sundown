@@ -1,5 +1,3 @@
-import { EntityLinearDataContainer } from "./memory.js";
-import { Name } from "../../../utility/names.js";
 import { DEFAULT_CHUNK_CAPACITY, USE_SHARED_ARRAY_BUFFER } from "./types.js";
 import { clamp } from "../../../utility/math.js";
 import { EntityFlags } from "../../minimal.js";
@@ -60,8 +58,8 @@ export class Chunk {
     this.fragments = fragments;
     this.free_ranges = [0, DEFAULT_CHUNK_CAPACITY];
     this.fragment_views = Object.create(null);
-    this.variable_stores = new Map();
     this.available_rows = DEFAULT_CHUNK_CAPACITY;
+    this.dirty_buffers = new Set(); // Track which specific buffers are dirty
 
     this.chunk_index = Chunk.free_chunk_indices.length
       ? Chunk.free_chunk_indices.pop()
@@ -71,7 +69,6 @@ export class Chunk {
     Chunk.all_chunks[this.chunk_index] = this;
 
     this._build_SAB(fragments, DEFAULT_CHUNK_CAPACITY);
-    this._initialize_variable_stores(fragments);
   }
 
   destroy() {
@@ -81,7 +78,7 @@ export class Chunk {
     this.fragments = null;
     this.free_ranges = null;
     this.fragment_views = null;
-    this.variable_stores = null;
+    this.dirty_buffers = null;
     this.chunk_index = null;
     this.available_rows = null;
   }
@@ -137,9 +134,9 @@ export class Chunk {
     const old_gen_meta = this.gen_meta.slice();
     const old_flags_meta = this.flags_meta.slice();
 
-    // precompute non-container fields for each fragment
+    // precompute fields for each fragment
     const fragment_field_entries = this.fragments.map((fragment) => {
-      const entries = Object.entries(fragment.fields).filter(([, spec]) => !spec.is_container);
+      const entries = Object.entries(fragment.fields);
       return { id: fragment.id, entries };
     });
 
@@ -203,19 +200,29 @@ export class Chunk {
   }
 
   /**
-   * Marks this chunk as dirty.
+   * Marks this chunk as dirty. If a buffer_name is provided, only that buffer
+   * is marked dirty. If no buffer_name is provided, all buffers in the archetype
+   * are marked dirty (backwards compatible behavior).
+   * @param {string} [buffer_name] - Optional name of the specific buffer to mark dirty
    */
-  mark_dirty() {
+  mark_dirty(buffer_name = null) {
     Chunk.dirty.add(this);
     this.dirty = true;
+    
+    if (buffer_name) {
+      this.dirty_buffers.add(buffer_name);
+    } else {
+      this._mark_all_buffers_dirty();
+    }
   }
-
+  
   /**
    * Clears the dirty flag for this chunk. Called after flushing.
    */
   clear_dirty() {
     Chunk.dirty.delete(this);
     this.dirty = false;
+    this.dirty_buffers.clear();
   }
 
   /**
@@ -237,25 +244,25 @@ export class Chunk {
   }
 
   /**
-   * Initializes the variable stores based on fragment definitions.
-   * @param {Fragments[]} fragments
+   * Marks all buffers in this chunk's archetype as dirty.
+   * @private
    */
-  _initialize_variable_stores(fragments) {
-    this.variable_stores.clear();
-
-    for (let i = 0; i < fragments.length; i++) {
-      const fragment = fragments[i];
-
-      const fields = Object.entries(fragment.fields);
-      for (let j = 0; j < fields.length; j++) {
-        const [field_name, field_spec] = fields[j];
-
-        if (field_spec.is_container) {
-          this.variable_stores.set(
-            Name.from(`${fragment.id}.${field_name}`),
-            new EntityLinearDataContainer(field_spec.type.array)
-          );
+  _mark_all_buffers_dirty() {
+    // Add all combined buffers
+    for (let i = 0; i < this.fragments.length; i++) {
+      const fragment = this.fragments[i];
+      if (!fragment) continue;
+      
+      // Mark combined buffers
+      if (fragment.gpu_buffers) {
+        for (const [buffer_key, cfg] of Object.entries(fragment.gpu_buffers)) {
+          this.dirty_buffers.add(buffer_key);
         }
+      }
+      
+      // Mark individual field buffers
+      for (const [field_name, spec] of Object.entries(fragment.fields)) {
+        this.dirty_buffers.add(field_name);
       }
     }
   }
@@ -266,17 +273,13 @@ export class Chunk {
    * @param {number} buffer_capacity
    */
   _build_SAB(fragments, buffer_capacity) {
-    // 1. calculate total byte count for fixed-size data ONLY
+    // 1. calculate total byte count for all fragment field data
     let total_byte_count = 0;
     for (let i = 0; i < fragments.length; i++) {
       const fragment = fragments[i];
       const fields = Object.values(fragment.fields);
       for (let j = 0; j < fields.length; j++) {
         const field_spec = fields[j];
-        // Skip fields that use a separate variable store
-        if (field_spec.is_container) {
-          continue;
-        }
         total_byte_count +=
           field_spec.elements * field_spec.ctor.BYTES_PER_ELEMENT * buffer_capacity;
       }
@@ -291,7 +294,7 @@ export class Chunk {
         ? new SharedArrayBuffer(total_byte_count)
         : new ArrayBuffer(total_byte_count);
 
-    // 3. build TypedArray views for fixed-size data ONLY
+    // 3. build TypedArray views for fragment field data
     let byte_offset = 0;
     for (let i = 0; i < fragments.length; i++) {
       const fragment = fragments[i];
@@ -300,11 +303,6 @@ export class Chunk {
 
       for (let j = 0; j < fields.length; j++) {
         const [field_name, field_spec] = fields[j];
-
-        // Skip fields that use a separate variable store
-        if (field_spec.is_container) {
-          continue;
-        }
 
         const field_view = new field_spec.ctor(
           this.buffer,

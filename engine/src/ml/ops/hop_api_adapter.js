@@ -2,6 +2,8 @@ import { LayerType, OptimizerType, InputType } from "../ml_types.js";
 import { Layer, TrainingContext } from "../layer.js";
 import { Input } from "../layers/input.js";
 import { Tensor } from "../math/tensor.js";
+import { DataChannel } from "../data/data_provider.js";
+import "../data/providers/index.js";
 
 import { Adam } from "../optimizers/adam.js";
 
@@ -20,11 +22,20 @@ export class HopAPIAdapter {
     return Layer.create(LayerType.INPUT, { capacity, batch_size }, parent);
   }
 
-  static add_layer(type, input_size, output_size, parent = null, options = {}, params = null) {
+  static set_input_channel_provider(source_layer_id, channel = DataChannel.INPUT, provider_or_kind = null, options = {}) {
+    const input_layer = Layer.get(source_layer_id);
+    if (!input_layer || input_layer.type !== LayerType.INPUT) {
+      throw new Error("Source layer is not an input layer");
+    }
+
+    return Input.set_data_provider(input_layer, channel, provider_or_kind, options);
+  }
+
+  static add_layer(type, output_size, parent = null, options = {}, params = null) {
     let layer = null;
 
     if (type === LayerType.FULLY_CONNECTED) {
-      layer = Layer.create(type, { input_size, output_size, ...options }, parent, params);
+      layer = Layer.create(type, { output_size, ...options }, parent, params);
     }
 
     return layer;
@@ -34,21 +45,50 @@ export class HopAPIAdapter {
     return Layer.create(type, {}, parent);
   }
 
-  static add_loss(type, enabled_logging = false, name = null, parent = null) {
-    return Layer.create(type, { enabled_logging, name }, parent);
+  static add_loss(type, enabled_logging = false, name = null, parent = null, options = {}) {
+    return Layer.create(type, { enabled_logging, name, ...options }, parent);
   }
 
-  static push_samples(source_layer_id, data, shape, batch_size, input_type = InputType.NUMERIC) {
+  static push_samples(
+    source_layer_id,
+    data,
+    shape,
+    batch_size,
+    input_type = InputType.NUMERIC,
+    target_data = null,
+    target_shape = null,
+    target_batch_size = null,
+    target_input_type = input_type,
+    combine_input_and_target = target_data === null
+  ) {
     const input_layer = Layer.get(source_layer_id);
     if (input_layer.type !== LayerType.INPUT) {
       throw new Error("Source layer is not an input layer");
     }
 
-    const tensor = Tensor.create(data, shape, batch_size, data.constructor);
-    Input.set_input_type(input_layer, input_type);
-    Input.add_sample_batch(input_layer, tensor, tensor);
+    const input_tensor = data
+      ? Tensor.create(data, shape, batch_size, data.constructor)
+      : null;
+    const target_tensor = target_data
+      ? Tensor.create(
+          target_data,
+          target_shape ?? shape,
+          target_batch_size ?? batch_size,
+          target_data.constructor
+        )
+      : combine_input_and_target
+        ? input_tensor
+        : null;
 
-    return tensor;
+    if (input_tensor && target_tensor) {
+      Input.add_sample_batch(input_layer, input_tensor, target_tensor);
+    } else if (input_tensor) {
+      Input.add_input_batch(input_layer, input_tensor);
+    } else if (target_tensor) {
+      Input.add_target_batch(input_layer, target_tensor);
+    }
+
+    return input_tensor ?? target_tensor;
   }
 
   static set_optimizer(type, root = null, beta1 = 0.9, beta2 = 0.999, epsilon = 1e-8) {
@@ -67,6 +107,11 @@ export class HopAPIAdapter {
 
   static clear_model(root) {
     Layer.destroy(root);
+  }
+
+  static remove_layer(layer_id) {
+    Layer.destroy(layer_id);
+    return true;
   }
 
   /**

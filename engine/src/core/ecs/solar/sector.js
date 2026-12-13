@@ -42,7 +42,7 @@ export class Sector {
    *
    * @param {Fragments[]} fragments - Array of fragments
    * @param {number} [instance_count=1] - Physical rows (≤ 2^LOCAL_SLOT_BITS - 1)
-   * @return {number} The stable entity_id for the created entity.
+   * @return {EntityHandle} The handle for the created entity.
    */
   create_entity(fragments, instance_count = 1) {
     if (instance_count <= 0) {
@@ -81,6 +81,14 @@ export class Sector {
     const entity_id = handle.id;
 
     const { segments } = handle;
+
+    const fragment_list = handle.archetype?.fragments ?? [];
+    for (let i = 0; i < fragment_list.length; i++) {
+      const fragment = fragment_list[i];
+      if (typeof fragment?.cleanup_entity === "function") {
+        fragment.cleanup_entity(handle);
+      }
+    }
 
     // Destroy tells the allocator to release the ID and associated resources (like the slot).
     // Allocator's destroy method handles freeing the row in the chunk.
@@ -165,6 +173,10 @@ export class Sector {
       return; // Fragment not present, no-op
     }
 
+    if (typeof fragment_class?.cleanup_entity === "function") {
+      fragment_class.cleanup_entity(handle);
+    }
+
     // Create the list of remaining fragments
     const final_fragments = current_fragments.filter(
       (fragment) => fragment.id !== fragment_class.id
@@ -245,7 +257,7 @@ export class Sector {
    *
    * @param {Chunk} chunk - The chunk containing the entity
    * @param {number} slot - The slot index in the chunk
-   * @returns {number} The entity handle
+   * @returns {EntityHandle} The entity handle
    */
   get_entity_for(chunk, slot) {
     return EntityHandle.get_or_create(this.alloc.get_entity_id_for(chunk, slot));
@@ -257,7 +269,18 @@ export class Sector {
    * @returns {EntityHandle} The entity handle
    */
   get_entity_from_id(id) {
-    return EntityHandle.get_or_create(id);
+    return EntityHandle.get(id) || null;
+  }
+
+  /**
+   * Retrieves the entity handle for a row index, such as one returned by GPU
+   * picking buffers.
+   * @param {number} row - The ECS row index
+   * @returns {EntityHandle} The entity handle
+   */
+  get_entity_from_row(row) {
+    const entity_id = this.alloc.get_base_entity_id(row);
+    return entity_id !== undefined ? this.get_entity_from_id(entity_id) : null;
   }
 
   /**
@@ -338,7 +361,6 @@ export class Sector {
           continue;
         }
         for (const [field_name, field_spec] of Object.entries(fragment.fields)) {
-          if (field_spec.is_container) continue;
           const el_count = field_spec.elements;
           const src_typed = src_views[field_name];
           const dst_typed = dst_views[field_name];
@@ -424,12 +446,15 @@ export class Sector {
 
         const source_views = old_seg.chunk.fragment_views[fragment_id];
         const dest_views = new_seg.chunk.fragment_views[fragment_id];
+        if (!dest_views) {
+          continue;
+        }
 
         for (let k = 0; k < fragment_field_entries.length; k++) {
           const [field_name, field_spec] = fragment_field_entries[k];
-          // skip variable-sized/container fields here
-          if (field_spec.is_container) continue;
-
+          if (!source_views?.[field_name] || !dest_views[field_name]) {
+            continue;
+          }
           const element_count = field_spec.elements;
           const source_offset = old_seg.slot * element_count;
           const copy_elements = old_seg.count * element_count;

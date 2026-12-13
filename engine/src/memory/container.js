@@ -88,15 +88,34 @@ export class ResizableBitArray {
   #capacity;
 
   /**
-   * @param {number} initialCapacity - The initial capacity of the array in bits.
+   * @param {number} initial_capacity - The initial capacity of the array in bits.
    */
   constructor(initial_capacity = 64) {
     if (!Number.isInteger(initial_capacity) || initial_capacity <= 0) {
       throw new Error("Initial capacity must be a positive integer.");
     }
-    this.#buffer = new Uint32Array(Math.ceil(initial_capacity / 32));
+
+    // round up to full 32-bit slots
+    const slots = Math.ceil(initial_capacity / 32);
+
+    this.#buffer = new Uint32Array(slots);
     this.#size = 0;
-    this.#capacity = initial_capacity;
+    this.#capacity = slots * 32;
+  }
+
+  /**
+   * Reset the bit array, clearing all bits and setting size to zero.
+   */
+  reset() {
+    this.#size = 0;
+    this.#buffer.fill(0);
+  }
+
+  /**
+   * Alias for reset()
+   */
+  clear() {
+    this.reset();
   }
 
   /**
@@ -134,27 +153,33 @@ export class ResizableBitArray {
     }
   }
 
-  /**
-   * Resize the bit array to accommodate the new size.
-   * @param {number} newSize - The new size of the array in bits.
-   */
   #resize(new_size) {
     if (new_size > this.#capacity) {
-      const new_capacity = Math.max(new_size, this.#buffer.length * 32 * 2);
-      const new_buffer = new Uint32Array(Math.ceil(new_capacity / 32));
+      // double buffer bits or grow just enough
+      const new_capacity = Math.max(new_size, this.#capacity * 2);
+      const new_slots = Math.ceil(new_capacity / 32);
+      const new_buffer = new Uint32Array(new_slots);
       new_buffer.set(this.#buffer);
       this.#buffer = new_buffer;
-      this.#capacity = new_capacity;
+      this.#capacity = new_slots * 32;
     }
     this.#size = new_size;
   }
 
   /**
    * Get the current size of the array in bits.
-   * @returns {number} The size of the array in bits.
+   * @returns {number}
    */
   get length() {
     return this.#size;
+  }
+
+  /**
+   * Get the current capacity of the array in bits.
+   * @returns {number}
+   */
+  get capacity() {
+    return this.#capacity;
   }
 }
 
@@ -616,264 +641,6 @@ export class Tree {
 }
 
 /**
- * A tree container that can store multiple root nodes and an arbitrary number of children per node.
- */
-export class TypedTree {
-  constructor(initial_capacity = 1024, data_fields = {}, array_type = Int32Array) {
-    // Tree structure arrays
-    this.array_type = array_type;
-    this.parent = new array_type(initial_capacity);
-    this.first_child = new array_type(initial_capacity);
-    this.next_sibling = new array_type(initial_capacity);
-    this.prev_sibling = new array_type(initial_capacity);
-
-    // Initialize data storage based on field definitions
-    this.data = {};
-    for (const [field, config] of Object.entries(data_fields)) {
-      if (config.vector) {
-        this.data[field] = {};
-        for (const axis of Object.keys(config.vector)) {
-          this.data[field][axis] = new config.type.array(initial_capacity);
-          this.data[field][axis].fill(config.default || 0);
-        }
-      } else {
-        this.data[field] = new config.type.array(initial_capacity);
-        this.data[field].fill(config.default || 0);
-      }
-    }
-
-    // Initialize structure arrays
-    this.parent.fill(-1);
-    this.first_child.fill(-1);
-    this.next_sibling.fill(-1);
-    this.prev_sibling.fill(-1);
-
-    // Track used/free nodes
-    this.size = 0;
-    this.free_list = new this.array_type(initial_capacity);
-    for (let i = 0; i < initial_capacity - 1; i++) {
-      this.free_list[i] = i + 1;
-    }
-    this.free_list[initial_capacity - 1] = -1;
-    this.next_free = 0;
-  }
-
-  /**
-   * Resize the tree to accommodate the new capacity.
-   * @param {number} new_capacity - The new capacity of the tree.
-   */
-  resize(new_capacity) {
-    const new_parent = new this.array_type(new_capacity);
-    const new_first_child = new this.array_type(new_capacity);
-    const new_next_sibling = new this.array_type(new_capacity);
-    const new_prev_sibling = new this.array_type(new_capacity);
-    const new_free_list = new this.array_type(new_capacity);
-
-    // Copy structure arrays
-    new_parent.set(this.parent);
-    new_first_child.set(this.first_child);
-    new_next_sibling.set(this.next_sibling);
-    new_prev_sibling.set(this.prev_sibling);
-    new_free_list.set(this.free_list);
-
-    // Resize data arrays
-    for (const [field, storage] of Object.entries(this.data)) {
-      if (storage instanceof this.array_type) {
-        const new_array = new storage.constructor(new_capacity);
-        new_array.set(storage);
-        new_array.fill(storage[0], storage.length); // Fill new space with default
-        this.data[field] = new_array;
-      } else {
-        // Handle vector data
-        for (const [axis, array] of Object.entries(storage)) {
-          const new_array = new array.constructor(new_capacity);
-          new_array.set(array);
-          new_array.fill(array[0], array.length);
-          storage[axis] = new_array;
-        }
-      }
-    }
-
-    // Initialize new structure slots
-    new_parent.fill(-1, this.parent.length);
-    new_first_child.fill(-1, this.first_child.length);
-    new_next_sibling.fill(-1, this.next_sibling.length);
-    new_prev_sibling.fill(-1, this.prev_sibling.length);
-
-    // Setup new free list
-    for (let i = this.parent.length; i < new_capacity - 1; i++) {
-      new_free_list[i] = i + 1;
-    }
-    new_free_list[new_capacity - 1] = -1;
-
-    if (this.next_free === -1) {
-      this.next_free = this.parent.length;
-    }
-
-    this.parent = new_parent;
-    this.first_child = new_first_child;
-    this.next_sibling = new_next_sibling;
-    this.prev_sibling = new_prev_sibling;
-    this.free_list = new_free_list;
-  }
-
-  /**
-   * Set the data for a node.
-   * @param {number} node - The index of the node to set the data for.
-   * @param {Object} data - The data to set for the node.
-   */
-  set_node_data(node, data) {
-    for (const [field, value] of Object.entries(data)) {
-      if (this.data[field] instanceof this.array_type) {
-        this.data[field][node] = value;
-      } else {
-        // Handle vector data
-        for (const [axis, val] of Object.entries(value)) {
-          this.data[field][axis][node] = val;
-        }
-      }
-    }
-  }
-
-  /**
-   * Get the data for a node.
-   * @param {number} node - The index of the node to get the data for.
-   * @returns {Object} The data for the node.
-   */
-  get_node_data(node) {
-    const data = {};
-    for (const [field, storage] of Object.entries(this.data)) {
-      if (storage instanceof this.array_type) {
-        data[field] = storage[node];
-      } else {
-        // Handle vector data
-        data[field] = {};
-        for (const [axis, array] of Object.entries(storage)) {
-          data[field][axis] = array[node];
-        }
-      }
-    }
-    return data;
-  }
-
-  /**
-   * Add a child node to a parent node.
-   * @param {number} parent - The index of the parent node to add the child to.
-   * @param {number} child - The index of the child node to add.
-   */
-  add_child(parent, child) {
-    if (parent === -1) return;
-
-    // Set parent reference
-    this.parent[child] = parent;
-
-    // If parent has no children, make this the first child
-    if (this.first_child[parent] === -1) {
-      this.first_child[parent] = child;
-      return;
-    }
-
-    // Otherwise, append to end of sibling list
-    let current = this.first_child[parent];
-    while (this.next_sibling[current] !== -1) {
-      current = this.next_sibling[current];
-    }
-    this.next_sibling[current] = child;
-    this.prev_sibling[child] = current;
-  }
-
-  /**
-   * Remove a node from the tree.
-   * @param {number} node - The index of the node to remove.
-   */
-  remove_node(node) {
-    if (node === -1) return;
-
-    // Handle parent's first child reference
-    const parent = this.parent[node];
-    if (parent !== -1 && this.first_child[parent] === node) {
-      this.first_child[parent] = this.next_sibling[node];
-    }
-
-    // Handle sibling links
-    const prev = this.prev_sibling[node];
-    const next = this.next_sibling[node];
-
-    if (prev !== -1) this.next_sibling[prev] = next;
-    if (next !== -1) this.prev_sibling[next] = prev;
-
-    // Remove all children recursively
-    let child = this.first_child[node];
-    while (child !== -1) {
-      const next_child = this.next_sibling[child];
-      this.remove_node(child);
-      child = next_child;
-    }
-
-    this.free_node(node);
-  }
-
-  /**
-   * Get the children of a node.
-   * @param {number} node - The index of the node to get the children of.
-   * @returns {number[]} The indices of the children nodes.
-   */
-  get_children(node) {
-    const children = [];
-    let child = this.first_child[node];
-    while (child !== -1) {
-      children.push(child);
-      child = this.next_sibling[child];
-    }
-    return children;
-  }
-
-  /**
-   * Get the parent of a node.
-   * @param {number} node - The index of the node to get the parent of.
-   * @returns {number} The index of the parent node.
-   */
-  get_parent(node) {
-    return this.parent[node];
-  }
-
-  /**
-   * Get the ancestors of a node.
-   * @param {number} node - The index of the node to get the ancestors of.
-   * @returns {number[]} The indices of the ancestor nodes.
-   */
-  get_ancestors(node) {
-    const ancestors = [];
-    let current = this.parent[node];
-    while (current !== -1) {
-      ancestors.push(current);
-      current = this.parent[current];
-    }
-    return ancestors;
-  }
-
-  /**
-   * Get the siblings of a node.
-   * @param {number} node - The index of the node to get the siblings of.
-   * @returns {number[]} The indices of the sibling nodes.
-   */
-  get_siblings(node) {
-    const siblings = [];
-    const parent = this.parent[node];
-    if (parent === -1) return siblings;
-
-    let sibling = this.first_child[parent];
-    while (sibling !== -1) {
-      if (sibling !== node) {
-        siblings.push(sibling);
-      }
-      sibling = this.next_sibling[sibling];
-    }
-    return siblings;
-  }
-}
-
-/**
  * A fixed-size stack implementation using TypedArrays.
  */
 export class TypedStack {
@@ -884,7 +651,7 @@ export class TypedStack {
 
   /**
    * Create a new TypedStack with the specified capacity and array type.
-   * @param {number} capacity - The maximum capacity of the stack.
+   * @param {number} capacity - The initial capacity of the stack.
    * @param {TypedArrayConstructor} array_type - The type of TypedArray to use (e.g. Int32Array).
    */
   constructor(capacity, array_type = Int32Array) {
@@ -986,187 +753,6 @@ export class TypedStack {
 }
 
 /**
- * A typed free list implementation for efficient memory reuse.
- * Manages a pool of typed array elements with O(1) allocation and deallocation.
- */
-export class TypedFreeList {
-  #buffer;
-  #free_indices;
-  #free_count;
-  #size;
-  #default_value;
-
-  /**
-   * Create a new TypedFreeList with the specified initial capacity and array type.
-   * @param {number} initial_capacity - The initial capacity of the free list.
-   * @param {TypedArrayConstructor} array_type - The type of TypedArray to use (e.g. Float32Array).
-   */
-  constructor(initial_capacity = 16, default_value = 0, array_type = Float32Array) {
-    console.assert(Number.isInteger(initial_capacity) && initial_capacity > 0);
-    this.#buffer = new array_type(initial_capacity);
-    this.#free_indices = new Uint32Array(initial_capacity);
-    this.#default_value = default_value;
-    
-    // Initialize buffer with default values
-    this.#buffer.fill(default_value);
-    
-    // Initialize free list with all indices
-    for (let i = 0; i < initial_capacity; i++) {
-        this.#free_indices[i] = i;
-    }
-    
-    this.#free_count = initial_capacity;
-    this.#size = 0;
-  }
-
-  /**
-   * Allocate an index from the free list.
-   * @returns {number} The allocated index, or -1 if the list is full and couldn't grow.
-   */
-  allocate() {
-    if (this.#free_count === 0) {
-        // Grow the buffer when out of free indices
-        const old_capacity = this.#buffer.length;
-        const new_capacity = old_capacity * 2;
-        
-        // Grow the data buffer
-        const new_buffer = new this.#buffer.constructor(new_capacity);
-        new_buffer.set(this.#buffer);
-        // Fill new elements with default value
-        new_buffer.fill(this.#default_value, old_capacity);
-        this.#buffer = new_buffer;
-        
-        // Grow the free indices list
-        const new_free_indices = new Uint32Array(new_capacity);
-        new_free_indices.set(this.#free_indices);
-        
-        // Add new indices to free list
-        for (let i = 0; i < old_capacity; i++) {
-            new_free_indices[this.#free_count + i] = old_capacity + i;
-        }
-        
-        this.#free_indices = new_free_indices;
-        this.#free_count += old_capacity;
-    }
-    
-    const index = this.#free_indices[--this.#free_count];
-    this.#size++;
-    return index;
-  }
-
-  resize(new_capacity) {
-    if (new_capacity <= this.#buffer.length) return;
-
-    // Grow the buffer when out of free indices
-    const old_capacity = this.#buffer.length;
-      
-    // Grow the data buffer
-    const new_buffer = new this.#buffer.constructor(new_capacity);
-    new_buffer.set(this.#buffer);
-    // Fill new elements with default value
-    new_buffer.fill(this.#default_value, old_capacity);
-    this.#buffer = new_buffer;
-      
-    // Grow the free indices list
-    const new_free_indices = new Uint32Array(new_capacity);
-    new_free_indices.set(this.#free_indices);
-      
-    // Add new indices to free list
-    for (let i = 0; i < new_capacity - old_capacity; i++) {
-        new_free_indices[this.#free_count + i] = old_capacity + i;
-    }
-      
-    this.#free_indices = new_free_indices;
-    this.#free_count += (new_capacity - old_capacity);
-  }
-
-  /**
-   * Free an index, returning it to the free list.
-   * @param {number} index - The index to free.
-   */
-  free(index) {
-    console.assert(index >= 0 && index < this.#buffer.length, "Index out of bounds");
-    
-    // Optionally: check if this index is already in the free list
-    // This is more expensive but prevents double-freeing
-    // for (let i = 0; i < this.#free_count; i++) {
-    //     if (this.#free_indices[i] === index) {
-    //         console.warn("Attempted to free an already freed index:", index);
-    //         return;
-    //     }
-    // }
-    
-    this.#free_indices[this.#free_count++] = index;
-    this.#size--;
-  }
-
-  /**
-   * Get the value at the specified index.
-   * @param {number} index - The index to access.
-   * @returns {number} The value at the index.
-   */
-  get(index) {
-    console.assert(index >= 0 && index < this.#buffer.length, "Index out of bounds");
-    return this.#buffer[index];
-  }
-
-  /**
-   * Set the value at the specified index.
-   * @param {number} index - The index to set.
-   * @param {number} value - The value to set.
-   */
-  set(index, value) {
-    console.assert(index >= 0 && index < this.#buffer.length, "Index out of bounds");
-    this.#buffer[index] = value;
-  }
-
-  /**
-   * Get the number of free indices.
-   * @returns {number} The number of free indices.
-   */
-  get free_count() {
-    return this.#free_count;
-  }
-
-  /**
-   * Get the current number of allocated elements.
-   * @returns {number} The current size.
-   */
-  get size() {
-    return this.#size;
-  }
-
-  /**
-   * Get the maximum capacity of the free list.
-   * @returns {number} The maximum capacity.
-   */
-  get capacity() {
-    return this.#buffer.length;
-  }
-
-  /**
-   * Get the underlying buffer.
-   * @returns {TypedArray} The underlying buffer.
-   */
-  get buffer() {
-    return this.#buffer;
-  }
-
-  /**
-   * Reset the free list, freeing all allocated indices.
-   */
-  clear() {
-    // Reset free list with all indices
-    for (let i = 0; i < this.#buffer.length; i++) {
-      this.#free_indices[i] = i;
-    }
-    this.#free_count = this.#buffer.length;
-    this.#size = 0;
-  }
-}
-
-
-/**
  * A resizable typed vector implementation using TypedArrays for contiguous storage.
  */
 export class TypedVector {
@@ -1189,7 +775,7 @@ export class TypedVector {
     this.#uniqueness_set = new Set();
     this.#array_type = array_type;
     for (let i = 0; i < initial_capacity; i++) {
-      this.#buffer[i] = default_value;
+      this.#buffer[i] = array_type === BigInt64Array ? BigInt(default_value) : default_value;
     }
   }
 
@@ -1654,6 +1240,7 @@ export class TypedQueue {
 }
 
 
+
 export class SquareAdjacencyMatrix {
   /**
    * @param {number} size - The dimension of the matrix (size x size).
@@ -1761,5 +1348,134 @@ export class SquareAdjacencyMatrix {
    */
   _validate_indices(i, j) {
     console.assert(i >= 0 && i < this.size && j >= 0 && j < this.size, `Index i out of range [0, ${this.size - 1}], index j out of range [0, ${this.size - 1}]`);
+  }
+}
+
+/**
+ * A 2D frame array for numbers, using a flat TypedArray and a bit matrix for allocation tracking.
+ * Allows resetting all allocations each frame.
+ */
+export class Typed2DFrameArray {
+  #x_capacity = 0;
+  #y_capacity = 0;
+  #size = 0;
+  #array_type = null;
+  #buffer = null;
+  #bit_matrix = null;
+
+  /**
+   * @param {number} initial_x_capacity - Initial X dimension
+   * @param {number} initial_y_capacity - Initial Y dimension
+   * @param {TypedArrayConstructor} array_type - The type of TypedArray to use (e.g. Float32Array)
+   */
+  constructor(initial_x_capacity = 16, initial_y_capacity = 4, array_type = Float32Array) {
+    this.#x_capacity = initial_x_capacity;
+    this.#y_capacity = initial_y_capacity;
+    this.#size = 0;
+    this.#array_type = array_type;
+    this.#buffer = new array_type(this.#x_capacity * this.#y_capacity);
+    this.#bit_matrix = new Uint8Array(this.#x_capacity * this.#y_capacity);
+  }
+
+  _resize(new_x_capacity, new_y_capacity) {
+    const old_x_capacity = this.#x_capacity;
+    const old_y_capacity = this.#y_capacity;
+    const old_buffer = this.#buffer;
+    const old_bit_matrix = this.#bit_matrix;
+
+    this.#x_capacity = new_x_capacity;
+    this.#y_capacity = new_y_capacity;
+    this.#buffer = new this.#array_type(this.#x_capacity * this.#y_capacity);
+    this.#bit_matrix = new Uint8Array(this.#x_capacity * this.#y_capacity);
+
+    // Copy old data
+    for (let x = 0; x < old_x_capacity; x++) {
+      for (let y = 0; y < old_y_capacity; y++) {
+        const old_idx = x * old_y_capacity + y;
+        const new_idx = x * this.#y_capacity + y;
+        this.#buffer[new_idx] = old_buffer[old_idx];
+        this.#bit_matrix[new_idx] = old_bit_matrix[old_idx];
+      }
+    }
+  }
+
+  set(x, y, value = 0) {
+    let resize_needed = false;
+    let new_x_capacity = this.#x_capacity;
+    let new_y_capacity = this.#y_capacity;
+    if (x >= this.#x_capacity) {
+      new_x_capacity = Math.max(this.#x_capacity * 2, x + 1);
+      resize_needed = true;
+    }
+    if (y >= this.#y_capacity) {
+      new_y_capacity = Math.max(this.#y_capacity * 2, y + 1);
+      resize_needed = true;
+    }
+    if (resize_needed) {
+      this._resize(new_x_capacity, new_y_capacity);
+    }
+    const idx = x * this.#y_capacity + y;
+    if (!this.#bit_matrix[idx]) {
+      this.#size++;
+    }
+    this.#bit_matrix[idx] = 1;
+    this.#buffer[idx] = value;
+    return idx;
+  }
+
+  get(x, y) {
+    if (x < 0 || x >= this.#x_capacity || y < 0 || y >= this.#y_capacity) {
+      return undefined;
+    }
+    const idx = x * this.#y_capacity + y;
+    return this.#bit_matrix[idx] ? this.#buffer[idx] : undefined;
+  }
+
+  remove(x, y) {
+    if (x < 0 || x >= this.#x_capacity || y < 0 || y >= this.#y_capacity) {
+      return;
+    }
+    const idx = x * this.#y_capacity + y;
+    if (this.#bit_matrix[idx]) {
+      this.#bit_matrix[idx] = 0;
+      this.#buffer[idx] = 0;
+      this.#size--;
+    }
+  }
+
+  /**
+   * Resets all allocations for the frame, but does not reduce capacity or reinitialize the buffer.
+   */
+  reset() {
+    this.#bit_matrix.fill(0);
+    this.#size = 0;
+    this.#buffer.fill(0);
+  }
+
+  get length() {
+    return this.#size;
+  }
+
+  get x_capacity() {
+    return this.#x_capacity;
+  }
+
+  get y_capacity() {
+    return this.#y_capacity;
+  }
+
+  get data() {
+    return this.#buffer;
+  }
+
+  *allocated_entries() {
+    for (let x = 0; x < this.#x_capacity; x++) {
+      for (let y = 0; y < this.#y_capacity; y++) {
+        const idx = x * this.#y_capacity + y;
+        if (this.#bit_matrix[idx]) {
+          yield { x, y, value: this.#buffer[idx] };
+        }
+      }
+    }
   }
 }

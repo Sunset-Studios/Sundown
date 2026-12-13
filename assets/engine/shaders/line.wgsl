@@ -6,39 +6,37 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    @builtin(position) position: vec4<precision_float>,
-    @location(0) color: vec4<precision_float>,
-    @location(1) uv: vec2<precision_float>,
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
 };
 
 struct FragmentOutput {
-    @location(0) color: vec4<precision_float>,
-    @location(1) emissive: vec4<precision_float>,
-    @location(2) smra: vec4<precision_float>,
+    @location(0) color: vec4<f32>,
+    @location(1) motion_emissive: vec4<f32>,
+    @location(2) smra: vec4<f32>,
     @location(3) position: vec4<f32>,
-    @location(4) normal: vec4<precision_float>,
+    @location(4) normal: vec4<f32>,
 }
 
-struct TransformData {
-    transform: mat4x4f,
-};
-
 struct LineData {
-    color_and_width: vec4f,
+    color_and_width: vec4<f32>,
+    transform: mat4x4<f32>,
 };
 
-@group(1) @binding(0) var<storage, read> transform_data: array<TransformData>;
-@group(1) @binding(1) var<storage, read> line_data: array<LineData>;
+@group(1) @binding(0) var<storage, read> line_data: array<LineData>;
 
 @vertex
 fn vs(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
 
-    let vertex = vertex_buffer[input.vertex_index];
-    let color_and_width = line_data[input.instance_index].color_and_width;
-    let model_transform = transform_data[input.instance_index].transform;
+    let vertex = decode_vertex(vertex_buffer[input.vertex_index]);
+    let line_datum = line_data[input.instance_index];
+    let color_and_width = line_datum.color_and_width;
+    let model_transform = line_datum.transform;
 
-    let model_view_transform = view_buffer[0].view_matrix * model_transform;
+    let view_index = u32(frame_info.view_index);
+    let model_view_transform = view_buffer[view_index].view_matrix * model_transform;
     
     // Calculate line direction in view space
     let view_start = (model_view_transform * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xyz;
@@ -67,12 +65,12 @@ fn vs(input: VertexInput) -> VertexOutput {
     
     // Final position in view space
     let final_view_pos = pos_along_line + offset;
-    
+
     // Convert directly to clip space from view space
-    output.position = view_buffer[0].projection_matrix * vec4<f32>(final_view_pos, 1.0);
+    output.position = view_buffer[view_index].projection_matrix * vec4<f32>(final_view_pos, 1.0);
     
     // Pass color and UV to fragment shader
-    output.color = vec4<f32>(color_and_width.x, color_and_width.y, color_and_width.z, 1.0);
+    output.color = vec4<f32>(line_datum.color_and_width.x, line_datum.color_and_width.y, line_datum.color_and_width.z, 1.0);
     output.uv = uv;
     
     return output;
@@ -92,9 +90,9 @@ fn fs(input: VertexOutput) -> FragmentOutput {
 
     output.color = input.color;
     output.position = input.position;
-    output.emissive = vec4f(2.0, 0.0, 0.0, 0.0);
-    //output.smra = vec4f(0.0, 0.0, 0.0, 0.0);
-    output.normal = vec4f(0.0, 0.0, 0.0, 0.0);
+    output.motion_emissive.a = 2.0;
+    //output.smra = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    output.normal = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     
     return output;
 } 

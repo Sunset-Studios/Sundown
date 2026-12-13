@@ -1,8 +1,11 @@
 import { Renderer } from "./renderer.js";
-import { EntityManager } from "../core/ecs/entity.js";
 import { ResourceCache } from "./resource_cache.js";
-import { WgslReflect, ResourceType } from "wgsl_reflect/wgsl_reflect.node.js";
-import { read_file } from "../utility/file_system.js";
+import { ShaderArchive } from "./shader_archive.js";
+import {
+  ShaderPrecisionProfile,
+  canonicalize_shader_defines,
+  create_shader_variant_key,
+} from "./shader_archive_common.js";
 import { ShaderResourceType } from "./renderer_types.js";
 import { CacheTypes } from "./renderer_types.js";
 import {
@@ -15,19 +18,14 @@ import {
   rgba8uint_format,
   rgba8sint_format,
   rg32float_format,
+  rg16float_format,
   r32uint_format,
   r32sint_format,
   r16uint_format,
   r16sint_format,
 } from "../utility/config_permutations.js";
-import { log, warn, error } from "../utility/logging.js";
-
-const include_string = "#include";
-const if_string = "#if";
-const else_string = "#else";
-const endif_string = "#endif";
-const precision_float_string = "precision_float";
-const has_precision_float_string = "HAS_PRECISION_FLOAT";
+import { error, warn } from "../utility/logging.js";
+import { observe_shader_compilation } from "../core/diagnostics.js";
 
 const f16_type_string = "f16";
 const f32_type_string = "f32";
@@ -52,179 +50,95 @@ const vec4_snorm_type_string = "vec4snorm";
 const vec4_u8_type_string = "vec4u8";
 const vec4_i8_type_string = "vec4i8";
 
-const include_regex = /^#include\s+"(\S+)".*$/m;
-const defines_regex = /#define\s+(\S+)(?:\s+(\S*))?$/gm;
-const conditional_defines_regex = /#(if|ifndef)\s+(\S+)(?:\s+(\S+))?$/gm;
-const precision_float_regex = /precision_float/g;
-
 export class Shader {
-  static shader_paths = ["engine/shaders"];
-
   module = null;
   code = null;
   file_path = "";
   defines = {};
   reflection = null;
-
-  static register_shader_path(path) {
-    Shader.shader_paths.push(path);
-  }
+  precision_profile = ShaderPrecisionProfile.F32;
 
   initialize(file_path, defines = {}) {
     const renderer = Renderer.get();
+    const canonical_defines = canonicalize_shader_defines(defines);
+    const precision_profile = renderer.has_f16
+      ? ShaderPrecisionProfile.F16
+      : ShaderPrecisionProfile.F32;
+    const variant_key = create_shader_variant_key(file_path, canonical_defines, precision_profile);
 
-    let asset = this._load_shader_text(file_path, defines);
-    if (!asset) {
-      return;
+    if (!ShaderArchive.is_loaded()) {
+      throw new Error(
+        `Shader archives were not loaded before creating '${variant_key}'. Renderer setup must await the cooked shader archives before shader creation begins.`
+      );
     }
+
+    const variant = ShaderArchive.require_variant(variant_key);
 
     try {
-      this.code = asset;
+      this.code = variant.code;
       this.module = renderer.device.createShaderModule({
-        label: file_path,
-        code: asset,
+        label: variant_key,
+        code: variant.code,
       });
-      this.file_path = file_path;
-      this.reflection = this.reflect();
+      this.file_path = variant.path;
+      this.defines = canonical_defines;
+      this.precision_profile = precision_profile;
+      this.reflection = variant.reflection;
+
+      observe_shader_compilation(this.module, variant.path, variant_key);
     } catch (err) {
-      error(`WebGPU shader error: could not create shader module at ${file_path}`, err);
+      warn(this.code);
+      error(`WebGPU shader error: could not create shader module at ${variant_key}`, err);
+      throw err;
     }
   }
 
-  reflect() {
-    const reflect = new WgslReflect(this.code);
-    return reflect;
-  }
+  static create(file_path, defines = null, force_recreate = false) {
+    const renderer = Renderer.get();
+    const canonical_defines = canonicalize_shader_defines(defines ?? {});
+    const precision_profile = renderer.has_f16
+      ? ShaderPrecisionProfile.F16
+      : ShaderPrecisionProfile.F32;
+    const shader_id = create_shader_variant_key(file_path, canonical_defines, precision_profile);
+    let shader = ResourceCache.get().fetch(CacheTypes.SHADER, shader_id);
 
-  _load_shader_text(file_path, defines = {}, load_recursion_step = 0) {
-    let asset = null;
-    for (const path of Shader.shader_paths) {
-      const full_path = `${path}/${file_path}`;
-      asset = read_file(full_path);
-      if (asset) {
-        break;
-      }
+    if (shader && force_recreate) {
+      shader = null;
     }
 
-    if (!asset) {
-      error(`WebGPU shader error: could not find shader at ${file_path}`);
-      return null;
-    }
-
-    asset = this._parse_shader_includes(asset, defines, load_recursion_step);
-
-    if (load_recursion_step === 0) {
-      const { defines_map, stripped_code } = this._build_defines_map_and_strip(asset, defines);
-      asset = stripped_code;
-      this.defines = defines_map;
-      asset = this._parse_conditional_defines_and_types(asset);
-    }
-
-    return asset;
-  }
-
-  _parse_shader_includes(code, defines = {}, load_recursion_step = 0) {
-    let include_positions = [];
-
-    let pos = code.indexOf(include_string, 0);
-    while (pos !== -1) {
-      include_positions.push(pos);
-      pos = code.indexOf(include_string, pos + 1);
-    }
-
-    for (let i = include_positions.length - 1; i >= 0; --i) {
-      const start = include_positions[i];
-      const end = code.indexOf("\n", start);
-      const include_line = code.substring(start, end);
-      const match = include_line.match(include_regex);
-      if (match) {
-        const include_contents = this._load_shader_text(match[1], defines, load_recursion_step + 1);
-        code = code.slice(0, start) + include_contents + code.slice(end);
-      }
-    }
-
-    return code;
-  }
-
-  _build_defines_map_and_strip(code, defines) {
-    const defines_map = Object.assign({}, defines);
-    const stripped_code = code.replace(defines_regex, (match, key, value) => {
-      defines_map[key] = value || true;
-      return "";
-    });
-    defines_map[precision_float_string] = Renderer.get().has_f16
-      ? f16_type_string
-      : f32_type_string;
-    defines_map[has_precision_float_string] = Renderer.get().has_f16;
-    return { defines_map, stripped_code };
-  }
-
-  _parse_conditional_defines_and_types(code) {
-    let result = "";
-    let last_index = 0;
-    let match;
-
-    while ((match = conditional_defines_regex.exec(code)) !== null) {
-      const [full_match, directive, condition, value] = match;
-      const start_index = match.index;
-      const end_index = code.indexOf(endif_string, start_index);
-
-      if (end_index === -1) {
-        warn(`Unmatched #${directive} at position ${start_index}`);
-        continue;
-      }
-
-      result += code.slice(last_index, start_index);
-
-      const should_include =
-        directive === "if" ? this.defines[condition] === (value || true) : !this.defines[condition];
-
-      const else_index = code.indexOf(else_string, start_index);
-
-      if (else_index !== -1 && else_index < end_index) {
-        if (should_include) {
-          result += code.slice(start_index + full_match.length, else_index).trim();
-        } else {
-          result += code.slice(else_index + else_string.length, end_index).trim();
-        }
-      } else {
-        if (should_include) {
-          const block_content = code.slice(start_index + full_match.length, end_index).trim();
-          result += block_content;
-        }
-      }
-
-      last_index = end_index + endif_string.length;
-    }
-
-    result += code.slice(last_index);
-
-    result = result.replace(precision_float_regex, this.defines[precision_float_string]);
-
-    return result.trim();
-  }
-
-  static create(file_path, defines = {}) {
-    let shader = ResourceCache.get().fetch(CacheTypes.SHADER, file_path);
     if (!shader) {
       shader = new Shader();
-      shader.initialize(file_path, defines);
-      ResourceCache.get().store(CacheTypes.SHADER, file_path, shader);
+      shader.initialize(file_path, canonical_defines);
+      ResourceCache.get().store(CacheTypes.SHADER, shader_id, shader);
     }
-    return shader;
+
+    return shader_id;
+  }
+
+  static register_optional_shader_path(shader_path) {
+    if (Array.isArray(shader_path)) {
+      return shader_path.map((path) => this.register_optional_shader_path(path));
+    }
+
+    return ShaderArchive.register_manifest_path(shader_path, { optional: true });
   }
 
   static resource_type_from_reflection_type(type) {
     switch (type) {
-      case ResourceType.Texture:
+      case ShaderResourceType.Texture:
+      case "texture":
         return ShaderResourceType.Texture;
-      case ResourceType.Sampler:
+      case ShaderResourceType.Sampler:
+      case "sampler":
         return ShaderResourceType.Sampler;
-      case ResourceType.Storage:
+      case ShaderResourceType.Storage:
+      case "storage":
         return ShaderResourceType.Storage;
-      case ResourceType.Uniform:
+      case ShaderResourceType.Uniform:
+      case "uniform":
         return ShaderResourceType.Uniform;
-      case ResourceType.StorageTexture:
+      case ShaderResourceType.StorageTexture:
+      case "storageTexture":
         return ShaderResourceType.StorageTexture;
       default:
         throw new Error(`Unknown binding type: ${type}`);

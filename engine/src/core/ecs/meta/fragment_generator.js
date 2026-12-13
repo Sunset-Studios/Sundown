@@ -6,6 +6,7 @@ export class FragmentGenerator {
       name,
       imports = {},
       constants = {},
+      members = {},
       fields = {},
       gpu_buffers = null,
       custom_methods = {},
@@ -39,6 +40,14 @@ export class FragmentGenerator {
       .map(([name, path]) => `import { ${name} } from "${path}";`)
       .join("\n");
 
+    const members_definition = `
+      ${Object.entries(members)
+        .map(([key, member]) => {
+          return `static ${key} = ${member};`;
+        })
+        .join("\n        ")}
+    `;
+
     const fields_definition = `{
         ${Object.entries(fields)
           .map(([key, field]) => {
@@ -53,9 +62,11 @@ export class FragmentGenerator {
             const dv = field.default !== undefined ? field.default : field.type?.default;
             const def_lit = typeof dv === "bigint" ? `${dv}n` : JSON.stringify(dv);
             const gpu_buffer_flag = !!field.gpu;
-            const is_container_flag = !!field.is_container;
             const usage = field.usage || BufferType.STORAGE_SRC;
             const cpu_readback_flag = !!field.cpu_readback;
+            const buffer_multiplier_lit = JSON.stringify(
+              field.buffer_multiplier !== undefined ? field.buffer_multiplier : 1
+            );
 
             const getter = field.getter
               ? `, getter(typed_array, element_offset) { ${field.getter} }`
@@ -70,9 +81,9 @@ export class FragmentGenerator {
               default: ${def_lit},
               gpu_buffer: ${gpu_buffer_flag},
               buffer_name: "${key}",
-              is_container: ${is_container_flag},
               usage: ${usage}${getter}${setter},
-              cpu_readback: ${cpu_readback_flag}
+              cpu_readback: ${cpu_readback_flag},
+              buffer_multiplier: ${buffer_multiplier_lit}
             }`;
           })
           .join(",\n        ")}
@@ -124,17 +135,21 @@ export class FragmentGenerator {
           } else if (buffer_config.gpu_data) {
             // Capture gpu_data if user provided a function/string
             gpu_data_snippet = `, ${buffer_config.gpu_data.toString()}`;
+          } else if (buffer_config.global_data) {
+            gpu_data_snippet = `, ${buffer_config.global_data.toString()}`;
           }
 
           if (!fields_array_snippet && !gpu_data_snippet) {
             console.warn(
-              `FragmentGenerator: No valid fields or gpu_data found for gpu_buffer '${buffer_key}' in fragment '${name}'. Skipping.`
+              `FragmentGenerator: No valid fields, gpu_data, or global_data found for gpu_buffer '${buffer_key}' in fragment '${name}'. Skipping.`
             );
             return null;
           }
 
-          if (buffer_stride === 0) {
-            buffer_stride = buffer_config.stride || 1;
+          if (buffer_config.stride) {
+            buffer_stride = buffer_config.stride;
+          } else if (buffer_stride === 0) {
+            buffer_stride = 1;
           }
 
           const escaped_buffer_key = JSON.stringify(buffer_key);
@@ -171,6 +186,7 @@ export class ${fragment_name} extends Fragment {
   static fields = ${fields_definition};
   static buffer_data = new Map(); // key → { buffer: FragmentGpuBuffer, stride: number }
 
+  ${members_definition}
   ${gpu_buffers_definition}
 
   static get view_allocator() {

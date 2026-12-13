@@ -1,85 +1,142 @@
 # Sundown Engine 🕹️
 
-An extendible WebGPU game and simulation engine for fun, games and research.
+An extensible WebGPU game and simulation engine for fun, games, and research.
 
-![Sundown Demo](./sundown_demo.gif)
+## Quick start
 
-Some of the current (code) features include:
+Install a current LTS release of [Node.js](https://nodejs.org/) with npm and use a
+machine with hardware WebGPU support. Run all commands from the repository root.
 
-* ⚡ WebGPU renderable abstractions
-* ⚡ Flexible render graph for crafting render and compute pipelines
-* ⚡ Simple, expressive material system for crafting custom shaders and materials
-* ⚡ Gameplay simulation layer system for adding layered, modular functionality
-* ⚡ ECS system for more efficient processing, using a fragment framework and TypedArrays where possible
-* ⚡ Simple, context-based input system, allowing you to set up different input schemes and contexts
-* ⚡ Built-in PBR shaders
-* ⚡ Entity-first instancing
-* ⚡ Auto instancing and draw batching of meshes using a specialized mesh task queue
-* ⚡ Compute task queue for easily submitting compute shader work
-* ⚡ MSDF text rendering
-* ⚡ Configurable post-process stack
-* ⚡ Immediate mode screen-space UI
-* ⚡ Dynamic AABB tree acceleration structure and ray casting
-* ⚡ Helpers for loading GTLFs, tracking performance scopes, named IDs, running frames and more.
-
-Sundown also includes a simple but capable ML framework for running real-time AI experiments:
-* ⚡ Simple gradient tape for backprop based learning
-* ⚡ High-level, layer-based DAG subnet API for composing models from smaller subnetworks
-* ⚡ Expanding library of activation functions, loss functions, optimizers and configurable layers
-* ⚡ MasterMind class for orchestrating weight sharing, adaptation and real-time retraining of multiple models
-
-### Installation
-
-
-Make sure you have the latest version of [NodeJS](https://nodejs.org/en) installed. Clone this repository and make sure to `npm install` to get all the package dependencies.
-
-
-```bash
-> git clone git@github.com:Sunset-Studio/Sundown.git
-> cd Sundown
-> npm install
+```sh
+git clone https://github.com/Sunset-Studio/Sundown.git
+cd Sundown
+npm install
 ```
 
-### Running
+### Start your own application
 
-
-With the project cloned and all package dependencies installed, you're ready to run the project. There is an example **app.js** that is included from the top-level **index.html** file. Feel free to replace this with your own experiments or entry points.
-
-
-To run the development project in a browser, use the npm `dev` command
-```bash
-> npm run dev
+```sh
+npm run app:init -- --name my-game
+npm run dev
 ```
 
+Setup creates `app/app.js`, a lit cube and sky
+in `app/main_scene.js`, a smoke catalog in `app/smoke.config.js`, and an
+`assets/app/` directory for your assets. It switches `index.html` from the sample
+app to your starter and adds `npm run smoke:app`.
+`--name` sets the engine project name (default: `my-app`). Start the name with a lowercase letter and use only lowercase
+letters, digits, and hyphens.
 
-To run the development project in an electron instance, use the npm `devtop` command
-```bash
-> npm run devtop
+Open the local URL printed by `npm run dev` to see the starter. To run it in
+Electron instead, stop the browser dev server and run `npm run devtop`.
+
+```sh
+npm run smoke:app -- --list
+npm run smoke:app
 ```
 
+The first command lists `MainScene`. The second cooks assets, builds the app, and
+runs that scene in Electron. A successful run exits with code `0` and writes
+`diagnostics.json` with `status: "passed"`, ready assets, and at least five
+completed GPU frames. Runtime warnings or errors fail the run. The starter
+supports isolated smoke runs.
 
-### Packaging
+To omit the samples from your fork at setup time, preview with
+`npm run app:init -- --name my-game --remove-example --dry-run`. Running without
+`--dry-run` **deletes `example/` and `assets/example/`, including local changes**,
+and removes the sample test scripts. If you've already initialized your app, don't
+rerun setup; see the [full starter guide](example/README.md#start-your-own-application)
+for customization and manual sample removal.
 
+### Try the sample application
 
-You can package and distribute builds for the web or for desktop with the help of [Electron Forge](https://www.electronforge.io/).
+On a fresh checkout, skip `app:init` and run `npm run dev` for the browser or
+`npm run devtop` for an Electron window. The default entry point is `example/app.js`.
+Press **H** in an interactive sample to hide or show the Scene settings panel.
+To try the tray-first sample, run `npm run devtop -- --tray`, then click the tray
+icon on macOS or Windows, or choose **Open panel** from the tray menu on Linux.
+See the [desktop tray guide](.agents/docs/desktop-tray.md) to ship your own tray app.
 
-
-To package for the web, just run the npm `build` command.
-```bash
-> npm run build
+```sh
+npm run smoke:example -- --list
+npm run smoke:example -- --scene-switching
 ```
 
+The sample suite supports both isolated runs and scene switching in one Electron
+process. See the [sample guide](example/README.md) for sample-specific commands and
+the [smoke testing guide](.agents/docs/smoke.md) for custom catalogs, scene filters,
+and report details.
 
-Then copy the resulting **index.html** file and **assets** and **engine** directories into your site's root.
+## Features
 
+- **WebGPU rendering:** GPU resource abstractions, a render graph for graphics and
+  compute passes, a compute task queue, and a configurable post-processing stack.
+- **GPU-driven geometry:** entity-based instancing and automatic draw batching,
+  meshlet culling, a visibility-buffer deferred renderer, and mesh LOD generation.
+- **Materials and assets:** built-in PBR shaders, custom shader materials,
+  pseudo-bindless texture pools and material tables, glTF scene loading, and KTX2
+  texture cooking and streaming.
+- **Lighting and ray tracing:** Adaptive Sparse Virtual Shadow Maps (AS-VSM),
+  Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
+  baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,
+  dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
+  ray casting. GI is off by default. Set `renderer.gi.enabled=true` to enable
+  the default strategy (`renderer.gi.strategy=rtgi`).
+  RTGI traces alternating checkerboard pixels into world-space Split Radiance
+  Cascades and shades every pixel using geometry-validated lighting history.
+  A recurrent surface cache supplies later bounces.
+  Use the `gi_diffuse` and `gi_surface_cache` debug views to
+  inspect the pixel result and the cache separately.
+- **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
+  archetype/chunk ECS, context-based input, immediate-mode screen-space and
+  world-space UI, and MSDF text.
+- **Developer tools:** starter app scaffolding, GPU timing and memory views, BVH and
+  mesh LOD inspection, and a WGSL formatter.
+- **Smoke testing:** application-owned scene catalogs, isolated Electron runs or
+  optional in-process scene switching, asset and GPU-frame readiness checks, and
+  per-scene runtime diagnostics in `diagnostics.json`.
+- **Desktop:** sandboxed Electron builds with standard windowed and optional
+  tray-first launch modes.
+- **Machine learning experiments:** layer-based subnet graphs with backpropagation,
+  built-in activations and loss functions, the Adam optimizer, and `MasterMind`
+  for coordinating live training and optional weight sharing across models.
 
-To build executable electron packages, use the provided npm `make` command. This will create executable outputs in a top level *executables* directory.
-```bash
-> npm run make
-```
+## Showcase
 
+Three scenes from the [sample application](example/README.md), highlighting
+Sundown's lighting, materials, and GPU-driven rendering.
 
-### Contributing
+**Sponza** · Direct sunlight and indirect lighting across a stone atrium.
 
+![Sponza's stone arches and colorful banners, with sunlight across the atrium floor](docs/images/showcase/sponza.webp)
+
+**Voxel Terrain** · Textured terrain blocks under directional lighting and shadows.
+
+![Stepped voxel terrain surrounding a shaded basin under a clear sky](docs/images/showcase/voxel-terrain.webp)
+
+**Object Painting** · Interactive placement of instanced meshes, with 27,137
+entities in this capture.
+
+![Red, green, and white meshes painted into dense ribbons, with the entity count displayed](docs/images/showcase/object-painting.webp)
+
+## Packaging
+
+| Command | Output |
+| --- | --- |
+| `npm run build` | Web build in `dist/` |
+| `npm run buildtop` | Unpacked Electron app in `executables/` |
+| `npm run make` | Desktop packages in `executables/`: DMG and ZIP on macOS, NSIS installer on Windows, AppImage on Linux |
+
+For web deployment, serve the entire contents of `dist/` over HTTPS and configure
+the cross-origin isolation headers used in [`vite.config.mjs`](vite.config.mjs).
+
+Desktop builds bundle [Electron](https://www.electronjs.org/) and use Chromium's
+WebGPU implementation. Sundown checks required GPU capabilities at
+startup. The desktop renderer is sandboxed with Node integration disabled and uses
+the same WebGPU API as the web build. Build on the target OS for distribution;
+configure electron-builder for Apple code signing and notarization for public
+macOS releases.
+
+## Contributing
 
 Sundown is available for free under the MIT license. You can use and modify the engine for individual or commercial use (a reference or mention is still appreciated!) If you want to contribute features or fixes, please fork this repository and submit PRs. I am a one man team but will check any promising PRs as soon as I can. If you want to become a regular contributor feel free to DM me on [X](https://x.com/SunsetLearn) or shoot me an email at adrians.sanchez@sunsetlearn.com.

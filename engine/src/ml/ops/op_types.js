@@ -56,6 +56,8 @@ export const MLHopType = Object.freeze({
   DISCONNECT_LAYER_FROM_ALL: 12,
   REORDER_LAYER: 13,
   MERGE_MODELS: 14,
+  REMOVE_LAYER: 15,
+  SET_INPUT_CHANNEL_PROVIDER: 16,
 });
 
 // A class that represents a low-level operation and all associated parameters.
@@ -134,3 +136,6 @@ export class MLHop {
   type = MLHopType.NONE;
   result = null;
 }
+
+
+export const op_type_names = new Map(Object.entries(MLOpType).map(([name, value]) => [value, name]));

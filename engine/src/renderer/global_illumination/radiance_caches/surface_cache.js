@@ -1,0 +1,229 @@
+import { SharedFrameInfoBuffer } from "../../../core/shared_data.js";
+import { FragmentGpuBuffer } from "../../../core/ecs/solar/memory.js";
+import { RenderPassFlags } from "../../renderer_types.js";
+import {
+  register_material_buffers,
+  register_scene_lighting_data,
+  register_texture_pools,
+} from "../../render_graph_utils.js";
+
+const CELL_COUNT = 262144;
+const UPDATE_SLICES = 4;
+const CELL_WORDS = 16;
+const RAY_WORDS = 8;
+const WORKGROUP_SIZE = 128;
+export const RTGI_PIXEL_BATCH_SIZE = 524288;
+
+const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
+const shade_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl" } } };
+const prepare_shader = { pipeline_shaders: { compute: { path: "gi/surface_cache_prepare.wgsl" } } };
+const feedback_shader = {
+  pipeline_shaders: { compute: { path: "gi/surface_cache_feedback.wgsl" } },
+};
+const debug_shader = {
+  pipeline_shaders: { compute: { path: "gi/surface_cache_debug.wgsl" } },
+};
+
+/** One wavefront batch, with persistent dispatch and binding descriptors. */
+export class SurfaceCacheTraceBatch {
+  constructor(name, start, cache_mode) {
+    this.data = new Uint32Array(4);
+    this.data[0] = start;
+    this.data[2] = Number(cache_mode);
+    this.uniform_config = {
+      name: `${name}_batch`,
+      size: 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    };
+    this.trace_name = `${name}_trace`;
+    this.shade_name = `${name}_shade`;
+    this.feedback_name = `${name}_feedback`;
+    this.trace_pass = { shader_setup: trace_shader, inputs: Array(14), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(15), outputs: Array(2) };
+    this.feedback_pass = {
+      shader_setup: feedback_shader,
+      inputs: Array(4),
+      outputs: Array(1),
+      b_force_keep_pass: true,
+    };
+    this.prepare_pass = cache_mode
+      ? { shader_setup: prepare_shader, inputs: Array(4), outputs: Array(1) }
+      : null;
+    this.execute = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
+    this.upload = (graph) => graph.get_physical_buffer(this.uniform).write_raw(this.data);
+  }
+
+  set_size(size) {
+    this.data[1] = size;
+    this.workgroups = Math.ceil(size / WORKGROUP_SIZE);
+  }
+
+  add_passes(graph, cache, frame) {
+    this.uniform = graph.create_buffer(this.uniform_config);
+    graph.add_pass(this.uniform_config.name, RenderPassFlags.GraphLocal, {}, this.upload);
+
+    if (this.prepare_pass) {
+      // Stage only cache origins so the BVH traversal stays within WebGPU's
+      // storage-binding limit without an extra full-resolution pixel pass.
+      const prepare = this.prepare_pass.inputs;
+      prepare[0] = cache.params;
+      prepare[1] = this.uniform;
+      prepare[2] = cache.cells;
+      prepare[3] = cache.ray_work;
+      this.prepare_pass.outputs[0] = cache.ray_work;
+      graph.add_pass(
+        "surface_cache_prepare",
+        RenderPassFlags.Compute,
+        this.prepare_pass,
+        this.execute
+      );
+    }
+
+    const trace = this.trace_pass.inputs;
+    trace[0] = cache.params;
+    trace[1] = this.uniform;
+    trace[2] = cache.ray_work;
+    trace[3] = frame.tlas_bounds;
+    trace[4] = frame.tlas_info;
+    trace[5] = frame.blas_nodes;
+    trace[6] = frame.blas_directory;
+    trace[7] = frame.compact_transforms;
+    trace[8] = frame.index_buffer;
+    trace[9] = cache.entity_index_lookup;
+    trace[10] = frame.dense_lights;
+    trace[11] = frame.depth;
+    trace[12] = frame.normal;
+    trace[13] = frame.motion;
+    this.trace_pass.outputs[0] = cache.ray_work;
+    graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
+
+    const shade = this.shade_pass.inputs;
+    shade[0] = cache.params;
+    shade[1] = this.uniform;
+    shade[2] = cache.cells;
+    shade[3] = cache.ray_work;
+    shade[4] = cache.lighting.scene_lighting_buffer;
+    shade[5] = frame.dense_lights;
+    shade[6] = cache.materials.params_gpu_buffer;
+    shade[7] = cache.materials.material_offsets_buffer;
+    shade[8] = cache.materials.material_palette_buffer;
+    shade[9] = frame.compact_transforms;
+    shade[10] = cache.textures.albedo;
+    shade[11] = cache.textures.metallic;
+    shade[12] = cache.textures.emission;
+    shade[13] = cache.lighting.skybox_image;
+    shade[14] = frame.output;
+    this.shade_pass.outputs[0] = cache.ray_work;
+    this.shade_pass.outputs[1] = frame.output;
+    graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
+
+    const feedback = this.feedback_pass.inputs;
+    feedback[0] = cache.params;
+    feedback[1] = this.uniform;
+    feedback[2] = cache.cells;
+    feedback[3] = cache.ray_work;
+    this.feedback_pass.outputs[0] = cache.cells;
+    graph.add_pass(this.feedback_name, RenderPassFlags.Compute, this.feedback_pass, this.execute);
+  }
+}
+
+/** Persistent world-space hash cells; each update slice traces into the previous radiance. */
+export class SurfaceRadianceCache {
+  constructor() {
+    this.params_data = new Uint32Array(8);
+    this.params_floats = new Float32Array(this.params_data.buffer);
+    this.params_data[3] = CELL_COUNT;
+    this.params_floats[4] = 0.5; // World-space cell edge length.
+    this.params_floats[5] = 128; // Maximum GI ray distance.
+    this.params_data[6] = 48; // Frames since the last primary ray reached this chain.
+    this.params_floats[7] = 16; // Capped sample count for the running mean.
+
+    this.params_config = {
+      name: "surface_cache_params",
+      size: this.params_data.length,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    };
+    this.cells_config = {
+      name: "surface_cache_cells",
+      size: CELL_COUNT * CELL_WORDS,
+      usage: GPUBufferUsage.STORAGE,
+      force: true,
+    };
+    this.work_config = { name: "rtgi_ray_work", size: 0, usage: GPUBufferUsage.STORAGE };
+    this.debug_config = {
+      name: "surface_cache_debug_output",
+      format: "rgba16float",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.debug_pass = { shader_setup: debug_shader, inputs: Array(7), outputs: Array(1) };
+    this.dispatch_debug = (graph, frame_data) =>
+      graph
+        .get_physical_pass(frame_data.current_pass)
+        .dispatch(
+          Math.ceil(this.debug_config.width / 8),
+          Math.ceil(this.debug_config.height / 8),
+          1
+        );
+    this.upload = (graph) => graph.get_physical_buffer(this.params).write_raw(this.params_data);
+    this.update_batch = new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
+    this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
+  }
+
+  begin_frame(graph, width, height, pixel_count) {
+    this.params_data[0] = width;
+    this.params_data[1] = height;
+    this.params_data[2] = (SharedFrameInfoBuffer.get_frame_index() % 0x7fffffff) + 1;
+    this.params = graph.create_buffer(this.params_config);
+    this.cells = graph.create_buffer(this.cells_config);
+    this.cells_config.force = false;
+
+    // Reuse one bounded wavefront across all pixel batches and the cache slice.
+    const ray_capacity = Math.max(
+      this.update_batch.data[1],
+      Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
+    );
+    const work_size = ray_capacity * RAY_WORDS;
+    this.work_config.force = work_size > this.work_config.size;
+    this.work_config.size = Math.max(work_size, this.work_config.size);
+    this.ray_work = graph.create_buffer(this.work_config);
+    this.entity_index_lookup = graph.register_buffer(
+      FragmentGpuBuffer.entity_index_map_buffer.buffer.config.name
+    );
+    this.materials = register_material_buffers(graph);
+    this.textures = register_texture_pools(graph);
+    this.lighting = register_scene_lighting_data(graph);
+    graph.add_pass("surface_cache_upload_params", RenderPassFlags.GraphLocal, {}, this.upload);
+  }
+
+  add_passes(graph, frame) {
+    this.update_batch.add_passes(graph, this, frame);
+  }
+
+  invalidate() {
+    this.cells_config.force = true;
+  }
+
+  add_debug_passes(graph, frame, scene_color) {
+    this.debug_config.width = this.params_data[0];
+    this.debug_config.height = this.params_data[1];
+    this.debug_config.force = frame.force_recreate;
+    const output = graph.create_image(this.debug_config);
+    const inputs = this.debug_pass.inputs;
+    inputs[0] = this.params;
+    inputs[1] = this.cells;
+    inputs[2] = frame.depth;
+    inputs[3] = frame.normal;
+    inputs[4] = frame.motion;
+    inputs[5] = scene_color;
+    inputs[6] = output;
+    this.debug_pass.outputs[0] = output;
+    graph.add_pass(
+      "surface_cache_debug",
+      RenderPassFlags.Compute,
+      this.debug_pass,
+      this.dispatch_debug
+    );
+    return output;
+  }
+}

@@ -2,6 +2,7 @@ import { Fragment } from "../fragment.js";
 import { SolarFragmentView } from "../solar/view.js";
 import { RingBufferAllocator } from "../../../memory/allocator.js";
 import { Name } from "../../../utility/names.js";
+import { RenderTaskQueue } from "../../../renderer/task_queues/render_task_queue.js";
 
 /**
  * The StaticMesh fragment class.
@@ -17,12 +18,16 @@ export class StaticMeshFragment extends Fragment {
       default: 0n,
       gpu_buffer: false,
       buffer_name: "mesh",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
+      setter(value, typed_array, element_offset) {
+        typed_array[element_offset] = BigInt(value);
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      },
       cpu_readback: false,
+      buffer_multiplier: 1,
     },
     material_slots: {
       ctor: BigInt64Array,
@@ -30,12 +35,44 @@ export class StaticMeshFragment extends Fragment {
       default: 0n,
       gpu_buffer: false,
       buffer_name: "material_slots",
-      is_container: false,
       usage:
         GPUBufferUsage.STORAGE |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
+      setter(value, typed_array, element_offset) {
+        typed_array[element_offset] = BigInt(value);
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      },
       cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    mesh_asset_id: {
+      ctor: Uint32Array,
+      elements: 1,
+      default: 4294967295,
+      gpu_buffer: true,
+      buffer_name: "mesh_asset_id",
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      setter(value, typed_array, element_offset) {
+        typed_array[element_offset] = value;
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      },
+      cpu_readback: false,
+      buffer_multiplier: 1,
+    },
+    material_table_offset: {
+      ctor: Uint32Array,
+      elements: 1,
+      default: 0,
+      gpu_buffer: true,
+      buffer_name: "material_table_offset",
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      setter(value, typed_array, element_offset) {
+        typed_array[element_offset] = value;
+        RenderTaskQueue.mark_meshes_dirty(true, this.entity);
+      },
+      cpu_readback: false,
+      buffer_multiplier: 1,
     },
   };
   static buffer_data = new Map(); // key → { buffer: FragmentGpuBuffer, stride: number }

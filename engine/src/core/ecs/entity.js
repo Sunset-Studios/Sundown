@@ -3,7 +3,7 @@ import { Chunk } from "./solar/chunk.js";
 import { FragmentGpuBuffer } from "./solar/memory.js";
 import { SceneGraph } from "../scene_graph.js";
 import { EntityFlags } from "../minimal.js";
-import { warn, error } from "../../utility/logging.js";
+import { error } from "../../utility/logging.js";
 
 const entity_image_buffer_name = "entity_image_buffer";
 
@@ -17,6 +17,7 @@ export class EntityManager {
   static fragment_types = new Set();
   static pending_entity_deletes = [];
   static on_delete_listeners = [];
+  static on_flags_changed_listeners = [];
 
   /**
    * Initializes the entity compaction index map.
@@ -57,7 +58,7 @@ export class EntityManager {
 
   /**
    * Deletes an entity.
-   * @param {number} entity - The entity to delete.
+   * @param {EntityHandle} entity - The entity to delete.
    */
   static delete_entity(entity) {
     if (!this.entity_fragments.has(entity)) {
@@ -75,7 +76,7 @@ export class EntityManager {
 
   /**
    * Checks if an entity exists.
-   * @param {number} entity - The entity to check.
+   * @param {EntityHandle} entity - The entity to check.
    * @returns {boolean} True if the entity exists, false otherwise.
    */
   static entity_exists(entity) {
@@ -86,7 +87,7 @@ export class EntityManager {
    * Retrieves the entity ID for a given chunk and slot.
    * @param {Chunk} chunk - The chunk containing the entity.
    * @param {number} slot - The slot index in the chunk.
-   * @returns {number} The entity ID.
+   * @returns {EntityHandle} The entity handle.
    */
   static get_entity_for(chunk, slot) {
     return this.sector.get_entity_for(chunk, slot);
@@ -102,6 +103,15 @@ export class EntityManager {
   }
 
   /**
+   * Retrieves the entity handle for a row index, such as one returned by GPU picking buffers.
+   * @param {number} row - The ECS row index
+   * @returns {EntityHandle} The entity handle
+   */
+  static get_entity_from_row(row) {
+    return this.sector.get_entity_from_row(row);
+  }
+
+  /**
    * Retrieves the chunk and slot for a given entity ID.
    * @param {number} id - The entity ID
    * @returns {Object} The chunk and slot
@@ -112,7 +122,7 @@ export class EntityManager {
 
   /**
    * Adds a fragment to an entity.
-   * @param {number} entity - The entity to add the fragment to.
+   * @param {EntityHandle} entity - The entity to add the fragment to.
    * @param {typeof import('./fragment.js').Fragment} FragmentType - The fragment class to add.
    * @returns {import('./solar/view.js').SolarFragmentView | null} The fragment view, or null if not found.
    */
@@ -136,7 +146,7 @@ export class EntityManager {
 
   /**
    * Removes a fragment from an entity.
-   * @param {number} entity - The entity to remove the fragment from.
+   * @param {EntityHandle} entity - The entity to remove the fragment from.
    * @param {typeof import('./fragment.js').Fragment} FragmentType - The fragment class to remove.
    */
   static remove_fragment(entity, FragmentType) {
@@ -158,7 +168,7 @@ export class EntityManager {
 
   /**
    * Adds a tag to an entity.
-   * @param {number} entity - The entity to add the tag to.
+   * @param {EntityHandle} entity - The entity to add the tag to.
    * @param {typeof import('./fragment.js').Fragment} Tag - The tag class to add.
    */
   static add_tag(entity, Tag) {
@@ -170,7 +180,7 @@ export class EntityManager {
 
   /**
    * Removes a tag from an entity.
-   * @param {number} entity - The entity to remove the tag from.
+   * @param {EntityHandle} entity - The entity to remove the tag from.
    * @param {typeof import('./fragment.js').Fragment} Tag - The tag class to remove.
    */
   static remove_tag(entity, Tag) {
@@ -182,7 +192,7 @@ export class EntityManager {
 
   /**
    * Retrieves a fragment for an entity.
-   * @param {number} entity - The entity to get the fragment for.
+   * @param {EntityHandle} entity - The entity to get the fragment for.
    * @param {typeof import('./fragment.js').Fragment} FragmentType - The fragment class to get.
    * @param {number} instance - The instance index of the fragment to get.
    * @returns {import('./solar/view.js').SolarFragmentView | null} The fragment view, or null if not found.
@@ -199,7 +209,7 @@ export class EntityManager {
 
   /**
    * Checks if an entity has a specific fragment.
-   * @param {number} entity - The entity to check.
+   * @param {EntityHandle} entity - The entity to check.
    * @param {typeof import('./fragment.js').Fragment} FragmentType - The fragment class to check for.
    * @returns {boolean} True if the entity has the fragment, false otherwise.
    */
@@ -209,7 +219,7 @@ export class EntityManager {
 
   /**
    * Checks if an entity has a specific tag.
-   * @param {number} entity - The entity to check.
+   * @param {EntityHandle} entity - The entity to check.
    * @param {typeof import('./fragment.js').Fragment} Tag - The tag class to check for.
    * @returns {boolean} True if the entity has the tag, false otherwise.
    */
@@ -235,7 +245,7 @@ export class EntityManager {
 
   /**
    * Retrieves the total instance count for an entity.
-   * @param {number} entity - The entity handle to get the instance count for.
+   * @param {EntityHandle} entity - The entity to get the instance count for.
    * @returns {number}
    */
   static get_entity_instance_count(entity) {
@@ -244,18 +254,27 @@ export class EntityManager {
 
   /**
    * Sets the instance count for an entity.
-   * @param {number} entity - The entity to set the instance count for.
+   * @param {EntityHandle} entity - The entity to set the instance count for.
    * @param {number} instance_count - The new instance count for the entity.
-   * @returns {number} The entity ID.
+   * @returns {number} The entity handle.
    */
   static set_entity_instance_count(entity, instance_count) {
     const old_count = this.get_entity_instance_count(entity);
-    const handle = this.sector.update_instance_count(entity, instance_count);
     const delta = instance_count - old_count;
 
-    if (delta !== 0) {
+    // Update removed instances before the instance count has been updated
+    if (delta < 0) {
       for (const fragment_class of this.entity_fragments.get(entity)) {
-        fragment_class.total_subscribed_instances += delta;
+        this.#adjust_total_subscribed_instances(fragment_class, delta);
+      }
+    }
+
+    const handle = this.sector.update_instance_count(entity, instance_count);
+
+    // Update added instances after the instance count has been updated
+    if (delta > 0) {
+      for (const fragment_class of this.entity_fragments.get(entity)) {
+        this.#adjust_total_subscribed_instances(fragment_class, delta);
       }
     }
 
@@ -266,7 +285,7 @@ export class EntityManager {
 
   /**
    * Retrieves the flags for an entity.
-   * @param {number} entity - The ID of the entity to get the flags for.
+   * @param {EntityHandle} entity - The entity to get the flags for.
    * @returns {number} The flags for the entity.
    */
   static get_entity_flags(entity) {
@@ -276,16 +295,23 @@ export class EntityManager {
 
   /**
    * Sets the flags for an entity.
-   * @param {number} entity - The ID of the entity to set the flags for.
+   * @param {EntityHandle} entity - The entity to set the flags for.
    * @param {number} flags - The flags to set for the entity.
    */
   static set_entity_flags(entity, flags) {
+    const previous_flags = this.get_entity_flags(entity);
     for (let i = 0; i < entity.segments.length; i++) {
       const segment = entity.segments[i];
       for (let j = 0; j < segment.count; j++) {
         segment.chunk.flags_meta[segment.slot + j] = flags;
       }
       segment.chunk.mark_dirty();
+    }
+
+    if (previous_flags !== flags) {
+      for (let i = 0; i < this.on_flags_changed_listeners.length; i++) {
+        this.on_flags_changed_listeners[i](entity, previous_flags, flags);
+      }
     }
   }
 
@@ -303,14 +329,38 @@ export class EntityManager {
    * Set the dirty flag for an entity.
    * @param {EntityHandle} entity - The entity to set the dirty flag for.
    */
-  static set_entity_dirty(entity) {
+  static set_entity_dirty(entity, field = null) {
     for (let i = 0; i < entity.segments.length; i++) {
       const segment = entity.segments[i];
       for (let j = 0; j < segment.count; j++) {
         segment.chunk.flags_meta[segment.slot + j] |= EntityFlags.DIRTY;
       }
-      segment.chunk.mark_dirty();
+      segment.chunk.mark_dirty(field);
     }
+  }
+
+  /**
+   * Controls whether an entity participates in the top-level acceleration structure.
+   * Bounds are still computed, but TLAS construction and traversal ignore the entity.
+   * @param {EntityHandle} entity - The entity to update.
+   * @param {boolean} ignored - True to exclude from TLAS, false to include.
+   */
+  static set_entity_tlas_ignored(entity, ignored = true) {
+    const flags = this.get_entity_flags(entity);
+    const next_flags = ignored
+      ? flags | EntityFlags.IGNORE_TLAS
+      : flags & ~EntityFlags.IGNORE_TLAS;
+
+    this.set_entity_flags(entity, next_flags);
+  }
+
+  /**
+   * Checks whether an entity is excluded from TLAS construction and traversal.
+   * @param {EntityHandle} entity - The entity to check.
+   * @returns {boolean}
+   */
+  static get_entity_tlas_ignored(entity) {
+    return (this.get_entity_flags(entity) & EntityFlags.IGNORE_TLAS) !== 0;
   }
 
   /**
@@ -327,6 +377,19 @@ export class EntityManager {
     }
   }
 
+  static on_flags_changed(listener) {
+    if (!this.on_flags_changed_listeners.includes(listener)) {
+      this.on_flags_changed_listeners.push(listener);
+    }
+  }
+
+  static off_flags_changed(listener) {
+    const index = this.on_flags_changed_listeners.indexOf(listener);
+    if (index !== -1) {
+      this.on_flags_changed_listeners.splice(index, 1);
+    }
+  }
+
   /**
    * Processes pending entity deletes.
    */
@@ -337,8 +400,7 @@ export class EntityManager {
       // subtract this entity's instances from each fragment's counter
       const instances = this.get_entity_instance_count(entity);
       for (const FragmentType of this.entity_fragments.get(entity)) {
-        FragmentType.total_subscribed_instances -= instances;
-        FragmentType.remove_entity?.(entity);
+        this.#adjust_total_subscribed_instances(FragmentType, -instances);
       }
 
       SceneGraph.remove(entity);
@@ -392,21 +454,13 @@ export class EntityManager {
   }
 
   /**
-   * Copies the GPU buffers to the CPU.
-   * @param {GPUCommandEncoder} encoder - The command encoder.
-   */
-  static copy_gpu_to_cpu_buffers(encoder) {
-    FragmentGpuBuffer.copy_to_cpu_buffers(encoder);
-  }
-
-  /**
    * Creates an image buffer for storing entity images.
    * @returns {import('./buffer.js').Buffer} The created image buffer.
    */
   static get_entity_image_buffer() {
     return Buffer.create({
       name: entity_image_buffer_name,
-      raw_data: this.get_entity_count() * 4,
+      size: this.get_entity_count(),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
   }
@@ -435,5 +489,14 @@ export class EntityManager {
   /** Read back the cached total for a fragment class */
   static get_total_subscribed(fragment_class) {
     return fragment_class.total_subscribed_instances || 0;
+  }
+
+  /**
+   * Adjust the total subscribed instances for a fragment or tag.
+   * @param {typeof import('./fragment.js').Fragment | typeof import('./fragment.js').Tag} fragment_or_tag - The fragment or tag to adjust the total subscribed instances for.
+   * @param {number} delta - The amount to adjust the total subscribed instances by.
+   */
+  static #adjust_total_subscribed_instances(fragment_or_tag, delta) {
+    fragment_or_tag.total_subscribed_instances += delta;
   }
 }

@@ -1,0 +1,118 @@
+#include "common.wgsl"
+#include "acceleration_common.wgsl"
+#include "postprocess_common.wgsl"
+#include "sky_common.wgsl"
+#include "gi/surface_cache_common.wgsl"
+#include "gi/src_common.wgsl"
+
+@group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
+@group(1) @binding(1) var<uniform> batch: RTGIBatch;
+@group(1) @binding(2) var<storage, read> cells: array<SurfaceCacheCell>;
+@group(1) @binding(3) var<storage, read_write> ray_work: array<RTGIRayWork>;
+@group(1) @binding(4) var<uniform> scene_lighting_data: SceneLightingData;
+@group(1) @binding(5) var<storage, read> dense_lights_buffer: DenseLightsBuffer;
+@group(1) @binding(6) var<storage, read> material_params: array<StandardMaterialParams>;
+@group(1) @binding(7) var<storage, read> material_table_offset: array<u32>;
+@group(1) @binding(8) var<storage, read> material_palette: array<u32>;
+@group(1) @binding(9) var<storage, read> compact_transforms: array<RayInstanceTransform>;
+@group(1) @binding(10) var texture_pool_albedo: texture_2d_array<f32>;
+@group(1) @binding(11) var texture_pool_metallic: texture_2d_array<f32>;
+@group(1) @binding(12) var texture_pool_emission: texture_2d_array<f32>;
+@group(1) @binding(13) var skybox_texture: texture_cube<f32>;
+@group(1) @binding(14) var diffuse_output: texture_storage_2d<rgba16float, write>;
+
+#include "gi/surface_cache_lookup.wgsl"
+
+fn rtgi_shade_hit(work: RTGIRayWork) -> RTGIRayWork {
+    let entity = work.a.x;
+    let transform = compact_transforms[entity];
+    let v0 = decode_vertex(vertex_buffer[work.a.y]);
+    let v1 = decode_vertex(vertex_buffer[work.a.z]);
+    let v2 = decode_vertex(vertex_buffer[work.a.w]);
+    let bary = bitcast<vec2<f32>>(work.b.xy);
+    let w = 1.0 - bary.x - bary.y;
+    let e1 = v1.position.xyz - v0.position.xyz;
+    let e2 = v2.position.xyz - v0.position.xyz;
+    let position = transform_local_point_from_instance(
+        transform, v0.position.xyz + e1 * bary.x + e2 * bary.y
+    );
+    let normal = safe_normalize(transform_local_direction_from_instance(transform, cross(e1, e2)));
+    let packed_normal = surface_cache_pack_normal(normal);
+    let uv = v0.uv * w + v1.uv * bary.x + v2.uv * bary.y;
+
+    let palette_offset = material_table_offset[entity] + u32(v0.section_index);
+    let material = material_params[material_palette[palette_offset]];
+    let base_uv = uv * material.emission_roughness_metallic_tiling.w;
+    let albedo = sample_texture_or_vec4_param_handle(
+        u32(material.albedo_handle), base_uv, material.albedo,
+        u32(material.texture_flags1.x), texture_pool_albedo, 0.0
+    ).xyz;
+    let metallic = sample_texture_or_float_param_handle(
+        u32(material.metallic_handle), base_uv, material.emission_roughness_metallic_tiling.z,
+        u32(material.texture_flags1.w), texture_pool_metallic, 0.0
+    );
+    let emission = sample_emission_handle(
+        u32(material.emission_handle), base_uv, material.emission_roughness_metallic_tiling.x,
+        u32(material.texture_flags2.w), texture_pool_emission, 0.0
+    );
+
+    // The cache carries irradiance divided by pi. Applying the hit's diffuse
+    // reflectance once yields the outgoing radiance for the current ray.
+    var incident = surface_cache_lookup(position, packed_normal);
+    if work.b.z != INVALID_IDX {
+        let light = dense_lights_buffer.lights[work.b.z];
+        let direction = get_light_dir(light, position);
+        let cosine = max(dot(normal, direction), 0.0);
+        let count = min(dense_lights_buffer.header.light_count, arrayLength(&dense_lights_buffer.lights));
+        let light_scale = light.intensity * get_light_attenuation(light, position) * cosine * f32(count) / PI;
+        incident = incident + light.color.rgb * light_scale;
+    }
+    let diffuse = clamp(albedo, vec3<f32>(0.0), vec3<f32>(0.98)) * (1.0 - clamp(metallic, 0.0, 1.0));
+    let radiance = safe_clamp_vec3(albedo * emission + diffuse * incident);
+    return RTGIRayWork(
+        vec4<u32>(packed_normal, bitcast<vec3<u32>>(position)),
+        vec4<u32>(bitcast<vec3<u32>>(radiance), work.b.w | RTGI_HIT_FLAG)
+    );
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let local_index = gid.x;
+    if local_index >= batch.size {
+        return;
+    }
+
+    var traced = ray_work[local_index];
+    var hit_distance = -1.0;
+    if batch.cache_mode == 0u && traced.a.x != RTGI_INACTIVE {
+        hit_distance = bitcast<f32>(traced.b.w);
+        traced.b.w = params.frame;
+    }
+    var shaded = RTGIRayWork(vec4<u32>(0u), vec4<u32>(0u));
+    if traced.a.x == INVALID_IDX {
+        let direction = bitcast<vec3<f32>>(traced.b.xyz);
+        var radiance: vec3<f32>;
+        if scene_lighting_data.sky_type < 1.0 {
+            radiance = sample_skybox(direction, skybox_texture, scene_lighting_data);
+        } else {
+            let sun = safe_normalize(-view_buffer[u32(scene_lighting_data.view_index)].view_direction.xyz);
+            radiance = evaluate_sky(direction, sun, scene_lighting_data);
+        }
+        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), traced.b.w);
+    } else if traced.a.x == RTGI_BACKFACE {
+        shaded.b.w = traced.b.w;
+    } else if traced.a.x != RTGI_INACTIVE {
+        shaded = rtgi_shade_hit(traced);
+    }
+
+    // Keep directional radiance unweighted until cascade integration.
+    // Deferred lighting applies the visible pixel's albedo.
+    if batch.cache_mode == 0u {
+        let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
+        if u32(pixel.x) < params.resolution.x {
+            let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
+            textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
+        }
+    }
+    ray_work[local_index] = shaded;
+}

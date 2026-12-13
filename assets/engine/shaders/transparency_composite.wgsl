@@ -1,19 +1,18 @@
 #include "common.wgsl"
 
 @group(1) @binding(0) var accumulation_texture: texture_2d<f32>;
-@group(1) @binding(1) var reveal_texture: texture_2d<f32>;
 
 // ------------------------------------------------------------------------------------
 // Data Structures
 // ------------------------------------------------------------------------------------ 
 struct VertexOutput {
-    @builtin(position) position: vec4f,
-    @location(0) uv: vec2<precision_float>,
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) instance_index: u32,
 };
 
 struct FragmentOutput {
-    @location(0) color: vec4<precision_float>,
+    @location(0) color: vec4<f32>,
 };
 
 
@@ -25,8 +24,8 @@ struct FragmentOutput {
     @builtin(instance_index) ii: u32
 ) -> VertexOutput {
     var output : VertexOutput;
-    output.position = vec4<f32>(vertex_buffer[vi].position);
-    output.uv = vertex_buffer[vi].uv;
+    output.position = vertex_position4(vertex_buffer[vi]);
+    output.uv = vertex_uv(vertex_buffer[vi]);
     output.instance_index = ii;
     return output;
 }
@@ -35,9 +34,9 @@ struct FragmentOutput {
 // Fragment Shader
 // ------------------------------------------------------------------------------------ 
 @fragment fn fs(v_out: VertexOutput) -> FragmentOutput {
-    var reveal = vec4<precision_float>(textureSample(reveal_texture, global_sampler, vec2<f32>(v_out.uv)));
-    var accum = vec4<precision_float>(textureSample(accumulation_texture, global_sampler, vec2<f32>(v_out.uv)));
+    let accum = vec4<f32>(textureSample(accumulation_texture, global_sampler, vec2<f32>(v_out.uv)));
     var average_color = accum.rgb / max(accum.a, epsilon);
-    return FragmentOutput(vec4<precision_float>(average_color, reveal.r));
+    let composite_alpha = clamp(accum.a, 0.0, 1.0);
+    return FragmentOutput(vec4<f32>(average_color, composite_alpha));
 
 }
