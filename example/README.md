@@ -38,11 +38,14 @@ Node.js/npm and a machine with hardware WebGPU support.
 ```sh
 npm install
 npm run app:init -- --name my-game --dry-run
-npm run app:init -- --name my-game
+npm run app:init -- --name my-game && cd ../my-game
 ```
 
 The preview is optional. Omit `--name` to use `my-app`; names must start with a
 lowercase letter and contain only lowercase letters, digits and hyphens.
+Setup renames the repository folder to the app name. Pass `--dir_name MyGame`
+to override the folder name and use `cd ../MyGame` instead. Setup refuses to
+overwrite an existing sibling folder.
 
 The command automatically:
 

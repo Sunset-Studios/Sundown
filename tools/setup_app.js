@@ -9,6 +9,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
   rmdirSync,
   unlinkSync,
@@ -68,16 +69,30 @@ function get_example_directories(root) {
   });
 }
 
+function check_destination(root, destination) {
+  const existing = lstatSync(destination, { throwIfNoEntry: false });
+  if (!existing) return;
+  const current = lstatSync(root);
+  if (existing.dev !== current.dev || existing.ino !== current.ino) {
+    throw new Error(`Refusing to overwrite existing project destination '${destination}'.`);
+  }
+}
+
 export async function setup_application(
   root,
-  { name = "my-app", dry_run = false, remove_example = false } = {}
+  { name = "my-app", dir_name = name, dry_run = false, remove_example = false } = {}
 ) {
   if (!/^[a-z][a-z0-9-]*$/.test(name)) {
     throw new Error(
       "--name must start with a lowercase letter and contain only lowercase letters, digits and hyphens."
     );
   }
+  if (!dir_name.trim() || dir_name === "." || dir_name === ".." || /[\\/:\0]/.test(dir_name)) {
+    throw new Error("--dir_name must be a single folder name, not a path.");
+  }
   root = path.resolve(root);
+  const destination = path.join(path.dirname(root), dir_name);
+  if (destination !== root) check_destination(root, destination);
   const app_directory = path.join(root, "app");
   const asset_directory = path.join(root, "assets", "app");
   require_absent(app_directory);
@@ -133,6 +148,7 @@ export async function setup_application(
   });
   const removed_directories = remove_example ? get_example_directories(root) : [];
   const changes = {
+    destination,
     written_files: [...generated_files.keys(), index_path, package_path].map((filename) =>
       path.relative(root, filename)
     ),
@@ -177,6 +193,10 @@ export async function setup_application(
       modified_files.set(filename, original);
       writeFileSync(filename, updated);
     }
+    if (destination !== root) {
+      check_destination(root, destination);
+      renameSync(root, destination);
+    }
   } catch (error) {
     try {
       for (const [filename, original] of modified_files) {
@@ -195,7 +215,7 @@ export async function setup_application(
   // Don't touch sample files until the new app and its entry point are in place.
   for (const directory of removed_directories) {
     try {
-      rmSync(path.join(root, directory), { recursive: true });
+      rmSync(path.join(destination, directory), { recursive: true });
     } catch (error) {
       throw new Error(
         `Starter created, but removal of '${directory}/' did not finish. Review remaining sample directories and remove them manually: ${error.message}`,
@@ -210,6 +230,7 @@ async function main() {
   const { values } = parseArgs({
     options: {
       name: { type: "string", default: "my-app" },
+      dir_name: { type: "string" },
       "dry-run": { type: "boolean", default: false },
       "remove-example": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
@@ -217,25 +238,41 @@ async function main() {
   });
   if (values.help) {
     console.log(
-      "Usage: npm run app:init -- [--name my-app] [--dry-run] [--remove-example]\nCreates app/ and assets/app/, selects app/app.js in index.html, and adds smoke:app.\n--remove-example deletes example/ and assets/example/ (including local files) and removes the sample npm scripts. By default, sample content is kept.\nExisting app files or smoke:app scripts are never overwritten."
+      `Usage: npm run app:init -- [--name my-app] [--dir_name folder] [--dry-run] [--remove-example]
+Renames the project root to --dir_name (defaults to --name).
+Creates app/ and assets/app/, selects app/app.js in index.html, and adds smoke:app.
+--remove-example deletes example/ and assets/example/ (including local files) and removes the sample npm scripts. By default, sample content is kept.
+Existing app files or smoke:app scripts are never overwritten.`
     );
     return;
   }
-  const changes = await setup_application(process.cwd(), {
+  const root = process.cwd();
+  const changes = await setup_application(root, {
     name: values.name,
+    dir_name: values.dir_name,
     dry_run: values["dry-run"],
     remove_example: values["remove-example"],
   });
   console.log(
     values["dry-run"] ? "Planned changes (no files written):" : "Application starter created:"
   );
+  if (changes.destination !== root) {
+    const label = values["dry-run"] ? "Would rename" : "Renamed";
+    console.log(`  ${label} ${root} to ${changes.destination}`);
+  }
   for (const filename of changes.written_files) console.log(`  ${filename}`);
   const removal_label = values["dry-run"] ? "Would remove" : "Removed";
   for (const directory of changes.removed_directories)
     console.log(`  ${removal_label} ${directory}/`);
   for (const script of changes.removed_scripts)
     console.log(`  ${removal_label} npm script ${script}`);
-  if (!values["dry-run"]) console.log("\nNext: npm run dev\nVerify: npm run smoke:app");
+  if (values["dry-run"]) return;
+  if (changes.destination !== root) {
+    const folder = path.basename(changes.destination);
+    const quoted_folder = folder.replaceAll("'", process.platform === "win32" ? "''" : "'\\''");
+    console.log(`\nRefresh your shell's working directory:\n  cd '../${quoted_folder}'`);
+  }
+  console.log("\nNext: npm run dev\nVerify: npm run smoke:app");
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
