@@ -8,7 +8,6 @@ import { SharedViewBuffer, SharedFrameInfoBuffer, SharedEnvironmentData } from "
 import {
   compute_directional_light_rotation,
   compute_directional_light_view_projection,
-  ShadowAllocator,
 } from "../../renderer/shadows/shadow_utils.js";
 import { quat, vec4, vec3 } from "gl-matrix";
 
@@ -51,8 +50,6 @@ export class LightViewProcessor extends SimulationLayer {
         slot += counts[slot] || 1;
         continue;
       }
-
-      LightFragment.total_shadow_casting_lights += lights.shadow_casting[slot];
 
       const light_type = lights.type[slot];
       const camera_view_index = SharedFrameInfoBuffer.get_view_index();
@@ -200,13 +197,12 @@ export class LightViewProcessor extends SimulationLayer {
         }
       }
 
-      // Shadow index management
-      if (lights.shadow_index[slot] < 0 && lights.shadow_casting[slot] > 0) {
-        lights.shadow_index[slot] = ShadowAllocator.allocate();
-        chunk.mark_dirty();
-      } else if (lights.shadow_index[slot] >= 0 && lights.shadow_casting[slot] === 0) {
-        ShadowAllocator.free(lights.shadow_index[slot]);
-        lights.shadow_index[slot] = -1;
+      /** Shadow buffers have exactly one slice group per active caster. */
+      const shadow_index =
+        lights.shadow_casting[slot] > 0 ? LightFragment.total_shadow_casting_lights++ : -1;
+      if (lights.shadow_index[slot] !== shadow_index) {
+        lights.shadow_index[slot] = shadow_index;
+        lights.shadows_dirty[slot] = 1;
         chunk.mark_dirty();
       }
 

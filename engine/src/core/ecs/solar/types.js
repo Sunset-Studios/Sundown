@@ -103,7 +103,7 @@ export class EntityHandle {
   }
 
   set id(new_id) {
-    EntityHandle.id_to_handle_map.set(this._entity_id, null);
+    EntityHandle.id_to_handle_map.delete(this._entity_id);
     this._entity_id = new_id;
     EntityHandle.id_to_handle_map.set(this._entity_id, this);
   }
@@ -130,6 +130,7 @@ export class EntityHandle {
 
   static create(id = 0, archetype = null, segments = [], instance_count = 0) {
     const handle = this.handle_allocator.allocate();
+    handle.pending_delete = false;
     handle.id = id;
     handle.archetype = archetype;
     handle.segments = segments;
@@ -138,7 +139,8 @@ export class EntityHandle {
   }
 
   static destroy(handle) {
-    handle.id = 0;
+    this.id_to_handle_map.delete(handle.id);
+    handle._entity_id = undefined;
     handle.archetype = null;
     handle.segments = [];
     handle.instance_count = 0;

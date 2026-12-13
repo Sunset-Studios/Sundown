@@ -77,6 +77,8 @@ export class GLTFModelScene extends Scene {
     for (const entity of this.entities) {
       delete_entity(entity);
     }
+    this.entities.length = 0;
+    this.barrel_entities.length = 0;
     this.remove_layer(FreeformArcballControlProcessor);
     super.cleanup();
   }

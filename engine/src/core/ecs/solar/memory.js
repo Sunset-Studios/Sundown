@@ -28,7 +28,7 @@ export class EntityAllocator {
     const row_index = EntityID.make_row_field(allocation_slot, target_chunk.chunk_index);
 
     // Reuse the current generation for this row index.
-    const generation = this.row_generation.get(row_index);
+    const generation = this.row_generation.get(row_index) ?? 0;
 
     // Assemble the entity ID by masking together the allocation slot, chunk index, generation and 1-bit flag.
     const entity_id = EntityID.make(allocation_slot, target_chunk.chunk_index, generation);
@@ -75,14 +75,14 @@ export class EntityAllocator {
     // Bump generation for the row_index. Max 4 bits (16 generations) per row.
     // The & 0x0f ensures it wraps around from 15 back to 0.
     // Consider implications if an entity ID lives longer than 16 destroy/create cycles at the same row_index.
-    this.row_generation.set(old_row, (this.row_generation.get(old_row) + 1) & 0x0f);
+    this.row_generation.set(old_row, ((this.row_generation.get(old_row) ?? 0) + 1) & 0x0f);
 
     // Remove the old row from the row_to_entity_id map.
     // this.row_to_entity_id.delete(old_row);
 
     // Get the new generation for the new row index.
     const new_row = EntityID.make_row_field(new_slot, new_chunk.chunk_index);
-    const new_generation = this.row_generation.get(new_row);
+    const new_generation = this.row_generation.get(new_row) ?? 0;
 
     // Assemble the new entity ID by masking together the allocation slot, chunk index, generation and 1-bit flag.
     const new_entity_id = EntityID.make(new_slot, new_chunk.chunk_index, new_generation);
@@ -135,7 +135,7 @@ export class EntityAllocator {
     // Bump generation for the row_index. Max 4 bits (16 generations) per row.
     // The & 0x0f ensures it wraps around from 15 back to 0.
     // Consider implications if an entity lives longer than 16 destroy/create cycles at the same row_index.
-    this.row_generation.set(row_index, (this.row_generation.get(row_index) + 1) & 0x0f);
+    this.row_generation.set(row_index, ((this.row_generation.get(row_index) ?? 0) + 1) & 0x0f);
 
     // Remove the old row from the row_to_entity_id map.
     // this.row_to_entity_id.delete(row_index);
