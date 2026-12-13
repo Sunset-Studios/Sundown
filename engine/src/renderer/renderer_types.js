@@ -118,7 +118,7 @@ export const RenderStrategyType = Object.freeze({
 export const GIStrategyType = Object.freeze({
   DDGI: 0,
   SVLM: 1,
-  SCGI: 2,
+  RTGI: 2,
 });
 
 /**

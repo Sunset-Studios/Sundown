@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
-import { WgslExec, WgslParser } from "wgsl_reflect/wgsl_reflect.module.js";
+import { WgslExec, WgslParser, WgslReflect } from "wgsl_reflect/wgsl_reflect.module.js";
 import { reflect_shader } from "../shader_preprocessor.js";
 import { MaterialPassType, ShaderResourceType } from "../../engine/src/renderer/renderer_types.js";
 
@@ -121,4 +121,49 @@ test("visibility position correction survives the half-float motion channel", ()
       assert.ok(Math.abs(error) < 0.001, `reconstruction error: ${error}`);
     }
   }
+});
+
+const surface_cache_source = readFileSync(
+  new URL("../../assets/engine/shaders/gi/surface_cache_common.wgsl", import.meta.url),
+  "utf8"
+).replace(/^#include.*$/gm, "");
+
+test("RTGI read and feedback views agree on the persistent cell layout", () => {
+  const reflect = new WgslReflect(`const INVALID_IDX = 0xffffffffu;\n${surface_cache_source}`);
+  const read_cell = reflect.structs.find(({ name }) => name === "SurfaceCacheCell");
+  const write_cell = reflect.structs.find(({ name }) => name === "SurfaceCacheWritableCell");
+  const layout = (cell) => cell.members.map(({ name, offset, size }) => [name, offset, size]);
+
+  assert.equal(read_cell.size, 64);
+  assert.equal(write_cell.size, read_cell.size);
+  assert.deepEqual(layout(write_cell), layout(read_cell));
+  assert.equal(reflect.structs.find(({ name }) => name === "RTGIRayWork").size, 32);
+});
+
+test("RTGI cache slices visit every slot once and ignore expired observations", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+
+    @compute @workgroup_size(1) fn cs() {
+        var params = SurfaceCacheParams(vec2<u32>(1), 0u, 16u, 0.5, 128.0, 48u, 16.0);
+        for (var frame = 10u; frame < 14u; frame++) {
+            params.frame = frame;
+            for (var slot = 0u; slot < 4u; slot++) {
+                let index = surface_cache_update_index(slot, params);
+                result[index] = result[index] + 1u;
+            }
+        }
+        params.frame = 80u;
+        result[16] = u32(surface_cache_is_live(0u, params));
+        result[17] = u32(surface_cache_is_live(31u, params));
+        result[18] = u32(surface_cache_is_live(32u, params));
+        result[19] = u32(surface_cache_is_live(80u, params));
+    }
+  `;
+  const result = new Uint32Array(20);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.deepEqual([...result.subarray(0, 16)], Array(16).fill(1));
+  assert.deepEqual([...result.subarray(16)], [0, 0, 1, 1]);
 });

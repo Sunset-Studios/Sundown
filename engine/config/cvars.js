@@ -67,10 +67,10 @@ export const engine_cvar_config = Object.freeze({
     {
       name: EngineCVars.Renderer.GIStrategy,
       type: CVarType.Enum,
-      default_value: GIStrategyType.SCGI,
+      default_value: GIStrategyType.RTGI,
       values: {
         ddgi: GIStrategyType.DDGI,
-        scgi: GIStrategyType.SCGI,
+        rtgi: GIStrategyType.RTGI,
         svlm: GIStrategyType.SVLM,
       },
       description: "Selects the global illumination strategy.",

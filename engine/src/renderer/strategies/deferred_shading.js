@@ -54,7 +54,7 @@ import {
 import { draw_quad } from "../draw_helpers.js";
 
 // Specialized renderer components
-import { SCGI } from "../global_illumination/scgi.js";
+import { RTGI } from "../global_illumination/rtgi.js";
 import { DDGI } from "../global_illumination/ddgi.js";
 import { SVLMBakedGI } from "../global_illumination/svlm_baked_gi.js";
 import { SparseVolumetricLightmapper } from "../global_illumination/svlm.js";
@@ -178,8 +178,8 @@ export class DeferredShadingStrategy {
       case GIStrategyType.DDGI:
         this.gi = new DDGI();
         break;
-      case GIStrategyType.SCGI:
-        this.gi = new SCGI();
+      case GIStrategyType.RTGI:
+        this.gi = new RTGI();
         break;
     }
     this.ao =
@@ -778,6 +778,8 @@ export class DeferredShadingStrategy {
           main_hzb_image,
           this.force_recreate
         );
+      } else {
+        this.gi.reset();
       }
 
       // ┌─────────────────────────────────────────────────────────────────────────────┐

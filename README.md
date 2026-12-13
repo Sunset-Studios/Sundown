@@ -77,10 +77,15 @@ and report details.
   pseudo-bindless texture pools and material tables, glTF scene loading, and KTX2
   texture cooking and streaming.
 - **Lighting and ray tracing:** Adaptive Sparse Virtual Shadow Maps (AS-VSM),
-  Surface Cache GI (SCGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
+  per-pixel Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
   baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,
   dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
-  ray casting.
+  ray casting. Select RTGI with `renderer.gi.strategy=rtgi` (the default).
+  It traces one diffuse ray per visible pixel using world-space Split Radiance
+  Cascades (sparse LOD probe hashmaps, world-locked Morton-R2 ray directions,
+  ray splitting, and coarse-to-fine merging) with a recurrent surface cache for
+  later bounces. Use the `gi_diffuse` and `gi_surface_cache` debug views to
+  inspect the pixel result and the cache separately.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
   archetype/chunk ECS, context-based input, immediate-mode screen-space and
   world-space UI, and MSDF text.
