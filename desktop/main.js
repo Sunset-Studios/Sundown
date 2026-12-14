@@ -13,7 +13,7 @@ const smoke_options = smoke ? JSON.parse(process.env.SUNDOWN_SMOKE_OPTIONS || "{
 const app_url = smoke
   ? smoke_options.url || "sundown://app/?smoke=1"
   : development
-    ? "http://localhost:3000/"
+    ? "http://127.0.0.1:3000/"
     : "sundown://app/";
 let main_window = null;
 let smoke_session = null;
