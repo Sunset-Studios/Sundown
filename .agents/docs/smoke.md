@@ -25,7 +25,7 @@ npm run smoke -- --catalog app/smoke.config.js --scene-switching
 npm run smoke -- --catalog app/smoke.config.js --scene MainScene,EditorScene
 npm run smoke -- --scene MainScene --frames 10 --timeout 90000
 npm run smoke -- --scene MainScene --output out/smoke/diagnostics.json
-npm run smoke -- --no-build --scene MainScene --url http://localhost:3000/
+npm run smoke -- --no-build --scene MainScene --url http://127.0.0.1:3000/
 npm run test:smoke
 npm run test:smoke:electron
 ```

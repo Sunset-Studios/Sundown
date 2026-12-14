@@ -2,6 +2,7 @@ import { createServer as createViteServer } from "vite";
 import express from "express";
 import fs from "fs/promises";
 import { createReadStream } from "fs";
+import { createServer as createHttpServer } from "node:http";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -314,6 +315,7 @@ async function stream_scene_package(req, res) {
 
 async function create_dev_server() {
   const app = express();
+  const server = createHttpServer(app);
   app.use((req, res, next) => {
     res.set("Cross-Origin-Opener-Policy", "same-origin");
     res.set("Cross-Origin-Embedder-Policy", "require-corp");
@@ -330,7 +332,7 @@ async function create_dev_server() {
 
   // Create Vite server in middleware mode
   const vite = await createViteServer({
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: { server } },
     appType: "custom",
     configFile: path.resolve(__dirname, "../vite.config.mjs"),
   });
@@ -390,14 +392,16 @@ async function create_dev_server() {
     }
   });
 
-  const port = process.env.PORT || 3000;
-  const server = app.listen(port, () => {
-    process.send?.({ type: "listening", port: server.address().port });
-    console.log(
-      "\x1b[32mSundown Vite dev server running at \x1b[37mhttp://localhost:" +
-        port +
-        "\x1b[32m\x1b[0m"
-    );
+  const port = Number(process.env.PORT || 3000);
+  const lan_enabled = process.argv.includes("--lan");
+  const host = lan_enabled ? "0.0.0.0" : "127.0.0.1";
+  server.listen(port, host, () => {
+    const listening_port = server.address().port;
+    process.send?.({ type: "listening", port: listening_port });
+    console.log(`Sundown Vite dev server running at http://127.0.0.1:${listening_port}/`);
+    if (lan_enabled) {
+      console.warn("LAN access enabled. Only use --lan on a trusted network.");
+    }
   });
   server.on("error", (server_error) => {
     console.error("Failed to listen for dev requests:", server_error);

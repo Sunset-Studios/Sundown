@@ -32,7 +32,10 @@ The `cd` runs in your shell after setup succeeds. If you override the folder
 name, use the matching `cd` command printed by setup.
 
 Open the local URL printed by `npm run dev` to see the starter. To run it in
-Electron instead, stop the browser dev server and run `npm run devtop`.
+Electron instead, stop the browser dev server and run `npm run devtop`. The dev
+server is local-only by default. Use `npm run dev -- --lan` only when you need
+access from another device on a trusted network. Electron development stays
+local-only.
 
 ```sh
 npm run smoke:app -- --list
