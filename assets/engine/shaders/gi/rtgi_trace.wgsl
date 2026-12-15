@@ -65,12 +65,10 @@ fn cs(
     var receiver: SrcReceiver;
     var correction = 0.0;
     var pixel: vec2<i32>;
-    var lease = params.frame;
     if batch.cache_mode != 0u {
         source_index = surface_cache_update_index(local_index, params);
         let prepared = ray_work[local_index].a;
-        lease = prepared.w;
-        if lease == 0u {
+        if prepared.w == 0u {
             ray_work[local_index].a.x = RTGI_INACTIVE;
             return;
         }
@@ -120,9 +118,10 @@ fn cs(
         }
         light_sample = uint_to_normalized_float(hash(ray_index ^ 0x2c1b3c6du));
     } else {
-        let sequence = hash(source_index) + params.frame / SURFACE_CACHE_UPDATE_SLICES;
+        let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
+        let sequence = hash(source_index) + visit;
         let sample_uv = src_r2(sequence);
-        light_sample = uint_to_normalized_float(hash(sequence ^ 0x2c1b3c6du));
+        light_sample = uint_to_normalized_float(surface_cache_light_bits(source_index, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
     let origin = rtgi_origin(position, normal, correction);
@@ -133,18 +132,19 @@ fn cs(
             vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal)),
             vec4<u32>(bitcast<vec3<u32>>(direction), 0u)
         );
-        lease = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
     }
+    let distance_bits = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
     if hit.has_hit == 0u {
         ray_work[local_index] = RTGIRayWork(
             vec4<u32>(INVALID_IDX),
-            vec4<u32>(bitcast<vec3<u32>>(direction), lease)
+            vec4<u32>(bitcast<vec3<u32>>(direction), distance_bits)
         );
         return;
     }
 
-    if hit.tri_indices.w == 0u {
-        ray_work[local_index] = RTGIRayWork(vec4<u32>(RTGI_BACKFACE), vec4<u32>(0u, 0u, 0u, lease));
+    let backface = hit.tri_indices.w == 0u;
+    if backface && (batch.cache_mode == 0u || hit.t_hit > params.cell_size) {
+        ray_work[local_index] = RTGIRayWork(vec4<u32>(RTGI_BACKFACE, 0u, 0u, 0u), vec4<u32>(0u, 0u, 0u, distance_bits));
         return;
     }
     let entity = entity_index_lookup[hit.prim_store];
@@ -155,10 +155,17 @@ fn cs(
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let hit_normal = safe_normalize(transform_local_direction_from_instance(transform, cross(e1, e2)));
+    if backface {
+        ray_work[local_index] = RTGIRayWork(
+            vec4<u32>(RTGI_BACKFACE, bitcast<vec3<u32>>(origin + direction * hit.t_hit)),
+            vec4<u32>(surface_cache_pack_normal(-hit_normal), 0u, 0u, distance_bits)
+        );
+        return;
+    }
     let hit_position = transform_local_point_from_instance(transform, v0 + e1 * hit.barycentrics.x + e2 * hit.barycentrics.y);
     let light = rtgi_visible_light(hit_position, hit_normal, light_sample);
     ray_work[local_index] = RTGIRayWork(
         vec4<u32>(entity, hit.tri_indices.xyz),
-        vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), light, lease)
+        vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), light, distance_bits)
     );
 }

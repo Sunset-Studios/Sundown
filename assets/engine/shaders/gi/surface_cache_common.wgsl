@@ -33,7 +33,9 @@ struct SurfaceCacheCell {
     lease: u32,
     checksum: u32,
     packed_normal: u32,
+    blocker: u32,
     position: vec3<f32>,
+    filtered: u32,
     key: vec4<i32>,
     irradiance: vec4<f32>, // RGB = irradiance / pi, w = temporal sample count
 };
@@ -42,14 +44,17 @@ struct SurfaceCacheWritableCell {
     lease: atomic<u32>,
     checksum: atomic<u32>,
     packed_normal: u32,
+    blocker: atomic<u32>,
     position: vec3<f32>,
+    filtered: u32,
     key: vec4<i32>,
     irradiance: vec4<f32>,
 };
 
 // Cache setup: origin / lease, then packed normal.
-// Trace: entity + triangle vertices, then barycentrics / visible light / lease.
-// Shade: packed hit normal + hit position, then radiance / lease + hit flag.
+// Trace: entity + triangle vertices, then barycentrics / visible light / hit distance.
+// Shade: packed hit normal + hit position, then radiance / lease + front-face flag.
+// Nearby backfaces retain geometry for occlusion only, with zero radiance.
 // A miss stores its direction in the first three words of b instead.
 struct RTGIRayWork {
     a: vec4<u32>,
@@ -90,8 +95,78 @@ fn surface_cache_matches(delta: vec3<f32>, packed_normal: u32, cell_packed_norma
     let normal = surface_cache_normal(packed_normal);
     let cell_normal = surface_cache_normal(cell_packed_normal);
     let gap = max(abs(dot(normal, delta)), abs(dot(cell_normal, delta)));
-    let radius = 0.8 * cell_size;
-    return dot(normal, cell_normal) >= 0.95 && gap <= cell_size * 0.02 && dot(delta, delta) <= radius * radius;
+    return dot(normal, cell_normal) >= 0.95 && gap <= cell_size * 0.01;
+}
+
+// A short ray cannot establish visibility to an anchor farther away than its
+// hit. Long rays and the debug view use the whole geometrically compatible cell.
+fn surface_cache_support(delta: vec3<f32>, distance: f32, width: f32) -> f32 {
+    if distance >= width {
+        return 1.0;
+    }
+    let extent = abs(delta);
+    let span = max(max(extent.x, extent.y), extent.z);
+    let reach = max(distance, RTGI_RAY_BIAS);
+    let local = 1.0 - smoothstep(reach * 0.5, reach, span);
+    return mix(local, 1.0, smoothstep(width * 0.5, width, distance));
+}
+
+// Store the displayed estimate as RGBE in the spare word following position.
+// The running mean stays full precision so the filter never quantizes its input.
+fn surface_cache_encode(rgb: vec3<f32>) -> u32 {
+    let peak = max(max(rgb.r, rgb.g), max(rgb.b, 1e-8));
+    let exponent = (bitcast<u32>(peak) >> 23u) + 1u;
+    let scale = bitcast<f32>(exponent << 23u);
+    return pack4x8unorm(vec4<f32>(rgb / scale, 0.0)) | (exponent << 24u);
+}
+
+fn surface_cache_decode(packed: u32) -> vec3<f32> {
+    return unpack4x8unorm(packed).xyz * bitcast<f32>((packed >> 1u) & 0x7f800000u);
+}
+
+// Advance one quarter of the way to the mean over a full slice interval.
+// Feedback commits the endpoint; lookups interpolate without per-frame writes.
+fn surface_cache_resolve(filtered: u32, estimate: vec4<f32>, elapsed: u32) -> vec3<f32> {
+    let confidence = min(estimate.w * 0.125, 1.0);
+    let response = f32(elapsed) * (0.25 / f32(SURFACE_CACHE_UPDATE_SLICES));
+    return mix(surface_cache_decode(filtered), estimate.xyz * confidence, response);
+}
+
+// Ray shading precedes the current slice update, so a matching slice is four
+// frames old. Post-feedback debug reads use the next shading frame.
+fn surface_cache_elapsed(frame: u32, index: u32) -> u32 {
+    return 1u + ((frame - index - 1u) % SURFACE_CACHE_UPDATE_SLICES);
+}
+
+// Pack a transverse plane facing the anchor into the former padding word.
+// Keep the closest observation for up to 16 slice visits without renewal.
+fn surface_cache_blocker(previous: u32, delta: vec3<f32>, packed_normal: u32, source_normal: u32, width: f32, has_hit: bool) -> u32 {
+    let aged = select(0u, previous - 0x01000000u, previous >= 0x02000000u);
+    if !has_hit || dot(delta, delta) > width * width {
+        return aged;
+    }
+    let normal = surface_cache_normal(packed_normal);
+    let gap = dot(delta, normal) / width;
+    let old_gap = unpack4x8unorm(aged).z;
+    if gap < 0.0 || gap > 0.95 || (aged != 0u && gap > old_gap + 0.005) {
+        return aged;
+    }
+    if abs(dot(normal, surface_cache_normal(source_normal))) >= 0.95 {
+        return aged;
+    }
+    return pack4x8unorm(vec4<f32>(unpack2x16unorm(packed_normal), gap, 16.0 / 255.0));
+}
+
+// Separate coplanar points across a wall and distinguish tight contacts from open floor.
+fn surface_cache_blocked(delta: vec3<f32>, blocker: u32, width: f32) -> bool {
+    if blocker == 0u {
+        return false;
+    }
+    let plane = unpack4x8unorm(blocker);
+    let anchor_gap = plane.z * width;
+    let query_gap = anchor_gap - dot(delta, decode_octahedral(plane.xy));
+    let split_contact = min(anchor_gap, query_gap) < 0.15 * width && max(anchor_gap, query_gap) > 0.4 * width;
+    return query_gap < 0.0 || split_contact;
 }
 
 fn surface_cache_hash(key: vec4<i32>) -> HashMapKey {
@@ -111,4 +186,11 @@ fn surface_cache_probe(hash_value: u32, probe: u32, cell_count: u32) -> u32 {
 
 fn surface_cache_update_index(local_index: u32, params: SurfaceCacheParams) -> u32 {
     return (local_index * SURFACE_CACHE_UPDATE_SLICES) + (params.frame % SURFACE_CACHE_UPDATE_SLICES);
+}
+
+// Visit each sixteenth of the light CDF once per history window. Scramble
+// independently of the R2 direction so one light does not favor one hemisphere sector.
+fn surface_cache_light_bits(index: u32, visit: u32) -> u32 {
+    let scramble = hash(index ^ ((visit >> 4u) * 0x9e3779b9u) ^ 0x2c1b3c6du);
+    return reverseBits(visit) ^ scramble;
 }

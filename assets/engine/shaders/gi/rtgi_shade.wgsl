@@ -20,6 +20,7 @@
 @group(1) @binding(12) var texture_pool_emission: texture_2d_array<f32>;
 @group(1) @binding(13) var skybox_texture: texture_cube<f32>;
 @group(1) @binding(14) var diffuse_output: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(15) var texture_pool_roughness: texture_2d_array<f32>;
 
 #include "gi/surface_cache_lookup.wgsl"
 
@@ -60,9 +61,21 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool) 
         u32(material.texture_flags1.w), texture_pool_metallic, 0.0
     );
 
-    // The cache carries irradiance divided by pi. Applying the hit's diffuse
-    // reflectance once yields the outgoing radiance for the current ray.
-    var incident = surface_cache_lookup(position, packed_normal);
+    var weight = 1.0;
+    if metallic > 0.0 {
+        let roughness = sample_texture_or_float_param_handle(
+            u32(material.roughness_handle), base_uv, material.emission_roughness_metallic_tiling.y,
+            u32(material.texture_flags1.z), texture_pool_roughness, 0.0
+        );
+        weight = src_indirect_weight(metallic, roughness);
+    }
+
+    var cached = vec4<f32>(0.0);
+    let hit_distance = bitcast<f32>(work.b.w);
+    if hit_distance > RTGI_RAY_BIAS && weight > 0.0 {
+        cached = surface_cache_lookup(position, packed_normal, hit_distance, params.frame);
+    }
+    var incident = cached.rgb;
     if work.b.z != INVALID_IDX {
         let light = dense_lights_buffer.lights[work.b.z];
         let direction = get_light_dir(light, position);
@@ -71,11 +84,12 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool) 
         let light_scale = light.intensity * get_light_attenuation(light, position) * cosine * f32(count) / PI;
         incident = incident + light.color.rgb * light_scale;
     }
-    let diffuse = clamp(albedo, vec3<f32>(0.0), vec3<f32>(0.98)) * (1.0 - clamp(metallic, 0.0, 1.0));
-    let radiance = safe_clamp_vec3(emitted + diffuse * incident);
+    let reflectance = clamp(albedo, vec3<f32>(0.0), vec3<f32>(0.98)) * weight;
+    let radiance = safe_clamp_vec3(emitted + reflectance * incident);
+    let feedback = select(RTGI_HIT_FLAG, 0u, batch.cache_mode == 0u && cached.w > 0.0);
     return RTGIRayWork(
         vec4<u32>(packed_normal, bitcast<vec3<u32>>(position)),
-        vec4<u32>(bitcast<vec3<u32>>(radiance), work.b.w | RTGI_HIT_FLAG)
+        vec4<u32>(bitcast<vec3<u32>>(radiance), feedback)
     );
 }
 
@@ -86,7 +100,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    var traced = ray_work[local_index];
+    let traced = ray_work[local_index];
     var hit_distance = -1.0;
     var primary_weight = 1.0;
     var guided = vec3<f32>(0.0);
@@ -98,7 +112,6 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             guided = bitcast<vec3<f32>>(sample.b.xyz);
         }
         hit_distance = bitcast<f32>(traced.b.w);
-        traced.b.w = params.frame;
     }
     var shaded = RTGIRayWork(vec4<u32>(0u), vec4<u32>(0u));
     if traced.a.x == INVALID_IDX {
@@ -110,11 +123,19 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sun = safe_normalize(-view_buffer[u32(scene_lighting_data.view_index)].view_direction.xyz);
             radiance = evaluate_sky(direction, sun, scene_lighting_data);
         }
-        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), traced.b.w);
+        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), 0u);
     } else if traced.a.x == RTGI_BACKFACE {
-        shaded.b.w = traced.b.w;
+        shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
     } else if traced.a.x != RTGI_INACTIVE {
         shaded = rtgi_shade_hit(traced, primary_weight, false);
+    }
+
+    if traced.a.x != RTGI_INACTIVE {
+        var lease = params.frame;
+        if batch.cache_mode != 0u {
+            lease = cells[surface_cache_update_index(local_index, params)].lease & SURFACE_CACHE_FRAME_MASK;
+        }
+        shaded.b.w = shaded.b.w | lease;
     }
 
     // Keep directional radiance unweighted until cascade integration.

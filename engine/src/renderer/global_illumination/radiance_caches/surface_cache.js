@@ -45,7 +45,7 @@ export class SurfaceCacheTraceBatch {
     this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_emissive_prepare`;
     this.cache_mode = cache_mode;
     this.trace_pass = { shader_setup: trace_shader, inputs: Array(14), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(15), outputs: Array(2) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(16), outputs: Array(2) };
     this.feedback_pass = {
       shader_setup: feedback_shader,
       inputs: Array(4),
@@ -129,6 +129,7 @@ export class SurfaceCacheTraceBatch {
     shade[12] = cache.textures.emission;
     shade[13] = cache.lighting.skybox_image;
     shade[14] = frame.output;
+    shade[15] = cache.textures.roughness;
     this.shade_pass.outputs[0] = cache.ray_work;
     this.shade_pass.outputs[1] = frame.output;
     graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
@@ -149,7 +150,7 @@ export class SurfaceRadianceCache {
     this.params_data = new Uint32Array(8);
     this.params_floats = new Float32Array(this.params_data.buffer);
     this.params_data[3] = CELL_COUNT;
-    this.params_floats[4] = 0.625; // World-space cell edge length.
+    this.params_floats[4] = 0.375; // World-space cell edge length.
     this.params_floats[5] = 128; // Maximum GI ray distance.
     this.params_data[6] = 48; // Frames since the last primary ray reached this chain.
     this.params_floats[7] = 16; // Capped sample count for the running mean.

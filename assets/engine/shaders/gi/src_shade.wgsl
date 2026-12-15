@@ -57,6 +57,19 @@ fn src_accumulate(history: vec3<f32>, current: vec3<f32>, count: f32, speed: f32
     return vec4<f32>(mix(history, current, response), confidence);
 }
 
+// A fast turn can drop history to one sample on an isolated HDR hit. Bound
+// only the first bright excursion on a well-supported reprojected surface.
+fn src_motion_sample(current: vec3<f32>, history: vec4<f32>, speed: f32, coverage: f32) -> vec3<f32> {
+    if speed > 0.0 && history.w >= 3.0 && coverage >= 0.9 {
+        let peak = max(current.r, max(current.g, current.b));
+        let limit = 0.1 + 3.0 * max(history.r, max(history.g, history.b));
+        if peak > limit {
+            return current * (limit / peak);
+        }
+    }
+    return current;
+}
+
 // Validate the four history taps independently so a bilinear footprint cannot cross a silhouette.
 fn src_stabilize(
     uv: vec2<f32>,
@@ -120,7 +133,8 @@ fn src_stabilize(
     let difference = length(current - history.rgb) / (0.05 + length(current + history.rgb));
     let coverage = mix(smoothstep(0.0, 0.25, weight), smoothstep(0.2, 0.55, weight), speed);
     let count = src_history_count(history.w, speed, coverage, difference);
-    return src_accumulate(history.rgb, current, count, speed, trend / weight);
+    let sample = src_motion_sample(current, history, speed, coverage);
+    return src_accumulate(history.rgb, sample, count, speed, trend / weight);
 }
 
 fn src_lookup_c0(grid: vec3<i32>, lod: u32) -> u32 {
@@ -142,6 +156,7 @@ fn src_lookup_c0(grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
+// Reject unsupported corners before a hash probe and atlas read.
 fn src_sample_lod(position: vec3<f32>, normal: vec3<f32>, oct_local: vec2<f32>, lod: u32) -> vec4<f32> {
     let ds0 = src_spacing(0u, lod);
     let u = position / ds0 - 0.5;
@@ -152,7 +167,15 @@ fn src_sample_lod(position: vec3<f32>, normal: vec3<f32>, oct_local: vec2<f32>, 
     var sum = vec3<f32>(0.0);
     var total_w = 0.0;
     for (var k = 0u; k < 8u; k++) {
-        let corner = base + vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+        let offset = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+        let delta = vec3<f32>(offset) - f;
+        let weights = vec3<f32>(1.0) - abs(delta);
+        let trilinear = weights.x * weights.y * weights.z;
+        let plane_distance = abs(dot(delta, normal));
+        if trilinear <= 0.0 || plane_distance >= 0.9 {
+            continue;
+        }
+        let corner = base + offset;
         let pid = src_lookup_c0(corner, receiver_key);
         if pid != INVALID_IDX {
             let tile_x = f32(pid % SRC_ATLAS_COLS);
@@ -160,12 +183,6 @@ fn src_sample_lod(position: vec3<f32>, normal: vec3<f32>, oct_local: vec2<f32>, 
             let uv = vec2<f32>(tile_x * 8.0 + oct_local.x, tile_y * 8.0 + oct_local.y) / vec2<f32>(SRC_ATLAS_WIDTH, SRC_ATLAS_HEIGHT);
             let s = textureSampleLevel(irradiance_atlas, clamped_sampler, uv, 0.0);
             if s.w > 1e-4 {
-                let wx = select(1.0 - f.x, f.x, (k & 1u) != 0u);
-                let wy = select(1.0 - f.y, f.y, (k & 2u) != 0u);
-                let wz = select(1.0 - f.z, f.z, (k & 4u) != 0u);
-                let trilinear = wx * wy * wz;
-                let probe_pos = ds0 * (vec3<f32>(corner) + 0.5);
-                let plane_distance = abs(dot(probe_pos - position, normal)) / ds0;
                 let w = trilinear * (1.0 - smoothstep(0.35, 0.9, plane_distance));
                 sum = sum + s.rgb * w;
                 total_w = total_w + w * s.w;
@@ -213,13 +230,14 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>, lane: u32) -> vec4<f32> {
             valid = support.w > 0.0;
         }
     }
-    let metallic = saturate(textureLoad(smra_texture, pixel, 0).b);
-    let diffuse = min(irr * (1.0 - metallic), vec3<f32>(65504.0));
+    let smra = textureLoad(smra_texture, pixel, 0);
+    let weight = src_indirect_weight(smra.b, smra.g);
+    let indirect = min(irr * weight, vec3<f32>(65504.0));
     let prev_uv = uv + motion.xy * vec2<f32>(-0.5, 0.5);
     let motion_pixels = (prev_uv - uv) * vec2<f32>(size);
-    tile_surface[lane] = vec4<f32>(position, metallic);
+    tile_surface[lane] = vec4<f32>(position, weight);
     tile_normal[lane] = normal;
-    let result = src_stabilize(prev_uv, size, motion_pixels, position, normal, geom_normal, diffuse, valid);
+    let result = src_stabilize(prev_uv, size, motion_pixels, position, normal, geom_normal, indirect, valid);
     if result.w == 1.0 && dot(motion_pixels, motion_pixels) < 1.0 {
         atomicMax(&edge_owner[(lane ^ (lane >> 3u)) & 3u], lane + 1u);
     }
@@ -295,7 +313,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     tile_diffuse[lane] = value;
     workgroupBarrier();
     if inside {
-        if value.w < 4.0 && tile_surface[lane].w < 1.0 {
+        if value.w < 4.0 && tile_surface[lane].w > 0.0 {
             value = src_repair(lane, value);
         }
         let slot = (lane ^ (lane >> 3u)) & 3u;

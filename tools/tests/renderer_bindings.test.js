@@ -201,26 +201,141 @@ test("RTGI rejects separated surfaces even when just one plane detects the gap",
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
     @compute @workgroup_size(1) fn cs() {
         let tangent = vec3<f32>(0.3, 0.0, 0.0);
-        let gap = vec3<f32>(0.0, 0.0, 0.03);
+        let gap = vec3<f32>(0.0, 0.0, 0.01);
         let tilted = 0x4000u;
         result[0] = u32(surface_cache_matches(tangent, 0u, 0u, 0.5));
         result[1] = u32(surface_cache_matches(gap, 0u, 0u, 0.5));
         result[2] = u32(surface_cache_matches(tangent, tilted, 0u, 0.5));
         result[3] = u32(surface_cache_matches(tangent, 0u, tilted, 0.5));
         result[4] = u32(surface_cache_matches(vec3<f32>(0.0), 0u, 0xffffu, 0.5));
-        result[5] = u32(surface_cache_matches(vec3<f32>(0.45, 0.45, 0.0), 0u, 0u, 0.625));
+        result[5] = u32(surface_cache_matches(vec3<f32>(0.34, 0.34, 0.0), 0u, 0u, 0.375));
         result[6] = u32(surface_cache_matches(vec3<f32>(0.0, 0.0, 0.018), 0u, 0u, 0.625));
     }
   `;
   const result = new Uint32Array(7);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.deepEqual([...result], [1, 0, 0, 0, 0, 0, 0]);
+  assert.deepEqual([...result], [1, 0, 0, 0, 0, 1, 0]);
+});
+
+test("RTGI short rays reject distant cache anchors and full cells have no radial cutoff", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn cs() {
+        let corner = vec3<f32>(0.34, 0.34, 0.0);
+        result[0] = surface_cache_support(corner, 0.05, 0.375);
+        result[1] = surface_cache_support(corner, 0.375, 0.375);
+        result[2] = surface_cache_support(vec3<f32>(0.01), 0.05, 0.375);
+        result[3] = surface_cache_support(corner, 0.3749, 0.375);
+        let color = surface_cache_decode(surface_cache_encode(vec3<f32>(38.0, 12.0, 1.0)));
+        result[4] = color.x;
+        result[5] = color.y;
+        result[6] = color.z;
+    }
+  `;
+  const result = new Float32Array(7);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.deepEqual([...result.subarray(0, 3)], [0, 1, 1]);
+  assert.ok(result[3] > 0.999);
+  for (const [i, value] of [38, 12, 1].entries()) assert.ok(Math.abs(result[i + 4] - value) < 0.13);
+});
+
+test("RTGI spreads a bright hit over four frames without a jump at slice rollover", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn cs() {
+        let estimate = vec4<f32>(4.0, 2.0, 1.0, 16.0);
+        var base = 0u;
+        for (var frame = 10u; frame <= 14u; frame++) {
+            let elapsed = surface_cache_elapsed(frame, 5u);
+            let value = surface_cache_resolve(base, estimate, elapsed);
+            result[frame - 10u] = value.x;
+            if elapsed == 4u {
+                base = surface_cache_encode(value);
+            }
+        }
+    }
+  `;
+  const result = new Float32Array(5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.deepEqual([...result.subarray(0, 4)], [0.25, 0.5, 0.75, 1]);
+  assert.ok(Math.abs(result[4] - 1.1875) < 0.005);
+});
+
+test("RTGI cache separates wall contacts, expires blockers and ignores parallel hits", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    fn decode_octahedral(uv: vec2<f32>) -> vec3<f32> {
+        return normalize(vec3<f32>(uv.x - 0.5, uv.y - 0.5, 0.0));
+    }
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn cs() {
+        let wall = 0x8000ffffu;
+        let floor_normal = 0xffff8000u;
+        let delta = vec3<f32>(0.3, 0.0, 0.0);
+        var plane = surface_cache_blocker(0u, delta, wall, floor_normal, 0.625, true);
+        result[0] = u32(surface_cache_blocked(delta * 1.2, plane, 0.625));
+        result[1] = u32(surface_cache_blocked(delta * 0.9, plane, 0.625));
+        result[2] = u32(surface_cache_blocked(-delta, plane, 0.625));
+        result[3] = u32(surface_cache_blocked(vec3<f32>(0.0, 0.0, 0.3), plane, 0.625));
+        result[4] = surface_cache_blocker(0u, delta, wall, wall, 0.625, true);
+        for (var i = 0; i < 15; i++) {
+            plane = surface_cache_blocker(plane, delta, wall, floor_normal, 0.625, false);
+        }
+        result[5] = u32(surface_cache_blocked(delta * 1.2, plane, 0.625));
+        result[6] = surface_cache_blocker(plane, delta, wall, floor_normal, 0.625, false);
+    }
+  `;
+  const result = new Uint32Array(7);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [1, 1, 0, 0, 0, 1, 0]);
+});
+
+test("RTGI secondary light choices cover the full list in each 16-visit block", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    fn hash(x: u32) -> u32 { return x; }
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        result[id.x] = surface_cache_light_bits(37u, id.x) >> 28u;
+    }
+  `;
+  const result = new Uint32Array(32);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 32, { 0: { 0: result } });
+  assert.equal(new Set(result.subarray(0, 16)).size, 16);
+  assert.equal(new Set(result.subarray(16)).size, 16);
 });
 
 const src_common = readFileSync(
   new URL("../../assets/engine/shaders/gi/src_common.wgsl", import.meta.url),
   "utf8"
 );
+
+test("RTGI rough metal receives broad reflected light without adding a diffuse floor", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn cs() {
+        result[0] = src_indirect_weight(0.0, 1.0);
+        result[1] = src_indirect_weight(1.0, 0.1);
+        result[2] = src_indirect_weight(1.0, 0.7);
+        result[3] = src_indirect_weight(1.0, 1.0);
+        result[4] = src_indirect_weight(0.5, 1.0);
+    }
+  `;
+  const result = new Float32Array(5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.equal(result[0], 1);
+  assert.equal(result[1], 0);
+  assert.ok(result[2] > 0 && result[2] < 1);
+  assert.ok(Math.abs(result[3] - (1 - Math.LN2)) < 1e-6);
+  assert.ok(Math.abs(result[4] - (result[0] + result[3]) / 2) < 1e-6);
+});
 
 test("RTGI covers the azimuth on checkerboard revisits within one history window", () => {
   const source = `
@@ -401,9 +516,12 @@ test("RTGI keeps stationary history through a noisy sample but rejects unreliabl
             result[8] = max(result[8], abs(alternating.x - base.x));
         }
         result[9] = steady.x;
+        result[10] = src_motion_sample(neon, vec4<f32>(base, 4.0), 1.0, 1.0).y;
+        result[11] = src_motion_sample(neon, vec4<f32>(base, 1.0), 1.0, 1.0).y;
+        result[12] = src_motion_sample(neon, vec4<f32>(base, 4.0), 1.0, 0.25).y;
     }
   `;
-  const result = new Float32Array(10);
+  const result = new Float32Array(13);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_history", 1, {
     0: { 0: result },
   });
@@ -414,6 +532,8 @@ test("RTGI keeps stationary history through a noisy sample but rejects unreliabl
   assert.equal(result[7], 0.21875);
   assert.ok(result[8] < 0.01, `alternating sample drift: ${result[8]}`);
   assert.ok(result[9] > 0.33 && result[9] <= 0.375, `eight-frame response: ${result[9]}`);
+  assert.ok(result[10] > 0.25 && result[10] < 1);
+  assert.deepEqual([...result.subarray(11)], [100, 100]);
 });
 
 test("RTGI limits isolated neon hits without desaturating them or clipping supported light", () => {
