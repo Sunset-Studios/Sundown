@@ -94,8 +94,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         pt_params.frame_phase,
         pt_params.sampling_tile_width
     );
-    
-    if (pixel_coords.x >= res.x || pixel_coords.y >= res.y) { return; }
+
+    if pixel_coords.x >= res.x || pixel_coords.y >= res.y { return; }
 
     let pixel_index = pixel_coords.y * res.x + pixel_coords.x;
     var info = path_state[pixel_index];
@@ -104,9 +104,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     // Add visible shadow ray contribution (from previous bounce's NEE)
     // ─────────────────────────────────────────────────────────────────────────
-    if (path_state[pixel_index].state_u32.z == 1u) {
+    if path_state[pixel_index].state_u32.z == 1u {
         let shadow_contrib = safe_clamp_vec3_max(path_state[pixel_index].shadow_radiance.rgb, MAX_NEE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance += vec4<f32>(shadow_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance       += vec4<f32>(shadow_contrib, 0.0);
         path_state[pixel_index].shadow_radiance = vec4<f32>(0.0);
         path_state[pixel_index].state_u32.z = 0u;
     }
@@ -118,7 +118,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     // Handle sky miss - ray escaped the scene
     // ─────────────────────────────────────────────────────────────────────────
-    if (path_state[pixel_index].state_u32.w == 0xffffffffu && path_state[pixel_index].state_u32.y != 0u) {
+    if path_state[pixel_index].state_u32.w == 0xffffffffu && path_state[pixel_index].state_u32.y != 0u {
         let ray_dir = normalize(path_state[pixel_index].direction_tmax.xyz);
         
         // Evaluate environment radiance
@@ -131,7 +131,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         
         // Add sky contribution weighted by path throughput
         let sky_contrib = safe_clamp_vec3_max(sky_radiance, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance += vec4<f32>(sky_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance       += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -140,7 +140,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     // Shade valid surface hit
     // ─────────────────────────────────────────────────────────────────────────
-    if (path_state[pixel_index].state_u32.w != 0xffffffffu && path_state[pixel_index].state_u32.y != 0u) {
+    if path_state[pixel_index].state_u32.w != 0xffffffffu && path_state[pixel_index].state_u32.y != 0u {
         // =====================================================================
         // Material Property Extraction
         // =====================================================================
@@ -149,7 +149,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         var metallic: f32;
         var emissive: f32;
         var reflectance: f32;
-        
+
         let hit_pos = path_state[pixel_index].origin_tmin.xyz;
         let world_n = path_state[pixel_index].normal_section_index.xyz;
         var n = world_n;
@@ -168,7 +168,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Reconstruct UVs from barycentrics if needed
         let has_deferred_uv = (path_state[pixel_index].hit_attr1.x == 0.0 && path_state[pixel_index].hit_attr1.y == 0.0 && path_state[pixel_index].hit_attr1.z == 0.0);
         var base_uv: vec2<f32>;
-        if (has_deferred_uv) {
+        if has_deferred_uv {
             let v0i = u32(path_state[pixel_index].hit_attr0.x);
             let v1i = u32(path_state[pixel_index].hit_attr0.y);
             let v2i = u32(path_state[pixel_index].hit_attr0.z);
@@ -217,7 +217,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let world_b = path_state[pixel_index].hit_attr1.xyz;
         let has_tbn = length(world_t) > 0.0001 && length(world_b) > 0.0001;
         let normal_flags = u32(material.texture_flags1.y);
-        if ((normal_flags & NORMAL_TEXTURE_FLAG_PRESENT) != 0u && has_tbn) {
+        if has_tbn && (normal_flags & NORMAL_TEXTURE_FLAG_PRESENT) != 0u {
             let tbn = mat3x3<f32>(world_t, world_b, world_n);
             let nm = decode_normal_texture_sample(
                 sample_handle_rgba(
@@ -239,7 +239,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let is_bounce_0 = current_bounce == 0u;
         
         // For bounce 0, store primary_albedo and demodulate; otherwise use existing
-        if (is_bounce_0) {
+        if is_bounce_0 {
             path_state[pixel_index].primary_albedo = vec4<f32>(albedo, 1.0);
         }
         let primary_albedo = path_state[pixel_index].primary_albedo.xyz;
@@ -247,16 +247,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // =====================================================================
         // Emissive Contribution (Demodulated at bounce 0)
         // =====================================================================
-        if (emissive > 0.0) {
-            let emissive_radiance = emissive * albedo;
+        if emissive > 0.0 {
+            let emissive_radiance = emitted_radiance(albedo, emissive);
             var emissive_contribution = emissive_radiance * path_state[pixel_index].path_weight.xyz;
             
             // Demodulate at bounce 0: divide by primary_albedo (will be reapplied in output)
-            if (is_bounce_0) {
+            if is_bounce_0 {
                 emissive_contribution = demodulate(emissive_contribution, primary_albedo);
             }
-            
-            path_state[pixel_index].accumulated_radiance += vec4<f32>(
+
+            path_state[pixel_index].accumulated_radiance       += vec4<f32>(
                 safe_clamp_vec3_max(emissive_contribution, MAX_NEE_LUMINANCE), 
                 0.0
             );
@@ -266,8 +266,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // RNG Setup
         // =====================================================================
         var rng = u32(path_state[pixel_index].rng_sample_count.x);
-        if (rng == 0u) { rng = hash(pixel_index ^ u32(frame_info.frame_index)); }
-        else { rng = random_seed(rng); }
+        if rng == 0u { rng = hash(pixel_index ^ u32(frame_info.frame_index)); } else { rng = random_seed(rng); }
 
         // =====================================================================
         // BRDF Setup
@@ -288,12 +287,12 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Direct Lighting via Next Event Estimation (NEE) - Demodulated at bounce 0
         // =====================================================================
         let num_lights = dense_lights_buffer.header.light_count;
-        if (num_lights > 0u) {
+        if num_lights > 0u {
             // Sample one random light
             rng = random_seed(rng);
             let light_idx = u32(rand_float(rng) * f32(num_lights)) % num_lights;
             let light = dense_lights_buffer.lights[light_idx];
-            
+
             let light_dir = get_light_dir(light, hit_pos);
             let attenuation = get_light_attenuation(light, hit_pos);
             
@@ -304,11 +303,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             );
             
             // Light contribution (multiply by num_lights for unbiased estimator)
-            var raw_light_contrib = brdf * light.color.rgb * light.intensity * attenuation
-                * path_state[pixel_index].path_weight.xyz * f32(num_lights);
+            var raw_light_contrib = brdf * light.color.rgb * light.intensity * attenuation * path_state[pixel_index].path_weight.xyz * f32(num_lights);
             
             // Demodulate at bounce 0: divide by primary_albedo (will be reapplied in output)
-            if (is_bounce_0) {
+            if is_bounce_0 {
                 raw_light_contrib = demodulate(raw_light_contrib, primary_albedo);
             }
             let light_contrib = safe_clamp_vec3_max(raw_light_contrib, MAX_NEE_LUMINANCE);
@@ -329,13 +327,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let r2 = rand_float(rng);
         rng = random_seed(rng);
         let r3 = rand_float(rng);
-        
+
         var next_dir: vec3<f32>;
         var pdf: f32;
         var brdf_value: vec3<f32>;
-        
+
         let is_specular_lobe = r3 < specular_prob;
-        if (is_specular_lobe) {
+        if is_specular_lobe {
             // ─────────────────────────────────────────────────────────────────
             // GGX Specular Sampling
             // ─────────────────────────────────────────────────────────────────
@@ -347,7 +345,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             // ─────────────────────────────────────────────────────────────────
             next_dir = sample_uniform_hemisphere(n, r1, r2);
         }
-        
+
         pdf = brdf_pdf(n, v_dir, next_dir, roughness, specular_prob);
 
         // Evaluate full BRDF for sampled direction
@@ -366,15 +364,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // At bounce 0: demodulate BRDF by primary_albedo so path_weight doesn't include it
         // This ensures all subsequent bounce contributions are also demodulated
         var throughput_brdf = brdf_value;
-        if (is_bounce_0) {
+        if is_bounce_0 {
             throughput_brdf = demodulate(brdf_value, primary_albedo);
         }
         let throughput_update = throughput_brdf / safe_pdf;
         let new_path_weight = path_state[pixel_index].path_weight.xyz * throughput_update;
-        
+
         let reached_max_bounces = (path_state[pixel_index].state_u32.x + 1u) > pt_params.max_bounces;
-        
-        if (reached_max_bounces) {
+
+        if reached_max_bounces {
             // Path terminates
             path_state[pixel_index].state_u32.y = 0u;
         } else {

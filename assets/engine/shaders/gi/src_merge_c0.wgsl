@@ -16,6 +16,16 @@ var<workgroup> shared_dirs: array<vec4<f32>, 16>;
 var<workgroup> shared_counts: array<f32, 16>;
 var<workgroup> shared_oct: array<vec4<f32>, 36>;
 var<workgroup> shared_hemisphere: vec4<f32>;
+var<workgroup> shared_peak_limit: f32;
+var<workgroup> shared_guided: vec3<f32>;
+
+// The second brightest measured bin sets a hue-preserving limit for unsupported spikes.
+fn src_limit_direction(rgb: vec3<f32>, count: f32, peak_limit: f32) -> vec3<f32> {
+    let peak = max(rgb.x, max(rgb.y, rgb.z));
+    let support = smoothstep(4.0, 16.0, count);
+    let scale = min(1.0, peak_limit / max(peak, 1e-5));
+    return rgb * mix(scale, 1.0, support);
+}
 
 fn src_lookup_c1(grid: vec3<i32>, lod: u32) -> u32 {
     let kh = src_probe_key_hash(grid, lod);
@@ -50,7 +60,7 @@ fn cs(
         let p = probes[SRC_PROBE_OFFSET_0 + probe_idx];
         let offset = src_parent_offset(p.grid, lane);
         let corner = (p.grid >> vec3<u32>(1u)) + offset;
-        shared_neighbor[lane] = src_lookup_c1(corner, p.lod);
+        shared_neighbor[lane] = src_lookup_c1(corner, p.lod & SRC_LOD_MASK);
         shared_weight[lane] = src_parent_weight(offset);
     }
     if lane < 16u {
@@ -102,16 +112,26 @@ fn cs(
     workgroupBarrier();
 
     if lane == 0u {
+        let guided = cascade_0[SRC_GUIDED_OFFSET + probe_idx];
+        let samples = clamp(guided.w, 1u, SRC_MAX_SLOT_SAMPLES);
+        shared_guided = vec3<f32>(guided.rgb) * (SRC_RADIANCE_INV_SCALE / f32(samples));
         var avg_dir = vec3<f32>(0.0);
         var total_rays = 0.0;
+        var brightest = 0.0;
+        var second = 0.0;
         for (var d = 0u; d < 16u; d++) {
             if shared_i0[d].w > 0.0 {
                 let c = max(shared_counts[d], 1.0);
                 avg_dir = avg_dir + shared_dirs[d].xyz * c;
                 total_rays = total_rays + c;
+                let rgb = shared_i0[d].rgb;
+                let peak = max(rgb.x, max(rgb.y, rgb.z));
+                second = max(second, min(brightest, peak));
+                brightest = max(brightest, peak);
             }
         }
         shared_hemisphere = vec4<f32>(safe_normalize(avg_dir), total_rays);
+        shared_peak_limit = 2.0 + 3.0 * second;
     }
     workgroupBarrier();
 
@@ -119,6 +139,10 @@ fn cs(
         if dot(shared_dirs[lane].xyz, shared_hemisphere.xyz) > 0.0 {
             shared_i0[lane] = vec4<f32>(upper_rad / upper_w, 0.5);
         }
+    }
+    if lane < 16u {
+        let s = shared_i0[lane];
+        shared_i0[lane] = vec4<f32>(src_limit_direction(s.rgb, shared_counts[lane], shared_peak_limit), s.w);
     }
     workgroupBarrier();
 
@@ -141,7 +165,7 @@ fn cs(
         }
         var irr = vec4<f32>(0.0);
         if w_sum > 1e-4 && confidence > 0.0 {
-            irr = vec4<f32>(min(sum / w_sum, vec3<f32>(65504.0)) * confidence, confidence);
+            irr = vec4<f32>(min(sum / w_sum + shared_guided, vec3<f32>(65504.0)) * confidence, confidence);
         }
         shared_oct[lane] = irr;
     }

@@ -28,23 +28,23 @@ fn triangle_area_and_normal(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec4
 @compute @workgroup_size(128)
 fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let node_index = global_id.x;
-    if (node_index >= tlas_bvh_info.bvh2_count) {
+    if node_index >= tlas_bvh_info.bvh2_count {
         return;
     }
 
     let node = tlas_bvh2_bounds[node_index];
-    if (!is_leaf(node)) {
+    if !is_leaf(node) {
         return;
     }
 
     let mesh_id = u32(node.min.w);
-    if (mesh_id == INVALID_IDX) {
+    if mesh_id == INVALID_IDX {
         return;
     }
 
     let mesh_directory_entry = blas_directory[mesh_id];
     let tri_count = mesh_directory_entry.primitive_count;
-    if (tri_count == 0u) {
+    if tri_count == 0u {
         return;
     }
 
@@ -76,7 +76,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let material = material_params[mat_params_index];
 
         let emissive_scalar = material.emission_roughness_metallic_tiling.x;
-        if (emissive_scalar <= 0.0) {
+        if emissive_scalar <= 0.0 {
             continue;
         }
 
@@ -115,14 +115,14 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
             texture_pool_emission,
             lod
         );
-        let emissive_radiance = max(centroid_albedo, vec3<f32>(0.0)) * centroid_emissive;
-        let sampling_weight = luminance(emissive_radiance) * tri_area;
-        if (sampling_weight <= 0.0) {
+        let emissive_radiance = emitted_radiance(max(centroid_albedo, vec3<f32>(0.0)), centroid_emissive);
+        let sampling_weight = emissive_sampling_weight(emissive_radiance, tri_area);
+        if sampling_weight <= 0.0 {
             continue;
         }
 
         let dst = atomicAdd(&emissive_lights_buffer.header.light_count, 1u);
-        if (dst < arrayLength(&emissive_lights_buffer.lights)) {
+        if dst < arrayLength(&emissive_lights_buffer.lights) {
             let centroid = (p0_world + p1_world + p2_world) * (1.0 / 3.0);
             let extent_radius = max(
                 max(length(p0_world - centroid), length(p1_world - centroid)),
@@ -132,6 +132,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
             emissive_lights_buffer.lights[dst].position_radius = vec4<f32>(centroid, extent_radius);
             emissive_lights_buffer.lights[dst].normal_area = vec4<f32>(area_and_normal.xyz, tri_area);
             emissive_lights_buffer.lights[dst].radiance_weight = vec4<f32>(emissive_radiance, sampling_weight);
+            emissive_lights_buffer.lights[dst].triangle = vec4<u32>(entity_resolved, v0i, v1i, v2i);
             let sampling_weight_q = u32(min(sampling_weight * EMISSIVE_WEIGHT_QUANTIZATION, 4294967295.0));
             _ = atomicAdd(&emissive_lights_buffer.header._pad0, sampling_weight_q);
             _ = atomicMax(&emissive_lights_buffer.header._pad1, sampling_weight_q);

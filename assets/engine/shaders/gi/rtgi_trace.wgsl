@@ -4,6 +4,7 @@
 #include "gi/src_common.wgsl"
 #include "acceleration/bvh_ray_traversal.wgsl"
 #include "gi/src_receiver.wgsl"
+#include "gi/rtgi_ray.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
@@ -19,11 +20,6 @@
 @group(1) @binding(11) var depth_texture: texture_2d<f32>;
 @group(1) @binding(12) var normal_texture: texture_2d<f32>;
 @group(1) @binding(13) var motion_texture: texture_2d<f32>;
-
-fn rtgi_ray(origin: vec3<f32>, direction: vec3<f32>, distance: f32) -> Ray {
-    let inverse = select(vec3<f32>(1.0), vec3<f32>(-1.0), direction < vec3<f32>(0.0)) / max(abs(direction), vec3<f32>(1e-8));
-    return Ray(vec4<f32>(origin, 0.0001), vec4<f32>(direction, distance), vec4<f32>(inverse, 0.0));
-}
 
 // Include half a binary16 spacing for motion.z and four binary32 epsilons for world coordinates.
 fn rtgi_origin(position: vec3<f32>, normal: vec3<f32>, correction: f32) -> vec3<f32> {
@@ -133,6 +129,10 @@ fn cs(
     var ray = rtgi_ray(origin, direction, params.max_ray_length);
     let hit = trace_ray_closest(&ray);
     if batch.cache_mode == 0u {
+        ray_work[batch.size + local_index] = RTGIRayWork(
+            vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal)),
+            vec4<u32>(bitcast<vec3<u32>>(direction), 0u)
+        );
         lease = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
     }
     if hit.has_hit == 0u {

@@ -14,11 +14,48 @@
 @group(1) @binding(8) var history_texture: texture_2d<f32>;
 @group(1) @binding(9) var prev_depth_texture: texture_2d<f32>;
 @group(1) @binding(10) var prev_normal_texture: texture_2d<f32>;
+@group(1) @binding(11) var<storage, read_write> edge_history: array<vec4<u32>>;
 
 // Share the already reconstructed receivers instead of rereading the G-buffer in a full-screen pass.
 var<workgroup> tile_diffuse: array<vec4<f32>, 64>;
 var<workgroup> tile_surface: array<vec4<f32>, 64>;
 var<workgroup> tile_normal: array<vec3<f32>, 64>;
+var<workgroup> edge_owner: array<atomic<u32>, 4>;
+
+// A noisy ray is not evidence of disocclusion on a stationary, validated surface.
+fn src_history_count(previous: f32, speed: f32, coverage: f32, difference: f32) -> f32 {
+    let disagreement = smoothstep(0.45, 0.95, difference);
+    let agreement = 1.0 - smoothstep(0.22, 0.45, difference);
+    let motion_penalty = speed * (1.0 - 0.85 * agreement * coverage);
+    let budget = mix(7.0, 3.0, motion_penalty) * (1.0 - disagreement * speed);
+    return 1.0 + min(previous, budget) * coverage;
+}
+
+// Mature history uses [7,8] for a signed trend. Decode before bilinear blending.
+fn src_history_trend(confidence: f32) -> f32 {
+    return select(0.0, 2.0 * confidence - 15.0, confidence >= 7.0);
+}
+
+// Opposite innovations cancel. Repeated changes release the limiter and give
+// the current frame the same weight as a four-sample moving receiver.
+fn src_accumulate(history: vec3<f32>, current: vec3<f32>, count: f32, speed: f32, trend: f32) -> vec4<f32> {
+    let signal = 0.05 + length(history);
+    let delta = (current - history) / signal;
+    let ratio = length(delta);
+    let excess = max(0.0, ratio - 0.04) * 10.0;
+    let positive = max(delta.x, max(delta.y, delta.z));
+    let negative = min(delta.x, min(delta.y, delta.z));
+    let change = select(-1.0, 1.0, positive >= -negative) * min(1.0, ratio * 6.0);
+    let agreement = smoothstep(0.45, 0.75, trend * change);
+    let stationary = 1.0 - speed;
+    let trust = smoothstep(4.0, 7.0, count) * stationary * smoothstep(0.0, 0.2, length(current) / signal);
+    let gain = mix(1.0, inverseSqrt(1.0 + excess * excess), trust);
+    let response = mix(gain / count, 0.25, agreement * trust * (1.0 - smoothstep(1.0, 2.0, ratio)));
+    let next_trend = mix(trend, change, 0.3) * stationary;
+    let retained = mix(count, min(4.0, count), smoothstep(1.0, 1.5, ratio) * trust);
+    let confidence = select(min(retained, 6.99), 7.5 + 0.5 * next_trend, retained >= 7.0);
+    return vec4<f32>(mix(history, current, response), confidence);
+}
 
 // Validate the four history taps independently so a bilinear footprint cannot cross a silhouette.
 fn src_stabilize(
@@ -48,6 +85,7 @@ fn src_stabilize(
     }
     var sum = vec4<f32>(0.0);
     var weight = 0.0;
+    var trend = 0.0;
     for (var i = 0; i < 4; i++) {
         let offset = vec2<i32>(i & 1, i >> 1);
         let weights = select(vec2<f32>(1.0) - f, f, offset != vec2<i32>(0));
@@ -67,10 +105,11 @@ fn src_stabilize(
         }
         let history = textureLoad(history_texture, coord, 0);
         let w = select(0.0, tap_weight, history.w > 0.0);
-        sum = sum + history * w;
+        trend     += src_history_trend(history.w) * w;
+        sum     += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
         weight = weight + w;
     }
-    if weight < 0.6 {
+    if weight < 0.24 {
         return fresh;
     }
     let history = sum / weight;
@@ -79,13 +118,9 @@ fn src_stabilize(
     }
     let speed = smoothstep(1.5, 8.0, length(motion_pixels));
     let difference = length(current - history.rgb) / (0.05 + length(current + history.rgb));
-    let disagreement = smoothstep(0.45, 0.95, difference);
-    let coverage = smoothstep(0.6, 0.98, weight);
-    let agreement = 1.0 - smoothstep(0.22, 0.45, difference);
-    let motion_penalty = speed * (1.0 - 0.85 * agreement * coverage);
-    let budget = mix(15.0, 4.0, motion_penalty) * (1.0 - disagreement * mix(0.8, 1.0, speed));
-    let count = 1.0 + min(history.w, budget) * coverage;
-    return vec4<f32>(mix(history.rgb, current, 1.0 / count), count);
+    let coverage = mix(smoothstep(0.0, 0.25, weight), smoothstep(0.2, 0.55, weight), speed);
+    let count = src_history_count(history.w, speed, coverage, difference);
+    return src_accumulate(history.rgb, current, count, speed, trend / weight);
 }
 
 fn src_lookup_c0(grid: vec3<i32>, lod: u32) -> u32 {
@@ -112,12 +147,13 @@ fn src_sample_lod(position: vec3<f32>, normal: vec3<f32>, oct_local: vec2<f32>, 
     let u = position / ds0 - 0.5;
     let base = vec3<i32>(floor(u));
     let f = u - vec3<f32>(base);
+    let receiver_key = src_receiver_key(lod, normal);
 
     var sum = vec3<f32>(0.0);
     var total_w = 0.0;
     for (var k = 0u; k < 8u; k++) {
         let corner = base + vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
-        let pid = src_lookup_c0(corner, lod);
+        let pid = src_lookup_c0(corner, receiver_key);
         if pid != INVALID_IDX {
             let tile_x = f32(pid % SRC_ATLAS_COLS);
             let tile_y = f32(pid / SRC_ATLAS_COLS);
@@ -160,7 +196,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>, lane: u32) -> vec4<f32> {
     let lo = src_sample_lod(position, geom_normal, oct_local, lod.base);
     var irr = lo.rgb;
     var valid = lo.w > 0.0;
-    if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
+    if lod.base < SRC_MAX_LOD && (lod.blend > 0.0 || !valid) {
         let hi = src_sample_lod(position, geom_normal, oct_local, lod.base + 1u);
         if hi.w > 0.0 && lo.w > 0.0 {
             irr = mix(lo.rgb, hi.rgb, lod.blend);
@@ -169,13 +205,45 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>, lane: u32) -> vec4<f32> {
             valid = true;
         }
     }
+    if !valid && !receiver.planar {
+        let interior = src_select_lod(position, SrcReceiver(geom_normal, true));
+        if interior.base > lod.base + 1u {
+            let support = src_sample_lod(position, geom_normal, oct_local, interior.base);
+            irr = support.rgb;
+            valid = support.w > 0.0;
+        }
+    }
     let metallic = saturate(textureLoad(smra_texture, pixel, 0).b);
     let diffuse = min(irr * (1.0 - metallic), vec3<f32>(65504.0));
     let prev_uv = uv + motion.xy * vec2<f32>(-0.5, 0.5);
     let motion_pixels = (prev_uv - uv) * vec2<f32>(size);
     tile_surface[lane] = vec4<f32>(position, metallic);
     tile_normal[lane] = normal;
-    return src_stabilize(prev_uv, size, motion_pixels, position, normal, geom_normal, diffuse, valid);
+    let result = src_stabilize(prev_uv, size, motion_pixels, position, normal, geom_normal, diffuse, valid);
+    if result.w == 1.0 && dot(motion_pixels, motion_pixels) < 1.0 {
+        atomicMax(&edge_owner[(lane ^ (lane >> 3u)) & 3u], lane + 1u);
+    }
+    return result;
+}
+
+// Subpixel surfaces may be completely absent on alternate jitter phases.
+// Only the winning lane reads and replaces its slot, after the tile barrier.
+fn src_edge_history(pixel: vec2<u32>, size: vec2<u32>, lane: u32, slot: u32, current: vec4<f32>) -> vec4<f32> {
+    let frame = u32(frame_info.frame_index);
+    let tile = (pixel.y >> 3u) * ((size.x + 7u) >> 3u) + (pixel.x >> 3u);
+    let index = tile * 8u + (frame & 1u) * 4u + slot;
+    let position = bitcast<vec3<u32>>(tile_surface[lane].xyz);
+    let normal = pack2x16unorm(encode_octahedral_normalized(tile_normal[lane]));
+    let key = hash(position.x ^ hash(position.y ^ hash(position.z ^ hash(normal ^ hash(lane)))));
+    let entry = edge_history[index];
+    var result = current;
+    if frame - entry.x == 2u && entry.y == key {
+        let previous = vec4<f32>(unpack2x16float(entry.z), unpack2x16float(entry.w));
+        let count = min(previous.w + 1.0, 4.0);
+        result = vec4<f32>(mix(previous.rgb, current.rgb, 1.0 / count), count);
+    }
+    edge_history[index] = vec4<u32>(frame, key, pack2x16float(result.xy), pack2x16float(result.zw));
+    return result;
 }
 
 // Keep supported extrema and thin surfaces. Only bound isolated, low-history estimates.
@@ -184,7 +252,7 @@ fn src_repair(lane: u32, center: vec4<f32>) -> vec4<f32> {
     let normal = tile_normal[lane];
     let tolerance = max(0.005, 0.002 * distance(surface.xyz, view_buffer[u32(frame_info.view_index)].view_position.xyz));
     let xy = vec2<i32>(i32(lane & 7u), i32(lane >> 3u));
-    var lo = vec3<f32>(65504.0);
+    var sum = vec3<f32>(0.0);
     var hi = vec3<f32>(0.0);
     var count = 0u;
     for (var i = 0; i < 9; i++) {
@@ -198,18 +266,21 @@ fn src_repair(lane: u32, center: vec4<f32>) -> vec4<f32> {
         if other.w <= 0.0 || abs(delta.w) > 0.01 || dot(normal, tile_normal[index]) < 0.85 {
             continue;
         }
-        if abs(dot(normal, delta.xyz)) > tolerance || dot(delta.xyz, delta.xyz) > 64.0 * tolerance * tolerance {
+        let gap = max(abs(dot(normal, delta.xyz)), abs(dot(tile_normal[index], delta.xyz)));
+        if gap > tolerance || dot(delta.xyz, delta.xyz) > 64.0 * tolerance * tolerance {
             continue;
         }
-        lo = min(lo, other.rgb);
+        sum       += other.rgb;
         hi = max(hi, other.rgb);
         count++;
     }
     if count < 2u {
         return center;
     }
-    let lower = select(lo * 0.9, vec3<f32>(0.0), center.w > 0.0);
-    return vec4<f32>(clamp(center.rgb, lower, hi * 1.1), center.w);
+    if center.w == 0.0 {
+        return vec4<f32>(sum / f32(count), 1.0);
+    }
+    return vec4<f32>(min(center.rgb, hi * 1.1), center.w);
 }
 
 @compute @workgroup_size(8, 8)
@@ -226,6 +297,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     if inside {
         if value.w < 4.0 && tile_surface[lane].w < 1.0 {
             value = src_repair(lane, value);
+        }
+        let slot = (lane ^ (lane >> 3u)) & 3u;
+        if atomicLoad(&edge_owner[slot]) == lane + 1u {
+            value = src_edge_history(gid.xy, size, lane, slot, value);
         }
         textureStore(diffuse_output, pixel, value);
     }

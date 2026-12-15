@@ -40,5 +40,5 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let p = probes[src_probe_offset(level) + gid.x];
-    src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
+    src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod & SRC_LOD_MASK);
 }

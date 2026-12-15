@@ -23,7 +23,7 @@
 
 #include "gi/surface_cache_lookup.wgsl"
 
-fn rtgi_shade_hit(work: RTGIRayWork) -> RTGIRayWork {
+fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool) -> RTGIRayWork {
     let entity = work.a.x;
     let transform = compact_transforms[entity];
     let v0 = decode_vertex(vertex_buffer[work.a.y]);
@@ -47,13 +47,17 @@ fn rtgi_shade_hit(work: RTGIRayWork) -> RTGIRayWork {
         u32(material.albedo_handle), base_uv, material.albedo,
         u32(material.texture_flags1.x), texture_pool_albedo, 0.0
     ).xyz;
-    let metallic = sample_texture_or_float_param_handle(
-        u32(material.metallic_handle), base_uv, material.emission_roughness_metallic_tiling.z,
-        u32(material.texture_flags1.w), texture_pool_metallic, 0.0
-    );
     let emission = sample_emission_handle(
         u32(material.emission_handle), base_uv, material.emission_roughness_metallic_tiling.x,
         u32(material.texture_flags2.w), texture_pool_emission, 0.0
+    );
+    let emitted = emitted_radiance(albedo, emission) * emission_weight;
+    if emission_only {
+        return RTGIRayWork(vec4<u32>(0u), vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(emitted)), 0u));
+    }
+    let metallic = sample_texture_or_float_param_handle(
+        u32(material.metallic_handle), base_uv, material.emission_roughness_metallic_tiling.z,
+        u32(material.texture_flags1.w), texture_pool_metallic, 0.0
     );
 
     // The cache carries irradiance divided by pi. Applying the hit's diffuse
@@ -68,7 +72,7 @@ fn rtgi_shade_hit(work: RTGIRayWork) -> RTGIRayWork {
         incident = incident + light.color.rgb * light_scale;
     }
     let diffuse = clamp(albedo, vec3<f32>(0.0), vec3<f32>(0.98)) * (1.0 - clamp(metallic, 0.0, 1.0));
-    let radiance = safe_clamp_vec3(albedo * emission + diffuse * incident);
+    let radiance = safe_clamp_vec3(emitted + diffuse * incident);
     return RTGIRayWork(
         vec4<u32>(packed_normal, bitcast<vec3<u32>>(position)),
         vec4<u32>(bitcast<vec3<u32>>(radiance), work.b.w | RTGI_HIT_FLAG)
@@ -84,7 +88,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var traced = ray_work[local_index];
     var hit_distance = -1.0;
+    var primary_weight = 1.0;
+    var guided = vec3<f32>(0.0);
     if batch.cache_mode == 0u && traced.a.x != RTGI_INACTIVE {
+        let guide = ray_work[batch.size + local_index];
+        primary_weight = bitcast<f32>(guide.b.w);
+        if guide.a.x != INVALID_IDX {
+            let sample = rtgi_shade_hit(guide, bitcast<f32>(guide.b.z), true);
+            guided = bitcast<vec3<f32>>(sample.b.xyz);
+        }
         hit_distance = bitcast<f32>(traced.b.w);
         traced.b.w = params.frame;
     }
@@ -102,7 +114,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.b.w = traced.b.w;
     } else if traced.a.x != RTGI_INACTIVE {
-        shaded = rtgi_shade_hit(traced);
+        shaded = rtgi_shade_hit(traced, primary_weight, false);
     }
 
     // Keep directional radiance unweighted until cascade integration.
@@ -112,6 +124,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
             textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
+            let complement = vec2<i32>(pixel.x ^ 1, pixel.y);
+            if u32(complement.x) < params.resolution.x {
+                textureStore(diffuse_output, complement, vec4<f32>(min(guided, vec3<f32>(255.0)), 0.0));
+            }
         }
     }
     ray_work[local_index] = shaded;

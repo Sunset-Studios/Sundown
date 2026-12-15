@@ -1,6 +1,7 @@
 import { SharedFrameInfoBuffer } from "../../../core/shared_data.js";
 import { FragmentGpuBuffer } from "../../../core/ecs/solar/memory.js";
 import { RenderPassFlags } from "../../renderer_types.js";
+import { EMISSIVE_LIGHT_WORD_STRIDE } from "../../pipelines/light_sampling_pipeline.js";
 import {
   register_material_buffers,
   register_scene_lighting_data,
@@ -12,7 +13,10 @@ const UPDATE_SLICES = 4;
 const CELL_WORDS = 16;
 const RAY_WORDS = 8;
 const WORKGROUP_SIZE = 128;
-export const RTGI_PIXEL_BATCH_SIZE = 524288;
+// A primary ray and its emitter sample share the existing 16 MiB wavefront budget.
+export const RTGI_PIXEL_BATCH_SIZE = 262144;
+// One eight-slot bucket per ray record in the shared buffer's reserved tail.
+const EMITTER_BUCKETS = 8192;
 
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl" } } };
@@ -38,6 +42,8 @@ export class SurfaceCacheTraceBatch {
     this.trace_name = `${name}_trace`;
     this.shade_name = `${name}_shade`;
     this.feedback_name = `${name}_feedback`;
+    this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_emissive_prepare`;
+    this.cache_mode = cache_mode;
     this.trace_pass = { shader_setup: trace_shader, inputs: Array(14), outputs: Array(1) };
     this.shade_pass = { shader_setup: shade_shader, inputs: Array(15), outputs: Array(2) };
     this.feedback_pass = {
@@ -48,7 +54,13 @@ export class SurfaceCacheTraceBatch {
     };
     this.prepare_pass = cache_mode
       ? { shader_setup: prepare_shader, inputs: Array(4), outputs: Array(1) }
-      : null;
+      : {
+          shader_setup: {
+            pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
+          },
+          inputs: Array(14),
+          outputs: Array(1),
+        };
     this.execute = (graph, frame_data) =>
       graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
     this.upload = (graph) => graph.get_physical_buffer(this.uniform).write_raw(this.data);
@@ -63,21 +75,14 @@ export class SurfaceCacheTraceBatch {
     this.uniform = graph.create_buffer(this.uniform_config);
     graph.add_pass(this.uniform_config.name, RenderPassFlags.GraphLocal, {}, this.upload);
 
-    if (this.prepare_pass) {
-      // Stage only cache origins so the BVH traversal stays within WebGPU's
-      // storage-binding limit without an extra full-resolution pixel pass.
-      const prepare = this.prepare_pass.inputs;
-      prepare[0] = cache.params;
-      prepare[1] = this.uniform;
+    const prepare = this.prepare_pass.inputs;
+    prepare[0] = cache.params;
+    prepare[1] = this.uniform;
+    if (this.cache_mode) {
       prepare[2] = cache.cells;
       prepare[3] = cache.ray_work;
       this.prepare_pass.outputs[0] = cache.ray_work;
-      graph.add_pass(
-        "surface_cache_prepare",
-        RenderPassFlags.Compute,
-        this.prepare_pass,
-        this.execute
-      );
+      graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute);
     }
 
     const trace = this.trace_pass.inputs;
@@ -97,6 +102,16 @@ export class SurfaceCacheTraceBatch {
     trace[13] = frame.motion;
     this.trace_pass.outputs[0] = cache.ray_work;
     graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
+
+    if (!this.cache_mode) {
+      for (let i = 2; i < 10; i++) prepare[i] = trace[i];
+      prepare[10] = frame.emissive_lights;
+      prepare[11] = frame.motion;
+      prepare[12] = frame.prev_normal;
+      prepare[13] = frame.history;
+      this.prepare_pass.outputs[0] = cache.ray_work;
+      graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute);
+    }
 
     const shade = this.shade_pass.inputs;
     shade[0] = cache.params;
@@ -134,7 +149,7 @@ export class SurfaceRadianceCache {
     this.params_data = new Uint32Array(8);
     this.params_floats = new Float32Array(this.params_data.buffer);
     this.params_data[3] = CELL_COUNT;
-    this.params_floats[4] = 0.5; // World-space cell edge length.
+    this.params_floats[4] = 0.625; // World-space cell edge length.
     this.params_floats[5] = 128; // Maximum GI ray distance.
     this.params_data[6] = 48; // Frames since the last primary ray reached this chain.
     this.params_floats[7] = 16; // Capped sample count for the running mean.
@@ -150,7 +165,18 @@ export class SurfaceRadianceCache {
       usage: GPUBufferUsage.STORAGE,
       force: true,
     };
-    this.work_config = { name: "rtgi_ray_work", size: 0, usage: GPUBufferUsage.STORAGE };
+    this.work_config = {
+      name: "rtgi_ray_work",
+      size: 0,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    };
+    this.bin_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin.wgsl" } } },
+      inputs: Array(2),
+      outputs: Array(1),
+    };
+    this.bin_emitters = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch(this.bin_groups, 1, 1);
     this.debug_config = {
       name: "surface_cache_debug_output",
       format: "rgba16float",
@@ -165,12 +191,24 @@ export class SurfaceRadianceCache {
           Math.ceil(this.debug_config.height / 8),
           1
         );
-    this.upload = (graph) => graph.get_physical_buffer(this.params).write_raw(this.params_data);
+    this.upload = (graph, _frame_data, encoder) => {
+      graph.get_physical_buffer(this.params).write_raw(this.params_data);
+      const work = graph.get_physical_buffer(this.ray_work).buffer;
+      encoder.clearBuffer(work, work.size - EMITTER_BUCKETS * RAY_WORDS * 4);
+    };
     this.update_batch = new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
     this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
+    this.publish_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/surface_cache_publish.wgsl" } } },
+      inputs: Array(1),
+      outputs: Array(1),
+      b_force_keep_pass: true,
+    };
+    this.publish = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch(CELL_COUNT / WORKGROUP_SIZE, 1, 1);
   }
 
-  begin_frame(graph, width, height, pixel_count) {
+  begin_frame(graph, width, height, pixel_count, emissive_lights) {
     this.params_data[0] = width;
     this.params_data[1] = height;
     this.params_data[2] = (SharedFrameInfoBuffer.get_frame_index() % 0x7fffffff) + 1;
@@ -181,9 +219,9 @@ export class SurfaceRadianceCache {
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
     const ray_capacity = Math.max(
       this.update_batch.data[1],
-      Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
+      2 * Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
     );
-    const work_size = ray_capacity * RAY_WORDS;
+    const work_size = (ray_capacity + EMITTER_BUCKETS) * RAY_WORDS;
     this.work_config.force = work_size > this.work_config.size;
     this.work_config.size = Math.max(work_size, this.work_config.size);
     this.ray_work = graph.create_buffer(this.work_config);
@@ -193,11 +231,26 @@ export class SurfaceRadianceCache {
     this.materials = register_material_buffers(graph);
     this.textures = register_texture_pools(graph);
     this.lighting = register_scene_lighting_data(graph);
+    const capacity = Math.min(
+      65536,
+      Math.floor((graph.get_resource_config(emissive_lights).size - 4) / EMISSIVE_LIGHT_WORD_STRIDE)
+    );
+    this.bin_groups = Math.ceil(capacity / WORKGROUP_SIZE);
+    this.bin_pass.inputs[0] = emissive_lights;
+    this.bin_pass.inputs[1] = this.bin_pass.outputs[0] = this.ray_work;
     graph.add_pass("surface_cache_upload_params", RenderPassFlags.GraphLocal, {}, this.upload);
+    graph.add_pass("rtgi_emissive_bin", RenderPassFlags.Compute, this.bin_pass, this.bin_emitters);
   }
 
   add_passes(graph, frame) {
     this.update_batch.add_passes(graph, this, frame);
+    this.publish_pass.inputs[0] = this.publish_pass.outputs[0] = this.cells;
+    graph.add_pass(
+      "surface_cache_publish",
+      RenderPassFlags.Compute,
+      this.publish_pass,
+      this.publish
+    );
   }
 
   invalidate() {

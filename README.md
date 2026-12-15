@@ -84,13 +84,15 @@ and report details.
   Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
   baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,
   dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
-  ray casting. GI is off by default. Set `renderer.gi.enabled=true` to enable
-  the default strategy (`renderer.gi.strategy=rtgi`).
-  RTGI traces one pixel per 2×2 tile, covering all four pixels over four frames.
-  Each visit samples a new direction. World-space Split Radiance Cascades
-  shade every pixel, using geometry and lighting agreement to reduce noise
-  during motion. A surface cache checks both surface planes before reusing
-  later bounces.
+  ray casting. Set `renderer.gi.enabled=true` to use the default strategy
+  (`renderer.gi.strategy=rtgi`).
+  RTGI covers each 2×2 tile in two frames. Nearby receivers share emissive
+  triangle candidates and test visibility independently, with extra samples
+  for bright emitters and newly exposed receivers. Multiple importance
+  sampling combines those samples with hemisphere rays. World-space Split
+  Radiance Cascades shade every pixel with up to eight effective frames of
+  diffuse history. The filter suppresses isolated flashes and responds faster
+  to sustained lighting changes. A surface cache reuses later bounces.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
