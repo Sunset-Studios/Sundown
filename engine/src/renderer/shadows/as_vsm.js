@@ -159,6 +159,8 @@ const shadow_atlas_buf_config = {
   usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
 };
 
+// Only clipmap raster passes require this target. Clear it on attachment,
+// including when the previous frame had no raster work.
 const dummy_depth_image_config = {
   name: "shadow_dummy_depth",
   format: depth32float_format,
@@ -166,6 +168,7 @@ const dummy_depth_image_config = {
   height: 0, // filled at runtime
   usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   depth_clear: 0.0,
+  load_op: load_op_clear,
 };
 
 const light_draw_uniform_configs = [];
@@ -570,11 +573,6 @@ export class AdaptiveSparseVirtualShadowMaps {
           this.clip0_extent, // clip0_extent
         ])
       );
-
-      // The dummy depth target is cleared for every clipmap raster pass and then
-      // consumed immediately by the depth-to-atlas resolve compute pass.
-      const depth_dummy_image = graph.get_physical_image(this.dummy_depth_image);
-      depth_dummy_image.config.load_op = load_op_clear;
     });
 
     // ────────────────────────────────────────────────────────────────
@@ -894,9 +892,6 @@ export class AdaptiveSparseVirtualShadowMaps {
         const bitmask = graph.get_physical_buffer(this.bitmask_buf);
         const bitmask_raw = new Uint32Array(this.bitmask_u32_count);
         bitmask.write_raw(bitmask_raw);
-
-        const depth_dummy_image = graph.get_physical_image(this.dummy_depth_image);
-        depth_dummy_image.config.load_op = load_op_clear;
       }
     );
   }

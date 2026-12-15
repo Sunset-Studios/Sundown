@@ -214,6 +214,15 @@ fn src_select_lod(position: vec3<f32>, receiver: SrcReceiver) -> SrcLod {
     return SrcLod(lod, blend);
 }
 
+// Very rough conductors reflect a broad lobe that the irradiance atlas can
+// approximate. Fade in as SSR cuts out at roughness 0.7. For unit F0, the
+// single-scatter GGX integral at normal incidence reaches 1 - ln(2) at alpha 1.
+fn src_indirect_weight(metallic: f32, roughness: f32) -> f32 {
+    let r = clamp(roughness, 0.0, 1.0);
+    let broad_reflection = smoothstep(0.5, 0.7, r) * (1.0 - 0.69314718 * r * r);
+    return mix(1.0, broad_reflection, clamp(metallic, 0.0, 1.0));
+}
+
 // C0 stores cosine-weighted emitter samples. Keep different receiving faces
 // apart in a shared voxel; the directional parent cascades only need the LOD.
 fn src_receiver_key(lod: u32, normal: vec3<f32>) -> u32 {
