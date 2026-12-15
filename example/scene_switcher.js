@@ -16,11 +16,15 @@ export class SceneSwitcher extends SimulationLayer {
     this.name = name;
   }
 
-  async update(delta_time) {
-    super.update(delta_time);
+  // Let the console consume Enter first, then switch between frames so the new
+  // scene gets a full simulation update before its first render.
+  post_update(delta_time) {
+    super.post_update(delta_time);
 
     if (InputProvider.get_action(InputKey.K_Return)) {
-      await this.set_scene_index((this.current_scene_index + 1) % this.scenes.length);
+      queueMicrotask(() =>
+        this.set_scene_index((this.current_scene_index + 1) % this.scenes.length)
+      );
     }
   }
 
