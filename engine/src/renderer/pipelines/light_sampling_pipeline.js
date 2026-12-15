@@ -3,7 +3,7 @@ import { RenderPassFlags } from "../renderer_types.js";
 import { register_material_buffers, register_texture_pools } from "../render_graph_utils.js";
 
 const COMPUTE_WORKGROUP_SIZE = 128;
-const EMISSIVE_LIGHT_WORD_STRIDE = 12;
+export const EMISSIVE_LIGHT_WORD_STRIDE = 16;
 const LIGHT_LIST_HEADER_WORD_COUNT = 4;
 const EMPTY_LIGHT_LIST_HEADER = new Uint32Array(LIGHT_LIST_HEADER_WORD_COUNT);
 
@@ -70,7 +70,9 @@ export class LightSamplingPipeline {
     // Pack the two instance lookups into one binding to keep compaction within
     // 10 storage buffers, including globals. This costs one dispatch and 8 bytes
     // per primitive slot; the graph reuses the allocation until capacity grows.
-    const primitive_slot_capacity = Math.floor(render_graph.get_resource_config(entity_index_lookup).size / 4);
+    const primitive_slot_capacity = Math.floor(
+      render_graph.get_resource_config(entity_index_lookup).size / 4
+    );
     const emissive_light_instances = render_graph.create_buffer({
       name: "emissive_light_instances",
       size: Math.max(1, primitive_slot_capacity) * 2,
@@ -83,7 +85,12 @@ export class LightSamplingPipeline {
       RenderPassFlags.Compute,
       {
         shader_setup: prepare_emissive_light_instances_shader_setup,
-        inputs: [tlas_bvh_info, entity_index_lookup, material_buffers.material_offsets_buffer, emissive_light_instances],
+        inputs: [
+          tlas_bvh_info,
+          entity_index_lookup,
+          material_buffers.material_offsets_buffer,
+          emissive_light_instances,
+        ],
         outputs: [emissive_light_instances],
       },
       (graph, frame_data) => {

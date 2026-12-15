@@ -35,15 +35,21 @@ fn src_lookup_local(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
-fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit_dist: f32, lod: u32) {
+fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit_dist: f32, lod: u32, guided: vec3<u32>, normal: vec3<f32>) {
     let ds0 = src_spacing(0u, lod);
     let t0 = SRC_T0_RATIO * ds0;
     let t1 = 4.0 * t0;
     let t2 = 16.0 * t0;
 
     let g0 = vec3<i32>(floor(position / ds0));
-    let p0 = src_lookup_local(0u, g0, lod);
+    let p0 = src_lookup_local(0u, g0, src_receiver_key(lod, normal));
     if p0 != INVALID_IDX {
+        let extra = SRC_GUIDED_OFFSET + p0;
+        if atomicAdd(&cascade_0[extra].beta_count, 1u) < SRC_MAX_SLOT_SAMPLES && any(guided != vec3<u32>(0u)) {
+            atomicAdd(&cascade_0[extra].r, guided.x);
+            atomicAdd(&cascade_0[extra].g, guided.y);
+            atomicAdd(&cascade_0[extra].b, guided.z);
+        }
         let s0 = p0 * 16u + src_dir_index(oct_uv, 0u);
         let below_cap = (atomicLoad(&cascade_0[s0].beta_count) & 0xffffu) < SRC_MAX_SLOT_SAMPLES;
         if hit_dist <= t0 {
@@ -144,8 +150,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stable_pos = src_unjittered_position(pixel, size, position, receiver.normal, ds0);
     let oct_uv = encode_octahedral_normalized(src_world_ray_dir(stable_pos, receiver.normal, ds0));
     let q_rgb = vec3<u32>(clamp(ray.rgb, vec3<f32>(0.0), vec3<f32>(255.0)) * SRC_RADIANCE_SCALE);
-    src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base);
+    let complement = vec2<i32>(pixel.x ^ 1, pixel.y);
+    var guided = vec3<u32>(0u);
+    if u32(complement.x) < size.x {
+        guided = vec3<u32>(textureLoad(ray_radiance, complement, 0).rgb * SRC_RADIANCE_SCALE);
+    }
+    src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base, guided, receiver.normal);
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
-        src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base + 1u);
+        src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base + 1u, guided, receiver.normal);
     }
 }

@@ -17,9 +17,7 @@ const taa_output_image_config = {
   width: 0,
   height: 0,
   usage:
-    GPUTextureUsage.STORAGE_BINDING |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.COPY_SRC,
+    GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
   force: false,
 };
 
@@ -43,6 +41,7 @@ export class TemporalAntiAliasing {
     depth_texture,
     prev_depth_texture,
     normal_texture,
+    prev_normal_texture,
     force_recreate = false
   ) {
     if (force_recreate) {
@@ -73,6 +72,7 @@ export class TemporalAntiAliasing {
           normal_texture,
           this.output_image,
           params,
+          prev_normal_texture,
         ],
         outputs: [this.output_image],
         shader_setup: taa_resolve_shader_setup,

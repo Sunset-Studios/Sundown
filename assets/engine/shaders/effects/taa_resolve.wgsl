@@ -14,6 +14,7 @@ struct TAAParams {
 @group(1) @binding(5) var normal_tex: texture_2d<f32>;
 @group(1) @binding(6) var output_tex: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(7) var<uniform> params: TAAParams;
+@group(1) @binding(8) var prev_normal_tex: texture_2d<f32>;
 
 const FLT_EPSILON = 1e-6;
 const AABB_EXPAND_FACTOR = 0.12;
@@ -34,7 +35,7 @@ fn clip_aabb(aabb_min: vec3<f32>, aabb_max: vec3<f32>, q: vec4<f32>) -> vec4<f32
     let offset = q.xyz - center;
     let unit = abs(offset / extents);
     let max_unit = max(unit.x, max(unit.y, unit.z));
-    let clipped = center + offset / max_unit;
+    let clipped = center + offset / max(1.0, max_unit);
     return select(q, vec4<f32>(clipped, q.a), max_unit > 1.0);
 }
 
@@ -50,16 +51,56 @@ fn sample_current_rgb(uv: vec2<f32>) -> vec3<f32> {
     return sample_current(uv).rgb;
 }
 
-fn sample_motion(uv: vec2<f32>) -> vec2<f32> {
-    return textureSampleLevel(motion_tex, clamped_sampler, uv, 0.0).xy;
+// prev_lighting stores the previous jittered input, not the unjittered resolve.
+fn taa_history_uv(current_sample_uv: vec2<f32>, motion: vec2<f32>) -> vec2<f32> {
+    return current_sample_uv + motion * vec2<f32>(-0.5, 0.5);
 }
 
-fn sample_depth(uv: vec2<f32>) -> f32 {
-    return textureSampleLevel(depth_tex, non_filtering_sampler, uv, 0.0).r;
+// Select a real foreground velocity instead of interpolating motion across a silhouette.
+fn taa_foreground(coord: vec2<i32>, jitter: vec2<f32>, resolution: vec2<u32>) -> vec2<i32> {
+    var nearest = coord;
+    var depth = textureLoad(depth_tex, coord, 0).r;
+    let step_dir = vec2<i32>(sign(jitter));
+    for (var i = 1; i < 4; i++) {
+        let tap = coord + step_dir * vec2<i32>(i & 1, i >> 1);
+        if any(vec2<u32>(tap) >= resolution) {
+            continue;
+        }
+        let candidate = textureLoad(depth_tex, tap, 0).r;
+        if candidate < depth {
+            nearest = tap;
+            depth = candidate;
+        }
+    }
+    return nearest;
 }
 
-fn sample_normal(uv: vec2<f32>) -> vec3<f32> {
-    return textureSampleLevel(normal_tex, clamped_sampler, uv, 0.0).xyz;
+fn taa_static_view(view: u32) -> bool {
+    let v = view_buffer[view];
+    return all(v.view_matrix[0] == v.prev_view_matrix[0]) && all(v.view_matrix[1] == v.prev_view_matrix[1]) && all(v.view_matrix[2] == v.prev_view_matrix[2]) && all(v.view_matrix[3] == v.prev_view_matrix[3]) && all(v.projection_matrix[0] == v.prev_projection_matrix[0]) && all(v.projection_matrix[1] == v.prev_projection_matrix[1]) && all(v.projection_matrix[2].zw == v.prev_projection_matrix[2].zw) && all(v.projection_matrix[3] == v.prev_projection_matrix[3]);
+}
+
+// Opposite jitter phases may cover different layers at the center. Require
+// depth overlap somewhere in their bilinear footprints before pairing them.
+fn taa_shared_coverage(coord: vec2<i32>, jitter: vec2<f32>, resolution: vec2<u32>) -> bool {
+    let direction = vec2<i32>(sign(jitter));
+    let last = vec2<i32>(resolution) - 1;
+    var lower = vec2<f32>(1.0);
+    var upper = vec2<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let step_xy = direction * vec2<i32>(i & 1, i >> 1);
+        let depths = vec2<f32>(
+            textureLoad(depth_tex, clamp(coord + step_xy, vec2<i32>(0), last), 0).r,
+            textureLoad(prev_depth_tex, clamp(coord - step_xy, vec2<i32>(0), last), 0).r
+        );
+        lower = min(lower, depths);
+        upper = max(upper, depths);
+        let tolerance = max(2.4e-7, (1.0 - min(depths.x, depths.y)) * POSITION_REJECT_DISTANCE_SCALE);
+        if max(lower.x, lower.y) <= min(upper.x, upper.y) + tolerance {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn fxaa_current(uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
@@ -81,7 +122,7 @@ fn fxaa_current(uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
     let luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
     let luma_range = luma_max - luma_min;
 
-    if (luma_range < max(FXAA_EDGE_THRESHOLD_MIN, luma_max * FXAA_EDGE_THRESHOLD)) {
+    if luma_range < max(FXAA_EDGE_THRESHOLD_MIN, luma_max * FXAA_EDGE_THRESHOLD) {
         return rgb_m;
     }
 
@@ -100,14 +141,8 @@ fn fxaa_current(uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
         vec2<f32>(FXAA_SPAN_MAX)
     ) * inv_resolution;
 
-    let rgb_a = 0.5 * (
-        sample_current_rgb(uv + dir * (1.0 / 3.0 - 0.5)) +
-        sample_current_rgb(uv + dir * (2.0 / 3.0 - 0.5))
-    );
-    let rgb_b = 0.5 * rgb_a + 0.25 * (
-        sample_current_rgb(uv + dir * -0.5) +
-        sample_current_rgb(uv + dir * 0.5)
-    );
+    let rgb_a = 0.5 * (sample_current_rgb(uv + dir * (1.0 / 3.0 - 0.5)) + sample_current_rgb(uv + dir * (2.0 / 3.0 - 0.5)));
+    let rgb_b = 0.5 * rgb_a + 0.25 * (sample_current_rgb(uv + dir * -0.5) + sample_current_rgb(uv + dir * 0.5));
     let luma_b = luminance(rgb_b);
 
     return select(rgb_b, rgb_a, luma_b < luma_min || luma_b > luma_max);
@@ -116,12 +151,7 @@ fn fxaa_current(uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
 fn sharpen_resolve(color: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
     let inv_resolution = 1.0 / vec2<f32>(f32(resolution.x), f32(resolution.y));
     let center = sample_current_rgb(uv);
-    let blur =
-        center * 4.0 +
-        sample_current_rgb(uv + vec2<f32>(1.0, 0.0) * inv_resolution) +
-        sample_current_rgb(uv + vec2<f32>(-1.0, 0.0) * inv_resolution) +
-        sample_current_rgb(uv + vec2<f32>(0.0, 1.0) * inv_resolution) +
-        sample_current_rgb(uv + vec2<f32>(0.0, -1.0) * inv_resolution);
+    let blur = center * 4.0 + sample_current_rgb(uv + vec2<f32>(1.0, 0.0) * inv_resolution) + sample_current_rgb(uv + vec2<f32>(-1.0, 0.0) * inv_resolution) + sample_current_rgb(uv + vec2<f32>(0.0, 1.0) * inv_resolution) + sample_current_rgb(uv + vec2<f32>(0.0, -1.0) * inv_resolution);
     let detail = center - blur * 0.125;
     return max(vec3<f32>(0.0), color + detail * SHARPEN_STRENGTH);
 }
@@ -129,7 +159,7 @@ fn sharpen_resolve(color: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>) -> ve
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let resolution = textureDimensions(current_color_tex);
-    if (gid.x >= resolution.x || gid.y >= resolution.y) {
+    if gid.x >= resolution.x || gid.y >= resolution.y {
         return;
     }
 
@@ -139,55 +169,53 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let previous_jitter_uv = ndc_jitter_to_uv(params.previous_jitter_ndc);
     let current_sample_uv = uv + current_jitter_uv;
     let current_raw = sample_current(current_sample_uv);
-    let current = vec4<f32>(fxaa_current(current_sample_uv, resolution), current_raw.a);
+    let view_index = u32(frame_info.view_index);
+    let foreground = taa_foreground(coord, current_jitter_uv, resolution);
+    let motion = textureLoad(motion_tex, foreground, 0).xy;
+    let prev_gbuffer_uv = taa_history_uv(current_sample_uv, motion);
+    let velocity = prev_gbuffer_uv - (uv + previous_jitter_uv);
+    let depth = textureLoad(depth_tex, foreground, 0).r;
+    let base_feedback = clamp(params.feedback_history_valid.x, 0.5, 1.0);
+    let still = length(velocity * vec2<f32>(resolution)) < 0.025 || depth >= 1.0;
+    if params.feedback_history_valid.y > 0.5 && still && taa_static_view(view_index) && taa_shared_coverage(coord, current_jitter_uv, resolution) {
+        let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + previous_jitter_uv, 0.0);
+        let pair = mix(previous.rgb, current_raw.rgb, base_feedback);
+        textureStore(output_tex, coord, vec4<f32>(pair, current_raw.a));
+        return;
+    }
+    let spatial = fxaa_current(current_sample_uv, resolution);
+    let peak = max(max(spatial, current_raw.rgb), vec3<f32>(0.0));
+    let hdr_edge = smoothstep(1.0, 3.0, max(peak.x, max(peak.y, peak.z)));
+    let current = vec4<f32>(mix(spatial, current_raw.rgb, hdr_edge), current_raw.a);
 
     var neighborhood_min = current.rgb;
     var neighborhood_max = current.rgb;
 
     for (var y = -1; y <= 1; y = y + 1) {
         for (var x = -1; x <= 1; x = x + 1) {
-            let tap_uv =
-                current_sample_uv +
-                vec2<f32>(f32(x), f32(y)) / vec2<f32>(f32(resolution.x), f32(resolution.y));
+            let tap_uv = current_sample_uv + vec2<f32>(f32(x), f32(y)) / vec2<f32>(f32(resolution.x), f32(resolution.y));
             let tap = sample_current(tap_uv).rgb;
             neighborhood_min = min(neighborhood_min, tap);
             neighborhood_max = max(neighborhood_max, tap);
         }
     }
 
-    let motion = sample_motion(current_sample_uv);
-    let prev_gbuffer_uv =
-        current_sample_uv +
-        vec2<f32>(-0.5 * motion.x, 0.5 * motion.y);
-    let prev_history_uv = prev_gbuffer_uv - previous_jitter_uv;
-    let prev_in_bounds =
-        all(prev_history_uv >= vec2<f32>(0.0)) &&
-        all(prev_history_uv <= vec2<f32>(1.0)) &&
-        all(prev_gbuffer_uv >= vec2<f32>(0.0)) &&
-        all(prev_gbuffer_uv <= vec2<f32>(1.0));
+    let prev_in_bounds = all(prev_gbuffer_uv >= vec2<f32>(0.0)) && all(prev_gbuffer_uv <= vec2<f32>(1.0));
 
-    let view_index = u32(frame_info.view_index);
-    let depth = sample_depth(current_sample_uv);
-    let prev_coord = uv_to_coord(prev_gbuffer_uv, resolution);
+    let foreground_uv = coord_to_uv(foreground, resolution);
+    let prev_coord = uv_to_coord(taa_history_uv(foreground_uv, motion), resolution);
     let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
-    let finite_depth = depth < 0.9999 && prev_depth < 0.9999;
-    let current_world_position = reconstruct_world_position(current_sample_uv, depth, view_index);
-    let previous_world_position = reconstruct_prev_world_position(prev_gbuffer_uv, prev_depth, view_index);
+    let current_world_position = reconstruct_world_position(foreground_uv, depth, view_index);
+    let previous_world_position = reconstruct_prev_world_position(coord_to_uv(prev_coord, resolution), prev_depth, view_index);
     let view_distance = distance(view_buffer[view_index].view_position.xyz, current_world_position);
     let position_threshold = max(POSITION_REJECT_MIN, view_distance * POSITION_REJECT_DISTANCE_SCALE);
-    let position_valid =
-        !finite_depth ||
-        distance(current_world_position, previous_world_position) <= position_threshold;
+    let position_valid = depth < 1.0 && prev_depth < 1.0 && distance(current_world_position, previous_world_position) <= position_threshold;
 
-    let normal = sample_normal(current_sample_uv);
-    let has_surface = length(normal) > 0.0;
-    let history_available =
-        params.feedback_history_valid.y > 0.5 &&
-        prev_in_bounds &&
-        position_valid &&
-        (has_surface || depth < 0.9999);
+    let normal = textureLoad(normal_tex, foreground, 0).xyz;
+    let prev_normal = textureLoad(prev_normal_tex, prev_coord, 0).xyz;
+    let history_available = params.feedback_history_valid.y > 0.5 && prev_in_bounds && position_valid && dot(normal, prev_normal) >= 0.94;
 
-    let history = textureSampleLevel(history_color_tex, clamped_sampler, prev_history_uv, 0.0);
+    let history = textureSampleLevel(history_color_tex, clamped_sampler, prev_gbuffer_uv, 0.0);
     let extent = neighborhood_max - neighborhood_min;
     let margin = max(extent * AABB_EXPAND_FACTOR, vec3<f32>(AABB_EXPAND_MIN));
     let clipped_history = clip_aabb(
@@ -199,14 +227,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lum_current = luminance(current.rgb);
     let lum_history = luminance(clipped_history.rgb);
     let lum_delta = abs(lum_current - lum_history) / max(max(lum_current, lum_history), 0.00001);
-    let velocity_alpha = clamp(length(motion) * VELOCITY_REJECT_SCALE, 0.0, 1.0);
-    let luminance_alpha = clamp(lum_delta * 0.5, 0.0, 1.0);
-    let base_feedback = clamp(params.feedback_history_valid.x, 0.5, 1.0);
+    let velocity_alpha = clamp(2.0 * length(velocity) * VELOCITY_REJECT_SCALE, 0.0, 1.0);
+    let reactive = smoothstep(1.0, 4.0, max(lum_current, lum_history));
+    let luminance_alpha = mix(0.5, 1.0, reactive) * smoothstep(0.25, 0.8, lum_delta);
     let feedback = clamp(max(base_feedback, max(velocity_alpha, luminance_alpha)), 0.5, 1.0);
 
     let resolved = mix(clipped_history.rgb, current.rgb, feedback);
     let temporal_color = select(current.rgb, resolved, history_available);
-    let output_color = sharpen_resolve(temporal_color, current_sample_uv, resolution);
+    let output_color = mix(sharpen_resolve(temporal_color, current_sample_uv, resolution), temporal_color, hdr_edge);
 
     textureStore(output_tex, coord, vec4<f32>(output_color, current_raw.a));
 }

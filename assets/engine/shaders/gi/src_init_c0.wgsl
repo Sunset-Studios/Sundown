@@ -61,9 +61,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let lod = src_select_lod(position, receiver);
     let ds0 = src_spacing(0u, lod.base);
     let stable_pos = src_unjittered_position(pixel, size, position, receiver.normal, ds0);
-    src_insert_c0(vec3<i32>(floor(stable_pos / ds0)), lod.base);
+    src_insert_c0(vec3<i32>(floor(stable_pos / ds0)), src_receiver_key(lod.base, receiver.normal));
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
         let ds_next = src_spacing(0u, lod.base + 1u);
-        src_insert_c0(vec3<i32>(floor(stable_pos / ds_next)), lod.base + 1u);
+        src_insert_c0(vec3<i32>(floor(stable_pos / ds_next)), src_receiver_key(lod.base + 1u, receiver.normal));
     }
 }

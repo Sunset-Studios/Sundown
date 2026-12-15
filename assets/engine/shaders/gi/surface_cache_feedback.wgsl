@@ -57,7 +57,6 @@ fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
     cells[free_index].key = key;
     cells[free_index].irradiance = vec4<f32>(0.0);
     atomicStore(&cells[free_index].checksum, key_hash.checksum);
-    atomicStore(&cells[free_index].lease, lease);
 }
 
 @compute @workgroup_size(128, 1, 1)

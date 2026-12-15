@@ -52,19 +52,16 @@ fn sample_weighted_emissive_light(
     let uniform_rand = rand_float((*rng));
     var selected_emissive_idx = u32(uniform_rand * f32(safe_emissive_count)) % safe_emissive_count;
 
-    if (num_emissive_lights == 0u) {
+    if num_emissive_lights == 0u {
         return selected_emissive_idx;
     }
 
-    let total_sampling_weight =
-        f32(emissive_lights_buffer.header._pad0) * EMISSIVE_WEIGHT_QUANTIZATION_INV;
-    let max_sampling_weight =
-        f32(emissive_lights_buffer.header._pad1) * EMISSIVE_WEIGHT_QUANTIZATION_INV;
-    let can_use_weighted_sampling =
-        total_sampling_weight > 0.0 && max_sampling_weight > 0.0;
+    let total_sampling_weight = f32(emissive_lights_buffer.header._pad0) * EMISSIVE_WEIGHT_QUANTIZATION_INV;
+    let max_sampling_weight = f32(emissive_lights_buffer.header._pad1) * EMISSIVE_WEIGHT_QUANTIZATION_INV;
+    let can_use_weighted_sampling = total_sampling_weight > 0.0 && max_sampling_weight > 0.0;
 
     var accepted = false;
-    if (can_use_weighted_sampling) {
+    if can_use_weighted_sampling {
         for (var attempt_idx = 0u; attempt_idx < EMISSIVE_WEIGHTED_SAMPLE_ATTEMPTS; attempt_idx = attempt_idx + 1u) {
             (*rng) = random_seed((*rng));
             let candidate_rand = rand_float((*rng));
@@ -74,7 +71,7 @@ fn sample_weighted_emissive_light(
 
             (*rng) = random_seed((*rng));
             let accept_rand = rand_float((*rng));
-            if (accept_rand <= accept_prob) {
+            if accept_rand <= accept_prob {
                 selected_emissive_idx = candidate_idx;
                 accepted = true;
                 break;
@@ -82,7 +79,7 @@ fn sample_weighted_emissive_light(
         }
     }
 
-    if (accepted) {
+    if accepted {
         let selected_weight = max(emissive_lights_buffer.lights[selected_emissive_idx].radiance_weight.w, 0.0);
         (*emissive_pdf) = selected_weight / max(total_sampling_weight, 1e-6);
     }
@@ -124,7 +121,7 @@ fn process_primary_ray(
 
     let hit_result = trace_ray_closest(&ray);
 
-    if (hit_result.has_hit != 0u) {
+    if hit_result.has_hit != 0u {
         let prim_store = hit_result.prim_store;
         let entity_resolved = entity_index_lookup[prim_store];
         let instance_transform = compact_transforms[entity_resolved];
@@ -162,9 +159,7 @@ fn process_primary_ray(
         let u_bc = (d11 * d20 - d01 * d21) / denom;
         let w_bc = 1.0 - u_bc - v_bc;
 
-        let n_local = vertex0.normal.xyz * w_bc +
-            vertex1.normal.xyz * u_bc +
-            vertex2.normal.xyz * v_bc;
+        let n_local = vertex0.normal.xyz * w_bc + vertex1.normal.xyz * u_bc + vertex2.normal.xyz * v_bc;
         let world_n = safe_normalize(
             transform_local_direction_from_instance(instance_transform, n_local)
         );
@@ -190,22 +185,19 @@ fn process_primary_ray(
         // We do the expensive shadow trace here (hit pass has BVH bindings),
         // and retain only its visible radiance contribution for the shade pass.
         let num_lights = dense_lights_buffer.header.light_count;
-        let num_emissive_lights = emissive_lights_buffer.header.light_count;
+        let num_emissive_lights = min(emissive_lights_buffer.header.light_count, arrayLength(&emissive_lights_buffer.lights));
         let total_light_count = num_lights + num_emissive_lights;
-        if (total_light_count > 0u) {
+        if total_light_count > 0u {
             var nee_rng = hash(
-                probe_index
-                    ^ (ray_index_in_probe * 0xA24BAEDDu)
-                    ^ (u32(ddgi_params.frame_index) * 0x9E3779B9u)
+                probe_index ^ (ray_index_in_probe * 0xA24BAEDDu) ^ (u32(ddgi_params.frame_index) * 0x9E3779B9u)
             );
             nee_rng = random_seed(nee_rng);
             let light_rand = rand_float(nee_rng);
             let emissive_bucket_pdf = f32(num_emissive_lights) / f32(total_light_count);
             let analytic_bucket_pdf = 1.0 - emissive_bucket_pdf;
-            let select_emissive =
-                num_emissive_lights > 0u && (num_lights == 0u || light_rand >= analytic_bucket_pdf);
+            let select_emissive = num_emissive_lights > 0u && (num_lights == 0u || light_rand >= analytic_bucket_pdf);
 
-            if (!select_emissive) {
+            if !select_emissive {
                 nee_rng = random_seed(nee_rng);
                 let analytic_rand = rand_float(nee_rng);
                 let selected_light_idx = u32(analytic_rand * f32(num_lights)) % max(num_lights, 1u);
@@ -217,9 +209,8 @@ fn process_primary_ray(
                 let analytic_light_pdf = analytic_bucket_pdf * (1.0 / max(f32(num_lights), 1.0));
                 let analytic_light_scale = 1.0 / max(analytic_light_pdf, 1e-6);
 
-                let nee_radiance =
-                    light.color.rgb * light.intensity * attenuation * analytic_light_scale;
-                if (trace_shadow_visibility(p_world, shadow_dir, shadow_t_max)) {
+                let nee_radiance = light.color.rgb * light.intensity * attenuation * analytic_light_scale;
+                if trace_shadow_visibility(p_world, shadow_dir, shadow_t_max) {
                     ddgi_probe_ray_set_radiance(&probe_ray_data.rays[index], nee_radiance);
                 }
             } else {
@@ -234,15 +225,13 @@ fn process_primary_ray(
                 let distance_sq = max(dot(to_emissive, to_emissive), 1e-6);
                 let distance = sqrt(distance_sq);
                 let shadow_dir = to_emissive / distance;
-                let light_facing = max(dot(emissive_light.normal_area.xyz, -shadow_dir), 0.0);
-                let solid_angle_scale = emissive_light.normal_area.w / distance_sq;
+                let solid_angle_scale = emissive_projected_area(emissive_light, shadow_dir, distance_sq);
                 let shadow_t_max = max(0.0, distance - emissive_light.position_radius.w) * 0.999;
                 let emissive_light_pdf = emissive_bucket_pdf * emissive_pdf;
                 let emissive_light_scale = 1.0 / max(emissive_light_pdf, 1e-6);
 
-                let nee_radiance =
-                    emissive_light.radiance_weight.xyz * light_facing * solid_angle_scale * emissive_light_scale;
-                if (trace_shadow_visibility(p_world, shadow_dir, shadow_t_max)) {
+                let nee_radiance = emissive_light.radiance_weight.xyz * solid_angle_scale * emissive_light_scale;
+                if trace_shadow_visibility(p_world, shadow_dir, shadow_t_max) {
                     ddgi_probe_ray_set_radiance(&probe_ray_data.rays[index], nee_radiance);
                 }
             }
@@ -261,7 +250,7 @@ fn cs(
     bvh_stack_lane = local_idx;
     let active_ray_count = probe_ray_data.header.active_ray_count;
 
-    if (gid.x >= active_ray_count) {
+    if gid.x >= active_ray_count {
         return;
     }
 

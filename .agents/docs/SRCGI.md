@@ -11,7 +11,7 @@ This document explains how **Radiance Cascades (RC)** and **Split Radiance Casca
 | JS Orchestration | `engine/src/renderer/global_illumination/rtgi.js`, `engine/src/renderer/global_illumination/radiance_caches/surface_cache.js` |
 | SRC Shaders | `assets/engine/shaders/gi/src_common.wgsl`, `src_receiver.wgsl`, `src_init_c0.wgsl`, `src_init_parent.wgsl`, `src_deposit.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_shade.wgsl` |
 | Wavefront Trace / Shade | `assets/engine/shaders/gi/rtgi_trace.wgsl`, `assets/engine/shaders/gi/rtgi_shade.wgsl` |
-| Surface Cache Shaders | `assets/engine/shaders/gi/surface_cache_common.wgsl`, `surface_cache_prepare.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_debug.wgsl` |
+| Surface Cache Shaders | `assets/engine/shaders/gi/surface_cache_common.wgsl`, `surface_cache_prepare.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_publish.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_debug.wgsl` |
 | Deferred Integration | `engine/src/renderer/strategies/deferred_shading.js`, `engine/src/renderer/pipelines/deferred_lighting_pipeline.js`, `assets/engine/shaders/deferred_lighting.wgsl`, `assets/engine/shaders/lighting_common.wgsl` |
 | Layout & Logic Tests | `tools/tests/renderer_bindings.test.js` |
 
@@ -50,7 +50,7 @@ A ray hitting a nearby wall in $C_0$ drives $\beta_0 \to 0$ (blocking distant li
 
 ### What Makes It **Split** Radiance Cascades (SRC)
 Classic RC traces rays from every probe for every direction bin. **Split RC** inverts the work:
-1. Trace one full-length ray per 2×2 tile (0.25 spp, four phases).
+1. Trace opposite corners of each 2×2 tile (0.5 spp, two phases).
 2. **Split** each pixel's ray across $C_0..C_3$ based on its `hit_distance`:
    - Every cascade whose interval the ray passes completely through receives a pass-through vote (increasing $\beta_c$).
    - The single cascade whose interval contains the hit receives the ray's shaded radiance (and a hit vote with $\beta = 0$).
@@ -80,25 +80,34 @@ In `deferred_shading.js`, `this.gi.add_passes(...)` calls `RTGI.add_passes(...)`
 ### Stage 1: Sparse Probe Hierarchy Allocation
 Probes are allocated **only where visible geometry exists**, organized in camera-centered LOD shells.
 
-1. **`rtgi_src_init_c0` (`src_init_c0.wgsl`, quarter-rate `8×8`):**
-   - Initialization, tracing, ray shading and deposition use the same `ceil(width / 2) × ceil(height / 2)` domain. `src_sample_pixel` hashes the tile to stagger a four-frame cycle visiting opposite corners first. Discard out-of-bounds lanes on either odd axis.
+1. **`rtgi_src_init_c0` (`src_init_c0.wgsl`, half-rate `8×8`):**
+   - Initialization, tracing, ray shading and deposition use the same `ceil(width / 2) × height` domain. `src_sample_pixel` hashes the tile to stagger a two-frame cycle alternating diagonals. Discard out-of-bounds lanes on either odd axis.
    - Skips sky/invalid pixels (`depth >= 1.0` or invalid normal).
    - Reconstructs the receiver and its nearest depth neighbors using `visibility_reconstruct_corrected_position`. In perspective, project the depth estimate onto the camera-relative pixel ray and apply the signed triangle residual from `motion.z` there. Adding the residual directly to an inverse-projected world point preserves lateral error.
    - Computes a camera-facing geometric normal (`src_receiver`) from those corrected neighbors. At discontinuities, reject planes that disagree with the receiver normal.
-   - Selects camera-distance LOD (`src_select_lod`) using **Chebyshev distance** (`max(|dx|, |dy|, |dz|)`) so LOD shells are axis-aligned cubes matching the cubic probe grid (`LOD 0` $< 6\text{ m}$, doubling per LOD up to `SRC_MAX_LOD = 15`), with a smooth linear `blend` over the outer 10% (`0.9..1.0`) of each shell. On locally planar perspective receivers, `src_pixel_footprint` estimates the projected area using axial depth and the geometric normal. Coarsen by at most two levels to target at least 16 pixels (four primary rays) per probe. Discontinuities keep the distance-only LOD to avoid isolated coarse samples.
+   - Selects camera-distance LOD (`src_select_lod`) using **Chebyshev distance** (`max(|dx|, |dy|, |dz|)`) so LOD shells are axis-aligned cubes matching the cubic probe grid (`LOD 0` $< 6\text{ m}$, doubling per LOD up to `SRC_MAX_LOD = 15`), with a smooth linear `blend` over the outer 10% (`0.9..1.0`) of each shell. On locally planar perspective receivers, `src_pixel_footprint` estimates the projected area using axial depth and the geometric normal. Coarsen by at most two levels to target 36 pixels (18 primary rays) per probe, increasing to 64 pixels (32 rays) for grazing surfaces. Discontinuities keep the distance-only LOD to avoid isolated coarse samples.
    - Projects the unjittered pixel ray onto the receiver's geometric plane (`src_unjittered_position`) so TAA jitter does not shift probe cells or ray hashes.
    - Inserts `floor(stable_pos / ds0)` at `lod.base` (and `lod.base + 1` when `lod.blend > 0`) into $C_0$'s hashmap via `atomicCompareExchangeWeak`, appending a `SrcProbe` and updating `counter_0`'s indirect dispatch counts.
+   - `src_receiver_key` packs the signed dominant geometric axis above the four LOD bits. Use this key consistently for C0 allocation, deposit and lookup: guided diffuse already includes the receiver cosine, so a wall and a floor cannot share the same estimate. Mask off the face when creating or querying directional parents.
 2. **`rtgi_src_init_parent_0..2` (`src_init_parent.wgsl`, indirect via `THREAD_DISPATCH_OFFSET`):**
    - Three passes ($C_0 \to C_1 \to C_2 \to C_3$). Each allocated probe at `level` shifts `p.grid >> 1` and inserts its parent at `(level + 1, p.lod)`.
 
 ---
 
-### Stage 2: Quarter-Rate Wavefront Ray Tracing & Shading
-Selected pixels are processed in bounded wavefront batches of `RTGI_PIXEL_BATCH_SIZE = 524,288` (`SurfaceCacheTraceBatch` in `surface_cache.js`, `cache_mode = 0`) reusing a single `rtgi_ray_work` buffer (`32 B/ray`).
+### Stage 2: Half-Rate Wavefront Ray Tracing & Shading
+Selected pixels are processed in batches of up to 262,144 pairs of 32-byte records (16 MiB maximum). The first `batch.size` records hold primary hits. The next `batch.size` hold receiver origins, packed normals and primary directions, then visible emitter samples.
+
+`rtgi_emissive_bin` runs once per frame. The compact light record adds the entity and three vertex indices (16 extra bytes per light). Up to 65,536 records compete by luminance × area in eight slots per hashed 24 m cell. The last 8,192 records of `rtgi_ray_work` hold the buckets (256 KiB, cleared before binning). Keep the bucket count in `surface_cache.js` and `rtgi_emissive_common.wgsl` synchronized.
+
+After tracing, `rtgi_emissive_prepare` evaluates eight nearby cells using DDGI's projected area, luminance and receiver cosine. Track both the winner and the primary hit, even if they differ. For either triangle the solid-angle density is `p = (weight / total) × distance² / (area × light cosine)`. Primary hits outside the candidate set have `p = 0`. Choose `N = 1` or `2` from total estimated irradiance and receiver support. For `h = 1/(2π)`, multiply primary emission by `h/(N×p+h)` and each visible guided sample by `(receiver cosine/π)/(N×p+h)`. Sky and reflected light retain full weight.
+
+Test visibility separately for each area sample. Resample one visible point proportional to its contribution and multiply its textured `albedo * emission` by the summed weights. Write guided diffuse to the unused checkerboard neighbor, average it (including misses) in one extra C0 slot per probe (1 MiB), and add it after directional integration. Unpaired edge pixels use hemisphere sampling alone.
+
+Deferred TAA reads the previous jittered lighting input. Stationary views pair opposite jitter phases when their depth ranges overlap. Moving silhouettes use foreground motion, validate reprojected depth and normals, and favor current coverage over FXAA, sharpening and stale history at high-contrast HDR edges.
 
 1. **`rtgi_pixels_*_trace` (`rtgi_trace.wgsl`, `cache_mode = 0`):**
    - Reconstructs identical `normal`, `lod`, `ds0`, and `stable_pos` as `src_init_c0`.
-   - Generates a **progressive world-space ray direction** (`src_world_ray_index` + `src_r2` + `src_decode_sphere`): project `stable_pos` onto its dominant tri-planar axis quantized to `ds0 / 32`, then add the hashed depth layer and a common frame offset to the Morton index. The offset advances the fixed-point R2 sequence (Roberts 2018) without changing relative indices within a frame. A four-phase revisit must sample a new direction, otherwise stationary cameras keep averaging the same spatial noise. Map uniformly onto the sphere and flip into the outward geometric hemisphere. Trace and deposit must use the same frame index.
+    - Generates a **progressive world-space ray direction** (`src_world_ray_index` + `src_r2` + `src_decode_sphere`): project `stable_pos` onto its dominant tri-planar axis quantized to `ds0 / 32`. Keep Morton order within each 32×32 block and hash the block, layer and axis for its phase. `SRC_FRAME_STRIDE` advances the fixed-point R2 sequence by approximately one R2 step per two-frame revisit. Map uniformly onto the sphere and flip into the outward geometric hemisphere. Trace and deposit must use the same frame index.
    - Traces `trace_ray_closest` through TLAS/BLAS from the corrected raster sample, **not** `stable_pos`, which can cross an edge. The normal offset covers the half-float residual's rounding error plus `RTGI_RAY_BIAS`, with a world-coordinate precision floor shared by primary, cache and shadow rays.
    - On miss: stores `MAX_HIT_DISTANCE` (`65504.0`) so sky misses always traverse past $t_2$ into $C_3$ at every LOD `0..15`.
    - On backface (`tri_indices.w == 0`): tags `RTGI_BACKFACE` (acts as an opaque black blocker at `hit.t_hit`, never leaks sky).
@@ -108,7 +117,7 @@ Selected pixels are processed in bounded wavefront batches of `RTGI_PIXEL_BATCH_
    - On front-face hit (`rtgi_shade_hit`): interpolates hit position, normal, UV; samples bindless albedo, metallic, emission; evaluates direct lighting for the visible light (`* f32(count) / PI`); queries **`surface_cache_lookup(hit_pos, hit_normal)`** to inject **bounce 2+** indirect irradiance; computes `albedo * emission + diffuse * incident`.
    - Temporarily writes `vec4(radiance.rgb, hit_distance)` to `frame.output` (`rtgi_indirect_diffuse`) — or `hit_distance = -1.0` for inactive/sky pixels — and stores hit `(position, normal, radiance)` back into `ray_work`.
 3. **`rtgi_pixels_*_feedback` (`surface_cache_feedback.wgsl`, `cache_mode = 0`):**
-   - Allocates or refreshes a persistent 64-byte cell (`0.5 m` voxel + 6-way normal bin) in `surface_cache_cells` (`262,144` cells, 4-probe linear probing, lock-bit CAS) for every hit, stamping `lease = params.frame`.
+   - Allocates or refreshes a persistent 64-byte cell (`0.625 m` voxel + 6-way normal bin) in `surface_cache_cells` (`262,144` cells, 4-probe linear probing, lock-bit CAS) for every hit, stamping `lease = params.frame`.
 
 ---
 
@@ -116,16 +125,17 @@ Selected pixels are processed in bounded wavefront batches of `RTGI_PIXEL_BATCH_
 Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one `SurfaceCacheTraceBatch` with `cache_mode = 1`.
 
 - Updates `1/4` of the 262,144 cells per frame (`UPDATE_SLICES = 4`, interleaved by `params.frame % 4`).
-- **4 passes:**
-  1. `surface_cache_prepare` (`surface_cache_prepare.wgsl`): stages live cells (`age <= 48` frames) from the current slice into `ray_work`.
+- **5 passes:**
+   1. `surface_cache_prepare` (`surface_cache_prepare.wgsl`): stages live cells (`age <= 48` frames) from the current slice into `ray_work`, stripping the allocation lock before passing the lease to tracing.
   2. `surface_cache_update_trace` (`rtgi_trace.wgsl`, `cache_mode = 1`): traces 1 cosine-weighted hemisphere ray from a per-cell R2 sequence + 1 normal-biased shadow ray per live cell.
   3. `surface_cache_update_shade` (`rtgi_shade.wgsl`, `cache_mode = 1`): shades the hit using direct light + `surface_cache_lookup` (reading the previous frame's cache, accumulating bounces recursively). Never writes to `diffuse_output`.
-  4. `surface_cache_update_feedback` (`surface_cache_feedback.wgsl`, `cache_mode = 1`): updates each source cell's running mean (`history_limit = 16`, clamped at `64.0`) and allocates newly hit secondary surfaces **inheriting the source cell's `lease`** so off-screen chains expire cleanly after 48 frames. Lookup ramps in the first four samples. The cache debug view uses the unjittered geometric receiver plane.
+   4. `surface_cache_update_feedback` (`surface_cache_feedback.wgsl`, `cache_mode = 1`): updates each source cell's running mean (`history_limit = 16`, clamped at `64.0`) and allocates newly hit secondary surfaces **inheriting the source cell's `lease`** so off-screen chains expire cleanly after 48 frames. Lookup ramps in the first four samples. The cache debug view uses the unjittered geometric receiver plane.
+   5. `surface_cache_publish` clears claim bits after all feedback. WGSL relaxed atomics cannot publish non-atomic geometry within a dispatch. Allocators drop requests at locked slots; separate read passes can safely use the completed payload.
 
 ---
 
 ### Stage 4: Ray Splitting / Deposition (`rtgi_src_deposit`)
-`src_deposit.wgsl` runs on the current quarter-rate sample set (`8×8`), reading only the `(radiance.rgb, hit_distance)` entries written this frame in `frame.output`:
+`src_deposit.wgsl` runs on the current half-rate sample set (`8×8`), reading only the `(radiance.rgb, hit_distance)` entries written this frame in `frame.output`:
 
 1. Skips pixels with `ray.w < 0.0`.
 2. Recomputes identical `stable_pos`, `lod`, and `oct_uv = encode_octahedral_normalized(src_world_ray_dir(...))`.
@@ -151,7 +161,7 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
 
 1. **Merge $C_0$ with $C_1$ (lanes 0–15):** compute $I_0 = J_0 + \beta_0 \cdot \text{ParentGather}(I_1)$ into `shared_i0[16]` with the eight-tap sparse trilinear kernel from Stage 5. For each octahedral bin use the direction before normalization to compute its solid-angle weight `1 / length(v)^3`. Fold XY for negative Z exactly as in `decode_octahedral`; otherwise opposite hemispheres receive unequal weights.
 2. **Hemisphere gap filling:** lane 0 computes the ray-count-weighted average observed direction (`shared_hemisphere`); unobserved bins (`count == 0`) in that forward hemisphere borrow valid radiance from $C_1$ at half weight in the convolution.
-3. **Confidence ramp:** `confidence = smoothstep(0.0, 12.0, total_rays)`.
+3. **Outlier rejection and confidence:** Limit weakly sampled directional peaks to `2 + 3 × second_brightest` using the second highest measured bin peak. Scale RGB together to preserve hue, fading out the limit from 4 to 16 rays in the bin. Probe confidence is `smoothstep(0.0, 12.0, total_rays)`.
 4. **Cosine-weighted irradiance convolution (lanes 0–35):** integrates the 16 merged directions weighted by `max(dot(n_oct, dir), 0) * solid_angle` into a $6\times 6$ octahedral grid (`oct_uv = (ix + 0.5) / 6.0`), storing premultiplied `vec4((sum / w_sum) * confidence, confidence)` (in $E / \pi$ units).
 5. **Octahedral border padding (all 64 lanes):** copies the $6\times 6$ interior into an $8\times 8$ tile with mirrored edge borders (`5 - s` on the same edge) and diagonally opposite corner wrapping, then writes to `(probe_idx % 256, probe_idx / 256)` in `irradiance_atlas`.
 
@@ -165,8 +175,10 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
    - Evaluates the 8 surrounding $C_0$ probes around `position / ds0 - 0.5` with hardware bilinear atlas filtering.
    - Weights each probe by trilinear weight times `1 - smoothstep(0.35, 0.9, plane_distance / ds0)` to suppress probes far from the receiver plane on either side.
    - Normalizes by `sum(w * s.w)` so low-confidence probes smoothly yield to well-sampled neighbors.
-3. Multiplies by `(1.0 - metallic)` and reprojects the previous diffuse estimate using motion vectors. Each bilinear tap must match the shading normal, geometric plane and reconstructed surface position. At grazing angles allow up to 1.5 projected pixel spans along the surface when that exceeds the usual radius, without relaxing the plane test. Reject history below 60% valid coverage and reduce its influence up to 98% coverage. Alpha stores an effective sample count: newly exposed pixels start at one, stable pixels accumulate up to 16. Fast motion normally caps the count at five; reliable coverage and lighting agreement relax that penalty, while strong disagreement reduces the count toward one. A missing atlas estimate can borrow history for one frame but writes zero count so it cannot propagate.
-4. `src_repair` checks estimates with fewer than four effective samples against the immediate neighbors inside the 8×8 workgroup. Require at least two supported neighbors with compatible normals, positions and metallic values. Limit isolated bright outliers; only raise the lower bound for missing estimates, never for measured dark contacts. Every lane, including partial tiles, must reach the barrier. `rtgi_store_history` copies the resolved image to a persistent full-resolution `rgba16float` texture (8 bytes/pixel), recreated on reset or resize.
+3. Multiplies by `(1.0 - metallic)` and reprojects the previous diffuse estimate using motion vectors. Each bilinear tap must match the shading normal, geometric plane and reconstructed surface position. At grazing angles allow up to 1.5 projected pixel spans along the surface without relaxing the plane test. Reject history below 24% valid coverage. Stationary silhouettes get full coverage weight at 25%; fast motion uses a stricter 20–55% ramp. Fast motion normally caps the count at four; reliable coverage and lighting agreement relax that penalty. A missing atlas estimate can borrow history once with zero count.
+   - Alpha below 7 stores the effective count. Decode `[7,8]` as mature history (eight samples) with signed trend `2×alpha−15` before interpolating. The trend follows the sign of the largest channel change. `src_accumulate` limits relative changes on stationary receivers. Alternating changes cancel; sustained changes restore up to 25% current weight. Extreme spikes lower confidence toward four. Brief highlights may be attenuated.
+   - For low-motion pixels without adjacent-frame support, elect up to four lanes per 8×8 tile using workgroup atomics. After the tile barrier each winner exclusively updates one `rtgi_edge_history` record for its jitter phase. Require exact two-frame age and matching lane, world-position and normal fingerprint. Cap at four visits. The two phases together cost 128 bytes per tile.
+4. Missing C0 estimates first try the next spacing and, at discontinuities, the adjacent planar interior's LOD with the same face key. `src_repair` checks estimates with fewer than four effective samples against the immediate neighbors inside the 8×8 workgroup. Require at least two supported neighbors with compatible normals, both planes, positions and metallic values. Limit isolated bright outliers; initialize missing estimates from the supported mean at count one, never brighten measured dark contacts. Every lane, including partial tiles, must reach the barrier. `rtgi_store_history` copies the resolved image to a persistent full-resolution `rgba16float` texture (8 bytes/pixel), recreated on reset or resize.
 4. Downstream in `deferred_lighting.wgsl`, `GI_INCLUDES_AO` is set when RTGI is active: `calculate_indirect_brdf` multiplies `albedo * irradiance` by material micro-AO (`tex_smra.a`) rather than screen-space `ao` (avoiding double-darkening crevices already occluded by $C_0$), while keeping full `ao` for specular occlusion.
 
 ---
@@ -182,13 +194,14 @@ G-Buffer (Depth, Normal, Motion)
    ├─► [1] src_init_c0 ─► src_init_parent (0→1→2)
    │         Allocates sparse 4-level LOD probe hashmaps + indirect dispatch counters
    │
-   ├─► [2] Pixel Wavefront Batches (524k rays/batch, quarter-rate, cache_mode=0):
+    ├─► [2] Bin emitters, then pixel batches (262k pairs/batch, half-rate, cache_mode=0):
    │         rtgi_trace (progressive world-space Morton-R2 dir + BVH + normal-biased 1-light shadow)
+   │         rtgi_pixels_*_emissive_prepare (candidate MIS + visibility)
    │           └─► rtgi_shade (direct + surface_cache_lookup ─► temp frame.output = (rgb, hit_dist))
    │                 └─► surface_cache_feedback (allocates/refreshes hit cells in 262k cache)
    │
    ├─► [3] Surface Cache Slice Update (1/4 of 262k cells/frame, multi-bounce, cache_mode=1):
-   │         surface_cache_prepare ─► rtgi_trace ─► rtgi_shade ─► surface_cache_feedback
+    │         surface_cache_prepare ─► rtgi_trace ─► rtgi_shade ─► surface_cache_feedback ─► surface_cache_publish
    │
    ├─► [4] src_deposit
    │         Reads temp frame.output, splits each ray across C0..C3 by hit_dist (capped atomics)
@@ -215,7 +228,7 @@ G-Buffer (Depth, Normal, Motion)
 5. **No per-frame JS allocations:** Reuse persistent pass descriptors, typed arrays, and `SurfaceCacheTraceBatch` instances inside `RTGI` and `SurfaceRadianceCache`.
 
 ### 5.2 Resource Aliasing & Pass Contracts
-1. **`frame.output` (`rtgi_indirect_diffuse`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, hit_distance)`, read by `rtgi_src_deposit`, then overwritten by `rtgi_src_shade` with final `(diffuse.rgb, effective_sample_count)`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
+1. **`frame.output` (`rtgi_indirect_diffuse`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, hit_distance)`, read by `rtgi_src_deposit`, then overwritten by `rtgi_src_shade` with final `(diffuse.rgb, confidence_and_trend)`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
 2. **No atlas clear required:** `irradiance_atlas` is not cleared because `hashmaps` is cleared every frame and `src_merge_c0` writes all 64 texels of every allocated $C_0$ probe. Never index `irradiance_atlas` without a valid lookup in the current frame's `hashmaps`.
 3. **Dummy upper binding on $C_3$:** `rtgi_src_merge_3` binds `cascades[0]` as `cascade_upper`; `src_merge.wgsl` must guard all `cascade_upper` reads with `if level < 3u`.
 4. **Hashmap overflow safety:** When `probe_count >= max_probes`, `hashmaps[slot].probe_index` must stay `0u` and indirect dispatch counters must not advance. All consumers clamp `min(counter.probe_count, src_max_probes(level))` and require `entry.probe_index != 0u`.
@@ -228,7 +241,7 @@ G-Buffer (Depth, Normal, Motion)
 5. **Fixed-point atomic headroom:** With `SRC_RADIANCE_SCALE = 1024.0`, `ray.rgb` clamped to `255.0`, and `SRC_MAX_SLOT_SAMPLES = 2048u`, a slot stays well below both 32-bit RGB wrap (`16,448` max-HDR samples) and 16-bit `beta_count` wrap (`65,535` samples). Pass-through rays must still continue to coarser cascades even when a finer slot reaches the cap.
 6. **Octahedral UV & border alignment:** Interior $6\times 6$ texels occupy `1..6` in each $8\times 8$ tile (centers `1.5..6.5`); `src_shade.wgsl` samples `1.0 + oct(normal) * 6.0`. Edge borders mirror on the same edge (`5 - s`), and corners wrap to the diagonally opposite interior corner.
 7. **Radiometric units ($E / \pi$):** Both `SurfaceRadianceCache` and `irradiance_atlas` store **irradiance divided by $\pi$** ($E / \pi$). `rtgi_shade_hit` multiplies by `diffuse = albedo * (1 - metallic)`; `src_shade` outputs `(1 - metallic) * (E / pi)`; `deferred_lighting.wgsl` multiplies by `albedo * material_ao` (`GI_INCLUDES_AO`).
-8. **Lock-free Surface Cache safety:** `surface_cache_prepare` only queues live cells; `surface_cache_allocate` only evicts expired cells (`!live`), requires matching keys, normal dot ≥ 0.9 and gaps ≤ 4% of cell width on both planes for refresh and lookup (continue probing past incompatible surfaces), and only atomically updates `lease` on live cells. Secondary rays inherit their source cell's `lease` (strictly in `[1, 0x7fffffff]`).
+8. **Lock-free Surface Cache safety:** `surface_cache_prepare` only queues live cells; `surface_cache_allocate` only evicts expired cells (`!live`), requires matching keys, normal dot ≥ 0.95, separation ≤ 0.5 m and gaps ≤ 2% of cell width on both planes for refresh and lookup (continue probing past incompatible surfaces), and only atomically updates `lease` on live cells. Secondary rays inherit their source cell's `lease` (strictly in `[1, 0x7fffffff]`).
 
 ---
 

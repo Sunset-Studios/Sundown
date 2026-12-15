@@ -145,6 +145,24 @@ test("RTGI read and feedback views agree on the persistent cell layout", () => {
   assert.equal(reflect.structs.find(({ name }) => name === "RTGIRayWork").size, 32);
 });
 
+test("RTGI publication releases claims without changing inherited leases or payloads", () => {
+  const publish = readFileSync(
+    new URL("../../assets/engine/shaders/gi/surface_cache_publish.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `const INVALID_IDX = 0xffffffffu;\n${surface_cache_source}\n${publish}`;
+  const cells = new Uint32Array(128 * 16);
+  cells[16] = 42;
+  cells[32] = 0x80000015;
+  cells[33] = 0xffffffff;
+  cells[127 * 16] = 0xffffffff;
+  const expected = cells.slice();
+  expected[32] = 21;
+  expected[127 * 16] = 0x7fffffff;
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 1: { 0: cells } });
+  assert.ok(cells.every((word, i) => word === expected[i]));
+});
+
 test("RTGI cache slices visit every slot once and ignore expired observations", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
@@ -190,11 +208,13 @@ test("RTGI rejects separated surfaces even when just one plane detects the gap",
         result[2] = u32(surface_cache_matches(tangent, tilted, 0u, 0.5));
         result[3] = u32(surface_cache_matches(tangent, 0u, tilted, 0.5));
         result[4] = u32(surface_cache_matches(vec3<f32>(0.0), 0u, 0xffffu, 0.5));
+        result[5] = u32(surface_cache_matches(vec3<f32>(0.45, 0.45, 0.0), 0u, 0u, 0.625));
+        result[6] = u32(surface_cache_matches(vec3<f32>(0.0, 0.0, 0.018), 0u, 0u, 0.625));
     }
   `;
-  const result = new Uint32Array(5);
+  const result = new Uint32Array(7);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.deepEqual([...result], [1, 0, 0, 0, 0]);
+  assert.deepEqual([...result], [1, 0, 0, 0, 0, 0, 0]);
 });
 
 const src_common = readFileSync(
@@ -202,21 +222,221 @@ const src_common = readFileSync(
   "utf8"
 );
 
-test("RTGI samples new directions on successive visits to the same receiver", () => {
+test("RTGI covers the azimuth on checkerboard revisits within one history window", () => {
   const source = `
     struct Frame { frame_index: f32, };
     var<private> frame_info: Frame;
     fn hash(x: u32) -> u32 { return x; }
     ${src_common}
-    @group(0) @binding(0) var<storage, read_write> indices: array<u32>;
+    @group(0) @binding(0) var<storage, read_write> samples: array<vec2<f32>>;
     @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        frame_info.frame_index = f32(id.x * 4u);
-        indices[id.x] = src_world_ray_index(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.075);
+        frame_info.frame_index = f32(id.x * 2u);
+        let index = src_world_ray_index(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.075);
+        samples[id.x] = src_r2(index);
     }
   `;
-  const indices = new Uint32Array(16);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 16, { 0: { 0: indices } });
-  assert.equal(new Set(indices).size, indices.length);
+  const samples = new Float32Array(32);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 16, { 0: { 0: samples } });
+  assert.equal(new Set(samples.filter((_, i) => i % 2 === 0)).size, 16);
+  const quadrants = new Set();
+  for (let i = 0; i < 8; i += 2) quadrants.add(Math.floor(samples[i] * 4));
+  assert.ok(quadrants.size >= 3);
+});
+
+test("RTGI separates six receiving faces without splitting their directional parent", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_faces() {
+      for (var i = 0u; i < 6u; i++) {
+        var normal = vec3<f32>(0.001);
+        normal[i / 2u] = select(1.0, -1.0, i % 2u == 1u);
+        result[i] = src_receiver_key(11u, normal);
+        result[i+6u] = result[i] & SRC_LOD_MASK;
+      }
+    }
+  `;
+  const result = new Uint32Array(12);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_faces", 1, {
+    0: { 0: result },
+  });
+  assert.equal(new Set(result.subarray(0, 6)).size, 6);
+  assert.deepEqual([...result.subarray(6)], Array(6).fill(11));
+});
+
+test("RTGI balances emitter and hemisphere energy across projected solid angles", () => {
+  const common = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    fn uniform_hemisphere_pdf() -> f32 { return 0.159154943; }
+    ${common}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_pdf() {
+      let h = uniform_hemisphere_pdf();
+      let p = rtgi_triangle_pdf(9.0, 0.5, 2.0);
+      result[0] = p;
+      result[1] = rtgi_emission_balance(0.0, h, 1u);
+      result[2] = rtgi_emission_balance(h, h, 1u);
+      result[3] = rtgi_emission_balance(p, h, 2u) + 2.0 * p * rtgi_emission_balance(p, 0.25, 2u) / 0.25;
+    }
+  `;
+  const result = new Float32Array(4);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_pdf", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result.subarray(0, 3)], [9, 1, 0.5]);
+  assert.ok(Math.abs(result[3] - 1) < 1e-6);
+});
+
+test("RTGI primary emission uses the full candidate distribution even when another light wins", () => {
+  const prepare = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_prepare.wgsl", import.meta.url),
+    "utf8"
+  );
+  const common = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const cache = readFileSync(
+    new URL(
+      "../../engine/src/renderer/global_illumination/radiance_caches/surface_cache.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  const buckets = Number(cache.match(/const EMITTER_BUCKETS = (\d+)/)[1]);
+  const words = Number(cache.match(/const RAY_WORDS = (\d+)/)[1]);
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    const PI = 3.14159265;
+    fn hash(x: u32) -> u32 { return 0u; }
+    fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }
+    fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
+    struct RTGIRayWork { a: vec4<u32>, b: vec4<u32> }
+    struct Light { triangle: vec4<u32>, position_radius: vec4<f32>, normal_area: vec4<f32>, radiance_weight: vec4<f32> }
+    struct Lights { lights: array<Light, 3> }
+    var<private> emitters: Lights;
+    fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
+    ${common}
+    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))}
+    ${prepare.slice(prepare.indexOf("fn rtgi_select_emitter"), prepare.indexOf("@compute"))}
+    @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
+    @group(0) @binding(1) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_candidates() {
+      let up = vec3<f32>(0.0, 1.0, 0.0);
+      let hit = RTGIRayWork(vec4<u32>(1u), vec4<u32>(bitcast<u32>(2.0)));
+      emitters.lights[1] = Light(hit.a, vec4<f32>(up * 2.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(1.0));
+      emitters.lights[2] = Light(vec4<u32>(2u), vec4<f32>(up * 3.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(3.0));
+      let choice = rtgi_select_emitter(vec3<f32>(0.0), up, 0u, hit, up);
+      result[0] = f32(choice.index);
+      result[1] = choice.weight / choice.total;
+      result[2] = choice.hit_density / choice.total;
+    }
+  `;
+  const work = new Uint32Array((buckets + 2) * words);
+  work[2 * words] = 1;
+  work[3 * words - 1] = 2;
+  const result = new Float32Array(3);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_candidates", 1, {
+    0: { 0: work, 1: result },
+  });
+  assert.deepEqual([...result], [2, 0.75, 0.5]);
+});
+
+test("TAA reprojects opposite jitter phases to the previous raw lighting sample", () => {
+  const taa = readFileSync(
+    new URL("../../assets/engine/shaders/effects/taa_resolve.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${taa}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec2<f32>>;
+    @compute @workgroup_size(1) fn check_uv() {
+      let jitter = vec2<f32>(0.001, -0.002);
+      let uv = vec2<f32>(0.5) + ndc_jitter_to_uv(jitter);
+      result[0] = taa_history_uv(uv, 2.0 * jitter);
+      result[1] = taa_history_uv(uv, 2.0 * jitter + vec2<f32>(0.1, 0.2));
+    }
+  `;
+  const result = new Float32Array(4);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_uv", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual(
+    Array.from(result, (v) => Math.round(v * 10000)),
+    [4995, 4990, 4495, 5990]
+  );
+});
+
+test("RTGI keeps stationary history through a noisy sample but rejects unreliable history", () => {
+  const shade = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${src_common}
+    ${shade}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_history() {
+        result[0] = src_history_count(16.0, 0.0, 1.0, 1.0);
+        result[1] = src_history_count(16.0, 1.0, 1.0, 1.0);
+        result[2] = src_history_count(16.0, 0.0, 0.0, 0.0);
+        result[3] = src_history_count(1.0, 0.0, 1.0, 0.0);
+        let base = vec3<f32>(0.25);
+        let neon = vec3<f32>(0.0, 100.0, 100.0);
+        let flash = src_accumulate(base, neon, 8.0, 0.0, 0.0);
+        let next_count = src_history_count(flash.w, 0.0, 1.0, 1.0);
+        result[4] = flash.y;
+        result[5] = src_accumulate(flash.xyz, neon, next_count, 0.0, src_history_trend(flash.w)).y;
+        result[6] = src_accumulate(base, neon, 1.0, 1.0, 0.0).y;
+        result[7] = src_accumulate(base, vec3<f32>(0.0), 8.0, 0.0, 0.0).y;
+        var steady = vec4<f32>(base, 7.5);
+        var alternating = steady;
+        for (var i = 0u; i < 8u; i++) {
+            steady = src_accumulate(steady.xyz, vec3<f32>(0.375), 8.0, 0.0, src_history_trend(steady.w));
+            let sample = select(0.375, 0.125, i % 2u == 1u);
+            alternating = src_accumulate(alternating.xyz, vec3<f32>(sample), 8.0, 0.0, src_history_trend(alternating.w));
+            result[8] = max(result[8], abs(alternating.x - base.x));
+        }
+        result[9] = steady.x;
+    }
+  `;
+  const result = new Float32Array(10);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_history", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result.subarray(0, 4)], [8, 1, 1, 2]);
+  assert.ok(result[4] > 0.25 && result[4] < 0.5);
+  assert.ok(result[5] > 10);
+  assert.equal(result[6], 100);
+  assert.equal(result[7], 0.21875);
+  assert.ok(result[8] < 0.01, `alternating sample drift: ${result[8]}`);
+  assert.ok(result[9] > 0.33 && result[9] <= 0.375, `eight-frame response: ${result[9]}`);
+});
+
+test("RTGI limits isolated neon hits without desaturating them or clipping supported light", () => {
+  const merge = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${src_common}
+    ${merge}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check_limit() {
+        let neon = vec3<f32>(100.0, 25.0, 0.0);
+        result[0] = vec4<f32>(src_limit_direction(neon, 1.0, 5.0), 0.0);
+        result[1] = vec4<f32>(src_limit_direction(neon, 16.0, 5.0), 0.0);
+        result[2] = vec4<f32>(src_limit_direction(neon, 1.0, 120.0), 0.0);
+    }
+  `;
+  const result = new Float32Array(12);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_limit", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result], [5, 1.25, 0, 0, 100, 25, 0, 0, 100, 25, 0, 0]);
 });
 
 test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
@@ -255,7 +475,7 @@ test("RTGI visits each pixel exactly once per cycle, including partial edge tile
     }
   `;
   const visits = new Uint32Array(35);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [4, 3, 4], {
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [4, 5, 2], {
     0: { 0: visits },
   });
   assert.deepEqual([...visits], Array(35).fill(1));

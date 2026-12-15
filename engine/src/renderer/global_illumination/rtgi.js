@@ -7,7 +7,7 @@ import {
 
 const HASH_WORDS = (262144 + 65536 + 16384 + 8192) * 2;
 const PROBE_WORDS = (65536 + 16384 + 4096 + 2048) * 4;
-const CASCADE_SLOTS = [65536 * 16, 16384 * 64, 4096 * 256, 2048 * 1024];
+const CASCADE_SLOTS = [65536 * 17, 16384 * 64, 4096 * 256, 2048 * 1024];
 const COUNTER_WORDS = 12;
 const THREAD_DISPATCH_OFFSET = 16;
 const PROBE_DISPATCH_OFFSET = 32;
@@ -40,6 +40,7 @@ export class RTGI {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     };
     this.history_pass = { inputs: Array(1), outputs: Array(1) };
+    this.edge_config = { name: "rtgi_edge_history", size: 0, usage: GPUBufferUsage.STORAGE };
     this.store_history = (graph, _frame_data, encoder) => {
       graph
         .get_physical_image(this.frame.history)
@@ -95,7 +96,7 @@ export class RTGI {
     this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(6), outputs: Array(3) };
     this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(10), outputs: Array(4) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(6), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(11), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(12), outputs: Array(2) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
@@ -130,7 +131,7 @@ export class RTGI {
         .get_physical_pass(frame_data.current_pass)
         .dispatch(
           Math.ceil(this.output_config.width / 16),
-          Math.ceil(this.output_config.height / 16),
+          Math.ceil(this.output_config.height / 8),
           1
         );
     this.dispatch_screen = (graph, frame_data) =>
@@ -175,7 +176,7 @@ export class RTGI {
     compact_transforms,
     index_buffer,
     dense_lights,
-    _emissive_lights,
+    emissive_lights,
     draw_count,
     _hzb,
     force_recreate = false
@@ -196,6 +197,9 @@ export class RTGI {
     this.history_config.width = width;
     this.history_config.height = height;
     frame.history = graph.create_image(this.history_config);
+    this.edge_config.size = Math.ceil(width / 8) * Math.ceil(height / 8) * 32;
+    this.edge_config.force = this.history_config.force;
+    frame.edge_history = graph.create_buffer(this.edge_config);
     frame.prev_depth = prev_depth;
     frame.prev_normal = prev_normal;
     frame.force_recreate = force_recreate;
@@ -209,11 +213,12 @@ export class RTGI {
     frame.compact_transforms = compact_transforms;
     frame.index_buffer = index_buffer;
     frame.dense_lights = dense_lights;
+    frame.emissive_lights = emissive_lights;
 
     this.add_probe_init(graph, frame);
 
-    const pixel_count = Math.ceil(width / 2) * Math.ceil(height / 2);
-    this.radiance_cache.begin_frame(graph, width, height, pixel_count);
+    const pixel_count = Math.ceil(width / 2) * height;
+    this.radiance_cache.begin_frame(graph, width, height, pixel_count, emissive_lights);
     const batch_count = Math.ceil(pixel_count / RTGI_PIXEL_BATCH_SIZE);
     for (let index = 0; index < batch_count; ++index) {
       const start = index * RTGI_PIXEL_BATCH_SIZE;
@@ -330,6 +335,7 @@ export class RTGI {
     shade[8] = frame.history;
     shade[9] = frame.prev_depth;
     shade[10] = frame.prev_normal;
+    shade[11] = this.shade_pass.outputs[1] = frame.edge_history;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,

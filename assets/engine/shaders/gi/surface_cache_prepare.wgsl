@@ -12,7 +12,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let index = surface_cache_update_index(gid.x, params);
-    let lease = cells[index].lease;
+    let lease = cells[index].lease & SURFACE_CACHE_FRAME_MASK;
     if !surface_cache_is_live(lease, params) {
         ray_work[gid.x].a.w = 0u;
         return;

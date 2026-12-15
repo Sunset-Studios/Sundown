@@ -47,6 +47,7 @@ struct EmissiveLight {
     position_radius: vec4<f32>,      // xyz = world centroid, w = equivalent radius
     normal_area: vec4<f32>,          // xyz = world normal, w = triangle area
     radiance_weight: vec4<f32>,      // rgb = emissive radiance estimate, w = sampling weight (luminance * area)
+    triangle: vec4<u32>,             // entity row and three global vertex indices
 };
 
 struct EmissiveLightsHeader {
@@ -77,6 +78,19 @@ const EMISSIVE_WEIGHT_QUANTIZATION = 1024.0;
 const EMISSIVE_WEIGHT_QUANTIZATION_INV = 1.0 / EMISSIVE_WEIGHT_QUANTIZATION;
 const EMISSIVE_WEIGHTED_SAMPLE_ATTEMPTS: u32 = 4u;
 
+fn emitted_radiance(albedo: vec3<f32>, emission: f32) -> vec3<f32> {
+    return albedo * emission;
+}
+
+fn emissive_sampling_weight(radiance: vec3<f32>, area: f32) -> f32 {
+    return luminance(radiance) * area;
+}
+
+fn emissive_projected_area(light: EmissiveLight, direction: vec3<f32>, distance_sq: f32) -> f32 {
+    let facing = max(dot(light.normal_area.xyz, -direction), 0.0);
+    return facing * light.normal_area.w / max(distance_sq, 1e-6);
+}
+
 // ------------------------------------------------------------------------------------
 // Light Helpers
 // ------------------------------------------------------------------------------------
@@ -84,12 +98,12 @@ const SLOPE_SCALE_BIAS: f32 = 0.00001;
 fn get_light_dir(light: Light, fragment_pos: vec3<f32>) -> vec3<f32> {
     var light_dir: vec3<f32>;
 
-    if (light.light_type == 0.0) { // Directional
+    if light.light_type == 0.0 { // Directional
         light_dir = normalize(light.position.xyz);
-    } else if (light.light_type == 1.0) { // Point
+    } else if light.light_type == 1.0 { // Point
         let light_vec = light.position.xyz - fragment_pos;
         light_dir = normalize(light_vec);
-    } else if (light.light_type == 2.0) { // Spot
+    } else if light.light_type == 2.0 { // Spot
         let light_vec = light.position.xyz - fragment_pos;
         light_dir = normalize(light_vec);
     }
@@ -98,11 +112,11 @@ fn get_light_dir(light: Light, fragment_pos: vec3<f32>) -> vec3<f32> {
 
 fn get_light_attenuation(light: Light, fragment_pos: vec3<f32>) -> f32 {
     var attenuation = 1.0;
-    if (light.light_type == 1.0) { // Point
+    if light.light_type == 1.0 { // Point
         let light_vec = light.position.xyz - fragment_pos;
         let distance_sq = dot(light_vec, light_vec);
         attenuation = compute_distance_attenuation(distance_sq, light.radius);
-    } else if (light.light_type == 2.0) { // Spot
+    } else if light.light_type == 2.0 { // Spot
         let light_vec = light.position.xyz - fragment_pos;
         let distance_sq = dot(light_vec, light_vec);
         let dist_att = compute_distance_attenuation(distance_sq, light.radius);
@@ -235,13 +249,13 @@ fn cosine_hemisphere_pdf(normal: vec3<f32>, sample_dir: vec3<f32>) -> f32 {
 
 fn ggx_pdf(normal: vec3<f32>, view_dir: vec3<f32>, sample_dir: vec3<f32>, roughness: f32) -> f32 {
     let n_dot_l = dot(normal, sample_dir);
-    if (n_dot_l <= 0.0) {
+    if n_dot_l <= 0.0 {
         return 0.0;
     }
 
     let h = safe_normalize(view_dir + sample_dir);
     let v_dot_h = dot(view_dir, h);
-    if (v_dot_h <= 0.0) {
+    if v_dot_h <= 0.0 {
         return 0.0;
     }
 
@@ -271,15 +285,15 @@ fn sample_uniform_hemisphere(normal: vec3<f32>, r1: f32, r2: f32) -> vec3<f32> {
 fn sample_ggx(n: vec3<f32>, roughness: f32, r1: f32, r2: f32) -> vec3<f32> {
     let alpha = alpha_from_roughness(roughness);
     let alpha2 = alpha * alpha;
-    
+
     let phi = 2.0 * PI * r1;
     let cos_theta = sqrt((1.0 - r2) / (1.0 + (alpha2 - 1.0) * r2));
     let sin_theta = sqrt(1.0 - cos_theta * cos_theta);
-    
+
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.999);
     let tangent = normalize(cross(up, n));
     let bitangent = normalize(cross(n, tangent));
-    
+
     let h_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
     return normalize(tangent * h_local.x + bitangent * h_local.y + n * h_local.z);
 }
@@ -349,7 +363,7 @@ fn calculate_direct_brdf(
     // Halfway vector and dot products
     let n_dot_v_raw = dot(normal, view_dir);
     let n_dot_l_raw = dot(normal, light_dir);
-    if (n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0) {
+    if n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0 {
         return vec3<f32>(0.0);
     }
 
@@ -498,7 +512,7 @@ fn calculate_brdf_rt(
     // Halfway vector and dot products
     let n_dot_v_raw = dot(normal, view_dir);
     let n_dot_l_raw = dot(normal, light_dir);
-    if (n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0) {
+    if n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0 {
         return vec3<f32>(0.0);
     }
 
@@ -556,7 +570,7 @@ fn calculate_brdf_lighting_rt(
 ) -> vec3<f32> {
     let n_dot_v_raw = dot(normal, view_dir);
     let n_dot_l_raw = dot(normal, light_dir);
-    if (n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0) {
+    if n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0 {
         return vec3<f32>(0.0);
     }
 

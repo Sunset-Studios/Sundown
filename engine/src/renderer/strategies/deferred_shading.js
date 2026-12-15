@@ -950,6 +950,7 @@ export class DeferredShadingStrategy {
           main_depth_image,
           prev_depth_image,
           main_normal_image,
+          prev_normal_image,
           this.force_recreate
         );
         antialiased_scene_color_desc = this.taa.output_image;

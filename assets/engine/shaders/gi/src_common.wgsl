@@ -4,6 +4,7 @@ const SRC_MAX_PROBES_0: u32 = 65536u;
 const SRC_MAX_PROBES_1: u32 = 16384u;
 const SRC_MAX_PROBES_2: u32 = 4096u;
 const SRC_MAX_PROBES_3: u32 = 2048u;
+const SRC_GUIDED_OFFSET = SRC_MAX_PROBES_0 * 16u;
 
 const SRC_PROBE_OFFSET_0: u32 = 0u;
 const SRC_PROBE_OFFSET_1: u32 = 65536u;
@@ -25,6 +26,7 @@ const SRC_BASE_SPACING: f32 = 0.075;
 const SRC_LOD0_DIST: f32 = 6.0;
 const SRC_T0_RATIO: f32 = 1.6;
 const SRC_MAX_LOD: u32 = 15u;
+const SRC_LOD_MASK: u32 = 0xfu;
 const SRC_RADIANCE_SCALE: f32 = 1024.0;
 const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / 1024.0;
 const SRC_MAX_SLOT_SAMPLES: u32 = 2048u;
@@ -114,12 +116,10 @@ fn src_parent_weight(offset: vec3<i32>) -> f32 {
     return f32(weights.x * weights.y * weights.z);
 }
 
-// Stagger adjacent 2x2 tiles and visit opposite corners first over four frames.
+// Visit opposite corners of each tile together, alternating diagonals every frame.
 fn src_sample_pixel(x: u32, y: u32, frame: u32) -> vec2<i32> {
-    let phase = frame ^ hash(x + y * 0x9e3779b9u);
-    let px = x * 2u + (phase & 1u);
-    let py = y * 2u + ((phase ^ (phase >> 1u)) & 1u);
-    return vec2<i32>(i32(px), i32(py));
+    let phase = frame ^ y ^ hash(x + (y >> 1u) * 0x9e3779b9u);
+    return vec2<i32>(i32(x * 2u + (phase & 1u)), i32(y));
 }
 
 fn src_ray_pixel(index: u32, width: u32) -> vec2<i32> {
@@ -192,7 +192,7 @@ fn src_pixel_footprint(relative: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(span, max(incidence, 0.025));
 }
 
-// Preserve the distance shells, but coarsen foreshortened cells that project to fewer than four rays.
+// Grazing surfaces need more support because the projected footprint is long and thin.
 fn src_select_lod(position: vec3<f32>, receiver: SrcReceiver) -> SrcLod {
     let view = view_buffer[u32(frame_info.view_index)];
     let relative = position - view.view_position.xyz;
@@ -201,7 +201,8 @@ fn src_select_lod(position: vec3<f32>, receiver: SrcReceiver) -> SrcLod {
     var ratio = dist / SRC_LOD0_DIST;
     if receiver.planar && abs(view.projection_matrix[3][3]) < 0.5 {
         let footprint = src_pixel_footprint(relative, receiver.normal);
-        let min_spacing = 4.0 * footprint.x * inverseSqrt(footprint.y);
+        let pixel_span = mix(8.0, 6.0, smoothstep(0.25, 0.6, footprint.y));
+        let min_spacing = pixel_span * footprint.x * inverseSqrt(footprint.y);
         ratio = max(ratio, min(min_spacing / SRC_BASE_SPACING, ratio * 4.0));
     }
     var lod = 0u;
@@ -211,6 +212,15 @@ fn src_select_lod(position: vec3<f32>, receiver: SrcReceiver) -> SrcLod {
     let upper = exp2(f32(lod));
     let blend = select(0.0, saturate((ratio - 0.9 * upper) / (0.1 * upper)), lod < SRC_MAX_LOD);
     return SrcLod(lod, blend);
+}
+
+// C0 stores cosine-weighted emitter samples. Keep different receiving faces
+// apart in a shared voxel; the directional parent cascades only need the LOD.
+fn src_receiver_key(lod: u32, normal: vec3<f32>) -> u32 {
+    let magnitude = abs(normal);
+    let axis = select(select(2u, 1u, magnitude.y >= magnitude.z), 0u, magnitude.x >= max(magnitude.y, magnitude.z));
+    let face = 2u * axis + u32(normal[axis] < 0.0);
+    return lod | (face << 4u);
 }
 
 fn src_probe_key_hash(grid: vec3<i32>, lod: u32) -> vec2<u32> {
@@ -284,7 +294,10 @@ fn src_r2(index: u32) -> vec2<f32> {
     return vec2<f32>(f32(x), f32(y)) * (1.0 / 4294967296.0);
 }
 
-// Advance the world-space R2 sequence so revisiting a pixel adds a new direction.
+// Two steps advance R2 by (0.7543, 0.5708) mod 1, close to a single R2 step.
+const SRC_FRAME_STRIDE = 7685310u;
+
+// Keep Morton ordering within a probe, but scramble the phase between probes.
 fn src_world_ray_index(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> u32 {
     let an = abs(normal);
     var p2: vec2<f32>;
@@ -305,7 +318,9 @@ fn src_world_ray_index(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> u32 
     }
     let sub = vec2<u32>(bitcast<vec2<u32>>(vec2<i32>(floor(p2 * (32.0 / ds0)))));
     let layer = bitcast<u32>(i32(round(depth_coord / (8.0 * ds0))));
-    return src_morton_2d_u16(sub.x, sub.y) + hash(layer ^ (axis * 0x9e3779b9u)) + u32(frame_info.frame_index);
+    let morton = src_morton_2d_u16(sub.x, sub.y);
+    let phase = hash((morton >> 10u) ^ hash(layer ^ (axis * 0x9e3779b9u)));
+    return (morton & 1023u) + phase + u32(frame_info.frame_index) * SRC_FRAME_STRIDE;
 }
 
 // Deterministic outward world-space ray direction locked to the receiver's world surface.

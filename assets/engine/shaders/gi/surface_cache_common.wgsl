@@ -8,7 +8,7 @@ const SURFACE_CACHE_UPDATE_SLICES: u32 = 4u;
 const RTGI_INACTIVE: u32 = INVALID_IDX - 1u;
 const RTGI_BACKFACE: u32 = INVALID_IDX - 2u;
 const RTGI_HIT_FLAG: u32 = 0x80000000u;
-const RTGI_RAY_BIAS: f32 = 0.002;
+const RTGI_RAY_BIAS: f32 = 0.001;
 
 struct SurfaceCacheParams {
     resolution: vec2<u32>,
@@ -90,7 +90,8 @@ fn surface_cache_matches(delta: vec3<f32>, packed_normal: u32, cell_packed_norma
     let normal = surface_cache_normal(packed_normal);
     let cell_normal = surface_cache_normal(cell_packed_normal);
     let gap = max(abs(dot(normal, delta)), abs(dot(cell_normal, delta)));
-    return dot(normal, cell_normal) >= 0.9 && gap <= cell_size * 0.04;
+    let radius = 0.8 * cell_size;
+    return dot(normal, cell_normal) >= 0.95 && gap <= cell_size * 0.02 && dot(delta, delta) <= radius * radius;
 }
 
 fn surface_cache_hash(key: vec4<i32>) -> HashMapKey {
