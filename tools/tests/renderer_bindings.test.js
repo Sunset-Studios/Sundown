@@ -567,6 +567,48 @@ test("RTGI limits isolated neon hits without desaturating them or clipping suppo
   assert.deepEqual([...result], [5, 1.25, 0, 0, 100, 25, 0, 0, 100, 25, 0, 0]);
 });
 
+test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> centers: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        let grid = vec3<i32>(i32(id.x) - 4, 1, -2);
+        var sum = vec4<f32>(0.0);
+        for (var i = 0u; i < SRC_PARENT_TAPS; i++) {
+            let offset = src_parent_offset(grid, i);
+            let parent = floor(vec3<f32>(grid) * 0.5) + vec3<f32>(offset) + 0.5;
+            sum = sum + vec4<f32>(parent, 1.0) * src_parent_weight(offset);
+        }
+        centers[id.x] = sum / sum.w;
+    }
+  `;
+  const centers = new Float32Array(32);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 8, { 0: { 0: centers } });
+  for (let i = 0; i < 8; i++) {
+    assert.deepEqual([...centers.subarray(i * 4, i * 4 + 3)], [(i - 3.5) / 2, 0.75, -0.75]);
+  }
+});
+
+test("RTGI visits each pixel exactly once per cycle, including partial edge tiles", () => {
+  const source = `
+    fn hash(x: u32) -> u32 { return x; }
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> visits: array<u32>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        let pixel = src_sample_pixel(id.x, id.y, id.z);
+        if pixel.x < 7 && pixel.y < 5 {
+            let index = pixel.y * 7 + pixel.x;
+            visits[index] = visits[index] + 1u;
+        }
+    }
+  `;
+  const visits = new Uint32Array(35);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [4, 5, 2], {
+    0: { 0: visits },
+  });
+  assert.deepEqual([...visits], Array(35).fill(1));
+});
+
 test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", () => {
   const receiver = readFileSync(
     new URL("../../assets/engine/shaders/gi/src_receiver.wgsl", import.meta.url),
@@ -620,46 +662,4 @@ test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", (
   const horizontal_break = measure(5, 5, (x, y) => slope(x, y) + (y === 3 ? 0.25 : 0));
   assert.equal(horizontal_break[40], 0);
   assert.equal(horizontal_break[41], 0.5);
-});
-
-test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
-  const source = `
-    ${src_common}
-    @group(0) @binding(0) var<storage, read_write> centers: array<vec4<f32>>;
-    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        let grid = vec3<i32>(i32(id.x) - 4, 1, -2);
-        var sum = vec4<f32>(0.0);
-        for (var i = 0u; i < SRC_PARENT_TAPS; i++) {
-            let offset = src_parent_offset(grid, i);
-            let parent = floor(vec3<f32>(grid) * 0.5) + vec3<f32>(offset) + 0.5;
-            sum = sum + vec4<f32>(parent, 1.0) * src_parent_weight(offset);
-        }
-        centers[id.x] = sum / sum.w;
-    }
-  `;
-  const centers = new Float32Array(32);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 8, { 0: { 0: centers } });
-  for (let i = 0; i < 8; i++) {
-    assert.deepEqual([...centers.subarray(i * 4, i * 4 + 3)], [(i - 3.5) / 2, 0.75, -0.75]);
-  }
-});
-
-test("RTGI visits each pixel exactly once per cycle, including partial edge tiles", () => {
-  const source = `
-    fn hash(x: u32) -> u32 { return x; }
-    ${src_common}
-    @group(0) @binding(0) var<storage, read_write> visits: array<u32>;
-    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        let pixel = src_sample_pixel(id.x, id.y, id.z);
-        if pixel.x < 7 && pixel.y < 5 {
-            let index = pixel.y * 7 + pixel.x;
-            visits[index] = visits[index] + 1u;
-        }
-    }
-  `;
-  const visits = new Uint32Array(35);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [4, 5, 2], {
-    0: { 0: visits },
-  });
-  assert.deepEqual([...visits], Array(35).fill(1));
 });
