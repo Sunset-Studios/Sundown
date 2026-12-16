@@ -3,6 +3,38 @@
 // Device depth is affine across a triangle. Allow a few rounding steps in the second difference.
 const SRC_DEPTH_CURVATURE_LIMIT = 2.4e-7;
 
+// Use a one-sided second difference at the viewport edge. Duplicating the center
+// in a clamped stencil mistakes the first derivative of a sloped plane for curvature.
+fn src_receiver_depth_curvature(
+    pixel: vec2<i32>,
+    size: vec2<i32>,
+    depth: f32,
+    lower: vec2<f32>,
+    upper: vec2<f32>,
+    depth_tex: texture_2d<f32>,
+) -> vec2<f32> {
+    var curvature = abs((lower - depth) + (upper - depth));
+    if pixel.x == 0 || pixel.x == size.x - 1 {
+        curvature.x = 0.0;
+        if size.x >= 3 {
+            let step = select(-1, 1, pixel.x == 0);
+            let near = select(lower.x, upper.x, step > 0);
+            let far = textureLoad(depth_tex, pixel + vec2<i32>(2 * step, 0), 0).r;
+            curvature.x = abs((depth - near) + (far - near));
+        }
+    }
+    if pixel.y == 0 || pixel.y == size.y - 1 {
+        curvature.y = 0.0;
+        if size.y >= 3 {
+            let step = select(-1, 1, pixel.y == 0);
+            let near = select(lower.y, upper.y, step > 0);
+            let far = textureLoad(depth_tex, pixel + vec2<i32>(0, 2 * step), 0).r;
+            curvature.y = abs((depth - near) + (far - near));
+        }
+    }
+    return curvature;
+}
+
 // Near a depth break the closest neighbors may still span two faces. Trust that plane only
 // when it agrees with the receiver; on continuous surfaces prefer geometry over normal maps.
 fn src_receiver(
@@ -47,7 +79,7 @@ fn src_receiver(
     let view = view_buffer[view_idx];
     let to_camera = select(view.view_position.xyz - position, -view.view_direction.xyz, abs(view.projection_matrix[3][3]) >= 0.5);
     let visible_normal = select(n, -n, dot(n, to_camera) < 0.0);
-    let curvature = abs(vec2<f32>(dl - depth, du - depth) + vec2<f32>(dr - depth, dd - depth));
+    let curvature = src_receiver_depth_curvature(pixel, vec2<i32>(size), depth, vec2<f32>(dl, du), vec2<f32>(dr, dd), depth_tex);
     let discontinuity = max(curvature.x, curvature.y) > SRC_DEPTH_CURVATURE_LIMIT;
     let agreement = dot(visible_normal, shading_normal);
     let reliable = agreement > select(0.25, 0.995, discontinuity);

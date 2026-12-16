@@ -567,6 +567,61 @@ test("RTGI limits isolated neon hits without desaturating them or clipping suppo
   assert.deepEqual([...result], [5, 1.25, 0, 0, 100, 25, 0, 0, 100, 25, 0, 0]);
 });
 
+test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", () => {
+  const receiver = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_receiver.wgsl", import.meta.url),
+    "utf8"
+  )
+    .split("// Near a depth break")[0]
+    .replace(/^#include.*$/gm, "");
+  const source = `
+    ${receiver}
+    @group(0) @binding(0) var depth_texture: texture_2d<f32>;
+    @group(0) @binding(1) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_receiver(@builtin(global_invocation_id) id: vec3<u32>) {
+      let size = vec2<i32>(textureDimensions(depth_texture));
+      let pixel = vec2<i32>(id.xy);
+      let x = vec2<i32>(1, 0);
+      let y = vec2<i32>(0, 1);
+      let last = size - 1;
+      let center = textureLoad(depth_texture, pixel, 0).r;
+      let lower = vec2<f32>(textureLoad(depth_texture, max(pixel - x, vec2<i32>(0)), 0).r,
+                            textureLoad(depth_texture, max(pixel - y, vec2<i32>(0)), 0).r);
+      let upper = vec2<f32>(textureLoad(depth_texture, min(pixel + x, last), 0).r,
+                            textureLoad(depth_texture, min(pixel + y, last), 0).r);
+      let curvature = src_receiver_depth_curvature(pixel, size, center, lower, upper, depth_texture);
+      let index = 2 * (pixel.y * size.x + pixel.x);
+      result[index] = curvature.x;
+      result[index + 1] = curvature.y;
+    }
+  `;
+  const ast = new WgslParser().parse(source);
+  const measure = (width, height, sample) => {
+    const texture = Float32Array.from({ length: width * height }, (_, i) =>
+      sample(i % width, Math.floor(i / width))
+    );
+    const result = new Float32Array(width * height * 2).fill(NaN);
+    new WgslExec(ast).dispatchWorkgroups("check_receiver", [width, height, 1], {
+      0: {
+        0: { texture: [texture.buffer], descriptor: { size: [width, height, 1], format: "r32float" } },
+        1: result,
+      },
+    });
+    return result;
+  };
+
+  const slope = (x, y) => (2 + 2 * x + y) / 32;
+  assert.deepEqual([...measure(5, 5, slope)], new Array(50).fill(0));
+  assert.deepEqual([...measure(2, 2, slope)], new Array(8).fill(0));
+
+  const vertical_break = measure(5, 5, (x, y) => slope(x, y) + (x === 1 ? 0.25 : 0));
+  assert.equal(vertical_break[0], 0.5);
+  assert.equal(vertical_break[1], 0);
+  const horizontal_break = measure(5, 5, (x, y) => slope(x, y) + (y === 3 ? 0.25 : 0));
+  assert.equal(horizontal_break[40], 0);
+  assert.equal(horizontal_break[41], 0.5);
+});
+
 test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
   const source = `
     ${src_common}
