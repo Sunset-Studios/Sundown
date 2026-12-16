@@ -16,21 +16,28 @@ import { spawn_mesh_entity, delete_entity } from "../../engine/src/core/ecs/enti
 import { log } from "../../engine/src/utility/logging.js";
 import { quat } from "gl-matrix";
 
+const ceiling_height = 3.12;
+const bay_size = 6;
+
 export class BackroomsScene extends Scene {
   name = "BackroomsScene";
   entities = [];
   geometry_batches = new Map();
   cube_mesh = null;
   flicker_material = null;
+  circuit_time = 0;
+  circuit_dimmed = false;
 
   init(parent_context) {
     super.init(parent_context);
 
     this.entities.length = 0;
     this.geometry_batches.clear();
+    this.circuit_time = 0;
+    this.circuit_dimmed = false;
 
     const camera_control = this.add_layer(FreeformArcballControlProcessor);
-    camera_control.move_speed = 7.0;
+    camera_control.move_speed = 3.2;
     camera_control.min_move_speed = 2.0;
     camera_control.max_move_speed = 24.0;
     camera_control.set_scene(this);
@@ -38,8 +45,8 @@ export class BackroomsScene extends Scene {
     SharedEnvironmentData.set_skydome("default_scene_skydome");
 
     const view_data = SharedViewBuffer.get_view_data(0);
-    view_data.view_position = [0.0, 1.72, 6.5];
-    view_data.view_rotation = quat.fromEuler(quat.create(), 0, 180, 0);
+    view_data.view_position = [1.65, 1.58, 5.4];
+    view_data.view_rotation = quat.fromEuler(quat.create(), 0, 174, 0);
     view_data.near = 0.05;
     view_data.far = 180.0;
 
@@ -69,6 +76,18 @@ export class BackroomsScene extends Scene {
       `[${this.name}] Initialized ${geometry_count} pieces in ` +
         `${this.geometry_batches.size} material batches.`
     );
+  }
+
+  update(delta_time) {
+    super.update(delta_time);
+    this.circuit_time = (this.circuit_time + delta_time) % 17;
+    const dimmed =
+      (this.circuit_time > 6 && this.circuit_time < 6.18) ||
+      (this.circuit_time > 6.5 && this.circuit_time < 7.8);
+    if (dimmed !== this.circuit_dimmed) {
+      this.circuit_dimmed = dimmed;
+      this.flicker_material.set_emission(dimmed ? 0.6 : 34);
+    }
   }
 
   create_texture_config(name, path) {
@@ -259,201 +278,143 @@ export class BackroomsScene extends Scene {
   }
 
   create_room_network(materials) {
-    const rooms = [
-      {
-        center: [0, 0],
-        size: [22, 18],
-        height: 7.2,
-        openings: {
-          north: [{ center: 0, width: 5 }],
-          east: [{ center: 0, width: 5 }],
-          west: [{ center: 0, width: 4.4 }],
-        },
-        fixtures: [
-          [-5, 0, "lit"],
-          [5, 0, "flicker"],
-          [0, -6, "lit"],
-        ],
-      },
-      {
-        center: [19, 0],
-        size: [16, 6],
-        height: 6.6,
-        sides: { west: false },
-        openings: { east: [{ center: 0, width: 5 }] },
-        fixtures: [
-          [15, 0, "lit"],
-          [23, 0, "dead"],
-        ],
-      },
-      {
-        center: [39, 0],
-        size: [24, 22],
-        height: 8.4,
-        sides: { west: false },
-        openings: { north: [{ center: 44, width: 6 }] },
-        fixtures: [
-          [32, -6, "lit"],
-          [44, -6, "flicker"],
-          [32, 6, "lit"],
-          [44, 6, "dead"],
-        ],
-      },
-      {
-        center: [0, -18],
-        size: [6, 18],
-        height: 7.0,
-        sides: { south: false },
-        openings: { north: [{ center: 0, width: 5 }] },
-        fixtures: [
-          [0, -14, "lit"],
-          [0, -23, "flicker"],
-        ],
-      },
-      {
-        center: [0, -36],
-        size: [28, 18],
-        height: 5.8,
-        sides: { south: false },
-        openings: {
-          west: [{ center: -36, width: 6 }],
-          east: [{ center: -36, width: 6 }],
-        },
-        fixtures: [
-          [-8, -32, "lit"],
-          [8, -32, "lit"],
-          [-8, -41, "dead"],
-          [8, -41, "flicker"],
-        ],
-      },
-      {
-        center: [-25, -36],
-        size: [22, 14],
-        height: 7.0,
-        sides: { east: false },
-        fixtures: [
-          [-30, -36, "lit"],
-          [-20, -36, "dead"],
-        ],
-      },
-      {
-        center: [24, -36],
-        size: [20, 6],
-        height: 4.8,
-        sides: { west: false },
-        openings: { east: [{ center: -36, width: 6 }] },
-        fixtures: [
-          [19, -36, "flicker"],
-          [29, -36, "lit"],
-        ],
-      },
-      {
-        center: [44, -36],
-        size: [20, 22],
-        height: 9.0,
-        sides: { west: false },
-        openings: { south: [{ center: 44, width: 6 }] },
-        fixtures: [
-          [39, -31, "lit"],
-          [49, -31, "dead"],
-          [39, -42, "flicker"],
-          [49, -42, "lit"],
-        ],
-      },
-      {
-        center: [44, -18],
-        size: [6, 14],
-        height: 6.0,
-        sides: { north: false, south: false },
-        fixtures: [
-          [44, -15, "lit"],
-          [44, -22, "dead"],
-        ],
-      },
-      {
-        center: [-22, 0],
-        size: [22, 14],
-        height: 6.5,
-        sides: { east: false },
-        fixtures: [
-          [-27, 0, "flicker"],
-          [-17, 0, "dead"],
-        ],
-      },
-    ];
+    this.create_drop_ceiling(materials);
+    const walls = [
+      ["x", -30, -42, 18],
+      ["x", 30, -42, 18],
+      ["z", -42, -30, 30],
+      ["z", 18, -30, 30],
 
-    for (const room of rooms) {
-      this.add_room(room, materials);
+      ["z", 0, -8.4, 0.6],
+      ["x", 0.6, -3.6, 0],
+      ["x", 6, -8.4, 2.4],
+      ["z", 2.4, 6, 10.8],
+      ["z", -6, 4.2, 6],
+      ["z", -6, -12, -3.6],
+      ["x", -4.8, -6, -2.4],
+      ["x", -12, -9.6, 3.6],
+      ["z", 6, -18, -4.8],
+      ["z", 8.4, -1.2, 12],
+      ["x", -1.2, 8.4, 14.4],
+      ["x", 12, 6, 12],
+
+      ["x", 1.2, -19.2, -12],
+      ["x", 1.2, -30, -21.6],
+      ["x", 4.8, -25.2, -12],
+      ["x", 4.8, -30, -27.6],
+      ["z", -30, -6, 10.8],
+      ["x", -6, -30, -25.2],
+      ["z", -24, -12, -8.4],
+      ["z", -24, -6, -1.2],
+      ["x", -2.4, -24, -15.6],
+      ["z", -18, -12, -6],
+      ["x", -10.2, -18, -12],
+      ["x", -12, -30, -20.4],
+      ["z", -18, 7.2, 12],
+      ["x", 7.8, -15.6, -6],
+      ["x", 7.8, -28.8, -21.6],
+
+      ["z", -30, -30, -21.6],
+      ["z", -30, -19.2, -12],
+      ["x", -24, -27.6, -21.6],
+      ["z", -21.6, -24, -18],
+      ["z", -12, -30, -26.4],
+      ["z", -12, -24, -16.8],
+      ["x", -18, -12, -7.2],
+      ["z", -3.6, -30, -22.2],
+      ["x", -22.2, -3.6, 3.6],
+      ["x", -16.2, -3.6, 6],
+
+      ["x", -24, 4.8, 15.6],
+      ["z", 9.6, -24, -14.4],
+      ["z", 13.2, -20.4, -4.8],
+      ["x", -9.6, 13.2, 18],
+      ["z", 13.2, 2.4, 8.4],
+      ["z", 14.4, 12, 26.4],
+      ["x", 18, 8.4, 14.4],
+      ["x", 24, 6, 12],
+
+      ["x", -24, -42, -33.6],
+      ["x", -18, -38.4, -30],
+      ["x", -12, -42, -33.6],
+      ["x", -6, -38.4, -32.4],
+      ["z", -36, -6, 6],
+      ["x", 6, -39.6, -36],
+      ["z", -33.6, 8.4, 18],
+      ["x", 18, -39.6, -33.6],
+      ["z", -36, 21.6, 30],
+      ["x", 24, -36, -32.4],
+    ];
+    for (const [axis, fixed, start, end] of walls) {
+      this.add_wall_segment(axis, fixed, start, end, ceiling_height, materials);
     }
 
-    const portals = [
-      ["x", 11, 0, 5, 7.2, 5.35],
-      ["x", 27, 0, 5, 8.4, 5.1],
-      ["z", -9, 0, 5, 7.2, 5.35],
-      ["z", -27, 0, 5, 7.0, 4.8],
-      ["x", -14, -36, 6, 7.0, 4.75],
-      ["x", 14, -36, 6, 5.8, 4.1],
-      ["x", 34, -36, 6, 9.0, 4.0],
-      ["z", -25, 44, 6, 9.0, 4.9],
-      ["z", -11, 44, 6, 8.4, 4.9],
-      ["x", -11, 0, 4.4, 7.2, 5.0],
-    ];
-
-    for (const portal of portals) {
-      this.add_portal(...portal, materials);
+    this.add_boundary_wall(
+      "z",
+      -12,
+      -12,
+      12,
+      [
+        { center: -6, width: 3.6 },
+        { center: 3, width: 3.6 },
+      ],
+      ceiling_height,
+      materials
+    );
+    for (let i = 0; i < 4; i++) {
+      const width = 3 - 0.36 * i;
+      const z = -12 - 4.8 * i;
+      this.add_portal("z", z, 3, width, ceiling_height, 2.62 - 0.12 * i, materials);
+      for (const side of [-1, 1]) {
+        const edge = 3 + side * (1.8 + width * 0.5) * 0.5;
+        this.queue_box(
+          [edge, ceiling_height / 2, z],
+          [(3.6 - width) / 4, ceiling_height / 2, 0.12],
+          materials.wallpaper
+        );
+      }
     }
+    this.create_waiting_rooms(materials);
   }
 
-  add_room(room, materials) {
-    const [center_x, center_z] = room.center;
-    const [size_x, size_z] = room.size;
-    const half_x = size_x * 0.5;
-    const half_z = size_z * 0.5;
-    const min_x = center_x - half_x;
-    const max_x = center_x + half_x;
-    const min_z = center_z - half_z;
-    const max_z = center_z + half_z;
-    const sides = room.sides ?? {};
-    const openings = room.openings ?? {};
-
-    this.queue_box([center_x, -0.15, center_z], [half_x, 0.15, half_z], materials.carpet);
-    this.queue_box(
-      [center_x, room.height + 0.15, center_z],
-      [half_x, 0.15, half_z],
-      materials.ceiling
-    );
-
-    if (sides.north !== false) {
-      this.add_boundary_wall("z", min_z, min_x, max_x, openings.north, room.height, materials);
+  // The ceiling grid continues through partitions; only the light pattern changes.
+  create_drop_ceiling(materials) {
+    const circuits = [
+      "L.LLLxLL.L",
+      "Lx.L.Lx.LL",
+      "LLLxLLLxLL",
+      "x.LL.LxLL.",
+      "LLxLLxLLLF",
+      "L.L.LFLxLL",
+      "xLLL.LLLxL",
+      "LL.LLLxLLL",
+      "LxLLxLL.Lx",
+      ".LL.L.LLL.",
+    ];
+    const half = bay_size / 2;
+    for (let row = 0; row < circuits.length; row++) {
+      const z = -42 + half + row * bay_size;
+      for (let col = 0; col < circuits[row].length; col++) {
+        const x = -30 + half + col * bay_size;
+        this.queue_box([x, -0.1, z], [half, 0.1, half], materials.carpet);
+        this.queue_box([x, ceiling_height + 0.1, z], [half, 0.1, half], materials.ceiling);
+        const state = circuits[row][col];
+        if (state === ".") continue;
+        const type = state === "x" ? "dead" : state === "F" ? "flicker" : "lit";
+        this.add_fluorescent_fixture(x, z, ceiling_height, type, materials);
+      }
     }
-    if (sides.south !== false) {
-      this.add_boundary_wall("z", max_z, min_x, max_x, openings.south, room.height, materials);
-    }
-    if (sides.west !== false) {
-      this.add_boundary_wall("x", min_x, min_z, max_z, openings.west, room.height, materials);
-    }
-    if (sides.east !== false) {
-      this.add_boundary_wall("x", max_x, min_z, max_z, openings.east, room.height, materials);
-    }
-
-    const grid_spacing = 4.0;
-    for (let x = Math.ceil(min_x / grid_spacing) * grid_spacing; x < max_x; x += grid_spacing) {
+    for (let i = 1; i < 50; i++) {
       this.queue_box(
-        [x, room.height - 0.025, center_z],
-        [0.026, 0.025, Math.max(0.1, half_z - 0.08)],
+        [-30 + 1.2 * i, ceiling_height - 0.012, -12],
+        [0.013, 0.012, 30],
         materials.ceiling_grid
       );
-    }
-    for (let z = Math.ceil(min_z / grid_spacing) * grid_spacing; z < max_z; z += grid_spacing) {
       this.queue_box(
-        [center_x, room.height - 0.025, z],
-        [Math.max(0.1, half_x - 0.08), 0.025, 0.026],
+        [0, ceiling_height - 0.016, -42 + 1.2 * i],
+        [30, 0.016, 0.013],
         materials.ceiling_grid
       );
-    }
-
-    for (const fixture of room.fixtures ?? []) {
-      this.add_fluorescent_fixture(fixture[0], fixture[1], room.height, fixture[2], materials);
     }
   }
 
@@ -480,21 +441,22 @@ export class BackroomsScene extends Scene {
     if (length <= 0.02) return;
 
     const center = (start + end) * 0.5;
-    if (axis === "x") {
+    const along_z = axis === "x";
+    const panels = Math.max(1, Math.round(length / height));
+    const half_panel = length / (2 * panels);
+    for (let i = 0; i < panels; i++) {
+      const mid = start + (2 * i + 1) * half_panel;
       this.queue_box(
-        [fixed, height * 0.5, center],
-        [0.12, height * 0.5, length * 0.5],
+        along_z ? [fixed, height / 2, mid] : [mid, height / 2, fixed],
+        along_z ? [0.12, height / 2, half_panel] : [half_panel, height / 2, 0.12],
         materials.wallpaper
       );
-      this.queue_box([fixed, 0.13, center], [0.16, 0.13, length * 0.5], materials.baseboard);
-    } else {
-      this.queue_box(
-        [center, height * 0.5, fixed],
-        [length * 0.5, height * 0.5, 0.12],
-        materials.wallpaper
-      );
-      this.queue_box([center, 0.13, fixed], [length * 0.5, 0.13, 0.16], materials.baseboard);
     }
+    this.queue_box(
+      along_z ? [fixed, 0.065, center] : [center, 0.065, fixed],
+      along_z ? [0.145, 0.065, length / 2] : [length / 2, 0.065, 0.145],
+      materials.baseboard
+    );
   }
 
   add_portal(axis, fixed, center, width, height, door_height, materials) {
@@ -537,236 +499,154 @@ export class BackroomsScene extends Scene {
   }
 
   add_fluorescent_fixture(x, z, height, fixture_type, materials) {
-    this.queue_box([x, height - 0.045, z], [1.72, 0.045, 0.56], materials.ceiling_grid);
+    this.queue_box([x, height - 0.035, z], [0.59, 0.035, 0.325], materials.ceiling_grid);
 
     let panel_material = materials.fluorescent;
     if (fixture_type === "flicker") panel_material = materials.flicker;
     if (fixture_type === "dead") panel_material = materials.dark_void;
 
-    this.queue_box([x, height - 0.095, z], [1.52, 0.025, 0.42], panel_material);
+    this.queue_box([x, height - 0.08, z], [0.555, 0.01, 0.29], panel_material);
+  }
+
+  // The same waiting room loses a seat on each visit. The last door changes sides.
+  create_waiting_rooms(materials) {
+    for (let i = 0; i < 3; i++) {
+      const z = -6 - 12 * i;
+      const door = i === 2 ? 15 : 27;
+      this.add_boundary_wall(
+        "z",
+        z,
+        12,
+        30,
+        [{ center: door, width: 2 }],
+        ceiling_height,
+        materials
+      );
+      this.add_portal("z", z, door, 2, ceiling_height, 2.32, materials);
+      this.add_boundary_wall(
+        "x",
+        12,
+        z,
+        z + 12,
+        [{ center: z + 8.4, width: 2.4 }],
+        ceiling_height,
+        materials
+      );
+      this.add_wall_segment("x", 18, z + 3.6, z + 12, ceiling_height, materials);
+      this.add_wall_segment("z", z + 6, 18, 24, ceiling_height, materials);
+      this.add_wall_clock(21, z + 0.17, materials);
+      for (let seat = 0; seat < 3 - i; seat++) {
+        this.add_chair(20.1 + seat * 0.9, z + 0.56, materials);
+      }
+    }
+    this.add_boundary_wall("z", 6, 12, 30, [{ center: 27, width: 2 }], ceiling_height, materials);
+    this.add_portal("z", 6, 27, 2, ceiling_height, 2.32, materials);
+    this.add_crt_cart(27, -28.8, materials);
   }
 
   create_liminal_details(materials) {
-    // A wall that almost bisects the first room forces an immediate, inexplicable detour.
-    this.add_wall_segment("x", -4.2, -5.2, 1.2, 5.65, materials);
-    this.queue_box([-4.2, 5.9, -2.0], [0.55, 0.24, 3.35], materials.wallpaper);
-
-    // A door-shaped absence is visible from the starting position, but has no frame or purpose.
-    this.queue_box([6.4, 2.45, -8.86], [1.25, 2.45, 0.035], materials.dark_void);
-    this.queue_box([6.4, 5.0, -8.82], [1.48, 0.11, 0.11], materials.baseboard);
-    this.queue_box([5.04, 2.5, -8.82], [0.11, 2.5, 0.11], materials.baseboard);
-    this.queue_box([7.76, 2.5, -8.82], [0.11, 2.5, 0.11], materials.baseboard);
-
-    // Damp carpet and standing water break up the otherwise uniform floor response.
-    this.queue_box(
-      [4.45, 0.012, 3.15],
-      [1.38, 0.012, 0.48],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, 7, 0)
-    );
-    this.queue_box(
-      [5.65, 0.013, 2.86],
-      [0.72, 0.012, 0.32],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, -14, 0)
-    );
-    this.queue_box(
-      [4.45, 0.027, 3.15],
-      [0.92, 0.008, 0.27],
-      materials.puddle,
-      quat.fromEuler(quat.create(), 0, 11, 0)
-    );
-    this.queue_box(
-      [5.18, 0.028, 2.92],
-      [0.56, 0.008, 0.2],
-      materials.puddle,
-      quat.fromEuler(quat.create(), 0, -17, 0)
-    );
-    this.queue_box(
-      [-7.2, 0.012, 5.2],
-      [1.2, 0.012, 0.45],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, -11, 0)
-    );
-
-    // Repeated threshold frames make the south corridor feel longer than its footprint.
-    for (let z = -11.5; z >= -25.5; z -= 3.5) {
-      this.queue_box([-2.66, 2.75, z], [0.16, 2.75, 0.18], materials.baseboard);
-      this.queue_box([2.66, 2.75, z], [0.16, 2.75, 0.18], materials.baseboard);
-      this.queue_box([0, 5.38, z], [2.82, 0.16, 0.18], materials.baseboard);
-    }
-
-    // Several ceiling tiles are missing or hanging loose, revealing only featureless blackness.
-    this.add_ceiling_void(-5.8, 4.4, 7.2, materials);
-    this.add_ceiling_void(22.8, 0.0, 6.6, materials);
-    this.add_ceiling_void(-8.0, -40.8, 5.8, materials);
-    this.add_ceiling_void(39.0, -31.2, 9.0, materials);
-    this.queue_box(
-      [41.0, 7.85, -41.0],
-      [1.75, 0.045, 0.58],
-      materials.ceiling,
-      quat.fromEuler(quat.create(), 8, 0, -5)
-    );
-
-    // The tall room uses a too-regular forest of columns, interrupted by one swollen column.
-    for (let x = 32; x <= 46; x += 7) {
-      for (let z = -6; z <= 6; z += 6) {
-        const is_wrong_column = x === 39 && z === 0;
-        const width = is_wrong_column ? 1.15 : 0.52;
-        this.queue_box([x, 4.2, z], [width, 4.2, width], materials.wallpaper);
-        this.queue_box([x, 0.14, z], [width + 0.1, 0.14, width + 0.1], materials.baseboard);
+    this.queue_box([3.3, 2.88, 0], [2.7, 0.24, 0.32], materials.wallpaper);
+    this.queue_box([-1.8, 2.82, -6], [1.8, 0.3, 0.26], materials.wallpaper);
+    this.add_column(-1.2, -7.2, 0.62, materials);
+    this.add_column(4.8, 4.8, 0.42, materials);
+    this.add_column(-6, 3.6, 0.54, materials);
+    this.add_column(10.2, -2.4, 0.54, materials);
+    for (let row = 0; row < 4; row++) {
+      for (let col = 0; col < 4; col++) {
+        const x = -26.4 + col * 4.2;
+        const z = -26.1 + row * 4;
+        if (row === 3 && col === 1) continue;
+        this.add_column(x, z, row === 2 && col === 2 ? 1.32 : 0.48, materials);
       }
     }
-    this.queue_box([39, 7.82, 0], [12, 0.42, 0.3], materials.wallpaper);
-
-    // Low cross-beams turn the short connector into a subtly compressed threshold.
-    for (let x = 18; x <= 31; x += 3.25) {
-      this.queue_box([x, 4.25, -36], [0.26, 0.55, 3.0], materials.wallpaper);
-      this.queue_box([x, 3.72, -36], [0.31, 0.06, 3.0], materials.baseboard);
+    for (let i = 0; i < 7; i++) {
+      this.queue_box([-28.2 + 6 * i, 2.76, -39.6], [0.24, 0.36, 2.4], materials.wallpaper);
     }
 
-    // Repeated empty institutional seating gives the western room a stranded waiting-area memory.
-    this.add_chair(-31, -39.5, materials);
-    this.add_chair(-27.2, -39.5, materials);
-    this.add_chair(-23.4, -39.5, materials);
-    this.add_chair(-19.6, -39.5, materials);
-    this.add_wall_clock(-25.0, -42.78, materials);
-    this.queue_box(
-      [-29.5, 0.012, -35.15],
-      [2.1, 0.012, 0.52],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, 6, 0)
-    );
-    this.queue_box(
-      [-27.4, 0.013, -35.45],
-      [1.15, 0.012, 0.34],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, -12, 0)
-    );
-    this.queue_box(
-      [-30.2, 0.027, -35.0],
-      [1.15, 0.008, 0.26],
-      materials.puddle,
-      quat.fromEuler(quat.create(), 0, -8, 0)
-    );
-    this.queue_box(
-      [-28.85, 0.028, -35.25],
-      [0.62, 0.008, 0.2],
-      materials.puddle,
-      quat.fromEuler(quat.create(), 0, 14, 0)
-    );
+    this.queue_box([3, 2.46, -29.83], [0.4, 0.16, 0.055], materials.plastic);
+    this.queue_box([3, 2.46, -29.76], [0.36, 0.12, 0.018], materials.exit_sign);
+    this.add_wall_phone(3, -29.8, materials);
+    for (const z of [-9, -6.6, 0.6, 3]) {
+      this.queue_box([-29.85, 1.64, z], [0.03, 0.72, 1.12], materials.false_daylight);
+      this.queue_box([-29.76, 0.88, z], [0.14, 0.04, 1.18], materials.baseboard);
+      for (let i = 0; i < 8; i++) {
+        this.queue_box([-29.78, 2.31 - 0.11 * i, z], [0.045, 0.019, 1.12], materials.ceiling_grid);
+      }
+    }
 
-    // Cubicle fragments stop short of enclosing anything useful.
-    this.queue_box([-25.0, 1.45, -1.8], [0.09, 1.45, 4.0], materials.wallpaper);
-    this.queue_box([-19.0, 1.45, 1.9], [3.0, 1.45, 0.09], materials.wallpaper);
-    this.queue_box([-28.5, 1.45, 2.6], [2.4, 1.45, 0.09], materials.wallpaper);
-    this.add_wall_phone(-30.2, -6.76, materials);
-
-    // An interior "window" emits cold, immobile daylight into an otherwise sealed office.
-    this.queue_box([-32.86, 3.25, 2.0], [0.035, 1.35, 2.1], materials.false_daylight);
-    this.queue_box([-32.78, 3.25, -0.2], [0.11, 1.55, 0.12], materials.baseboard);
-    this.queue_box([-32.78, 3.25, 4.2], [0.11, 1.55, 0.12], materials.baseboard);
-    this.queue_box([-32.78, 1.82, 2.0], [0.11, 0.12, 2.32], materials.baseboard);
-    this.queue_box([-32.78, 4.68, 2.0], [0.11, 0.12, 2.32], materials.baseboard);
-
-    // A glowing EXIT marker points deeper into the building instead of toward an exit.
-    this.queue_box([13.86, 3.9, -36.0], [0.035, 0.38, 0.92], materials.exit_sign);
-    this.queue_box([13.8, 3.9, -36.0], [0.08, 0.48, 1.05], materials.plastic);
-    this.queue_box([13.71, 3.9, -36.0], [0.035, 0.34, 0.86], materials.exit_sign);
-
-    // A lone powered CRT faces the large final room, with no cable or apparent source.
-    this.add_crt_cart(38.5, -43.0, materials);
-
-    // The stairs climb into a sealed, black doorway that sits too high to be plausible.
-    for (let i = 0; i < 8; i++) {
-      const step_height = 0.3 + i * 0.34;
+    for (const [x, z] of [
+      [3.9, -4.5],
+      [-18, -16],
+      [14, -18],
+      [-26, 10],
+      [2.5, -23],
+    ]) {
       this.queue_box(
-        [48.5, step_height * 0.5, -38.7 - i * 0.88],
-        [2.15, step_height * 0.5, 0.48],
-        materials.carpet
+        [x, 0.002, z],
+        [0.92, 0.002, 0.34],
+        materials.damp_stain,
+        quat.fromEuler(quat.create(), 0, 12, 0)
+      );
+      this.queue_box(
+        [x + 0.48, 0.003, z - 0.22],
+        [0.66, 0.002, 0.26],
+        materials.damp_stain,
+        quat.fromEuler(quat.create(), 0, -16, 0)
+      );
+      this.queue_box(
+        [x, 0.006, z],
+        [0.59, 0.001, 0.18],
+        materials.puddle,
+        quat.fromEuler(quat.create(), 0, 7, 0)
       );
     }
-    this.queue_box([48.5, 5.25, -46.76], [2.35, 2.25, 0.1], materials.dark_void);
-    this.queue_box([48.5, 7.53, -46.72], [2.62, 0.12, 0.15], materials.baseboard);
-    this.queue_box([46.05, 5.25, -46.72], [0.12, 2.4, 0.15], materials.baseboard);
-    this.queue_box([50.95, 5.25, -46.72], [0.12, 2.4, 0.15], materials.baseboard);
-
-    // Ceiling ducts in the service loop make the alternate route feel mechanically occupied.
-    this.queue_box([42.4, 5.35, -18], [0.32, 0.32, 6.8], materials.metal);
-    this.queue_box([45.6, 5.05, -18], [0.18, 0.18, 6.8], materials.metal);
-    for (let z = -23; z <= -13; z += 2.5) {
-      this.queue_box([44, 5.35, z], [1.62, 0.07, 0.07], materials.metal);
-    }
-
-    // A leaking service pipe leaves a dark trail beneath the final dead fixture.
-    this.queue_box([46.1, 7.55, -28.4], [0.2, 0.2, 2.6], materials.metal);
-    this.queue_box(
-      [46.0, 0.012, -30.45],
-      [0.82, 0.012, 1.15],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, -8, 0)
-    );
-    this.queue_box(
-      [46.45, 0.013, -29.15],
-      [0.48, 0.012, 0.72],
-      materials.damp_stain,
-      quat.fromEuler(quat.create(), 0, 15, 0)
-    );
-    this.queue_box(
-      [45.85, 0.027, -30.65],
-      [0.42, 0.008, 0.78],
-      materials.puddle,
-      quat.fromEuler(quat.create(), 0, -9, 0)
-    );
-    this.queue_box(
-      [46.35, 0.028, -29.75],
-      [0.28, 0.008, 0.5],
-      materials.puddle,
-      quat.fromEuler(quat.create(), 0, 13, 0)
-    );
   }
 
-  add_ceiling_void(x, z, height, materials) {
-    this.queue_box([x, height - 0.175, z], [1.74, 0.035, 0.58], materials.dark_void);
-    this.queue_box([x - 1.76, height - 0.205, z], [0.035, 0.13, 0.62], materials.ceiling_grid);
-    this.queue_box([x + 1.76, height - 0.205, z], [0.035, 0.13, 0.62], materials.ceiling_grid);
+  add_column(x, z, radius, materials) {
+    this.queue_box(
+      [x, ceiling_height / 2, z],
+      [radius, ceiling_height / 2, radius],
+      materials.wallpaper
+    );
+    this.queue_box([x, 0.065, z], [radius + 0.025, 0.065, radius + 0.025], materials.baseboard);
   }
 
   add_chair(x, z, materials) {
-    this.queue_box([x, 0.88, z], [1.3, 0.18, 0.68], materials.vinyl);
-    this.queue_box([x, 1.68, z - 0.56], [1.3, 0.72, 0.16], materials.vinyl);
-    this.queue_box([x - 1.05, 0.42, z], [0.09, 0.42, 0.09], materials.metal);
-    this.queue_box([x + 1.05, 0.42, z], [0.09, 0.42, 0.09], materials.metal);
-    this.queue_box([x - 1.05, 0.78, z - 0.54], [0.09, 0.78, 0.09], materials.metal);
-    this.queue_box([x + 1.05, 0.78, z - 0.54], [0.09, 0.78, 0.09], materials.metal);
+    this.queue_box([x, 0.46, z], [0.32, 0.06, 0.29], materials.vinyl);
+    this.queue_box([x, 0.78, z - 0.24], [0.32, 0.24, 0.05], materials.vinyl);
+    for (const side of [-0.26, 0.26]) {
+      this.queue_box([x + side, 0.2, z + 0.22], [0.019, 0.2, 0.019], materials.metal);
+      this.queue_box([x + side, 0.35, z - 0.24], [0.019, 0.35, 0.019], materials.metal);
+    }
   }
 
   add_wall_clock(x, z, materials) {
-    this.queue_box([x, 4.35, z], [0.95, 0.68, 0.08], materials.plastic);
-    this.queue_box([x, 4.35, z + 0.09], [0.82, 0.55, 0.025], materials.clock_face);
-    this.queue_box([x, 4.42, z + 0.13], [0.035, 0.32, 0.025], materials.plastic);
+    this.queue_box([x, 2.12, z], [0.26, 0.22, 0.05], materials.plastic);
+    this.queue_box([x, 2.12, z + 0.05], [0.23, 0.19, 0.01], materials.clock_face);
+    this.queue_box([x, 2.19, z + 0.07], [0.007, 0.07, 0.008], materials.plastic);
     this.queue_box(
-      [x + 0.15, 4.25, z + 0.13],
-      [0.035, 0.27, 0.025],
+      [x + 0.04, 2.09, z + 0.07],
+      [0.008, 0.055, 0.008],
       materials.plastic,
       quat.fromEuler(quat.create(), 0, 0, 54)
     );
   }
 
   add_wall_phone(x, z, materials) {
-    this.queue_box([x, 2.35, z], [0.52, 0.82, 0.13], materials.plastic);
-    this.queue_box([x - 0.46, 2.4, z + 0.16], [0.16, 0.72, 0.13], materials.vinyl);
-    this.queue_box([x + 0.14, 2.15, z + 0.16], [0.2, 0.22, 0.08], materials.clock_face);
+    this.queue_box([x, 1.42, z], [0.15, 0.23, 0.08], materials.plastic);
+    this.queue_box([x - 0.11, 1.42, z + 0.1], [0.04, 0.19, 0.04], materials.vinyl);
+    this.queue_box([x + 0.04, 1.38, z + 0.08], [0.06, 0.07, 0.01], materials.clock_face);
   }
 
   add_crt_cart(x, z, materials) {
-    this.queue_box([x, 2.25, z], [1.45, 1.05, 0.9], materials.plastic);
-    this.queue_box([x, 2.3, z + 0.92], [1.12, 0.76, 0.035], materials.screen);
-    this.queue_box([x, 1.0, z], [1.65, 0.12, 1.05], materials.metal);
-    this.queue_box([x - 1.35, 0.5, z - 0.72], [0.09, 0.5, 0.09], materials.metal);
-    this.queue_box([x + 1.35, 0.5, z - 0.72], [0.09, 0.5, 0.09], materials.metal);
-    this.queue_box([x - 1.35, 0.5, z + 0.72], [0.09, 0.5, 0.09], materials.metal);
-    this.queue_box([x + 1.35, 0.5, z + 0.72], [0.09, 0.5, 0.09], materials.metal);
+    this.queue_box([x, 1.18, z], [0.39, 0.29, 0.31], materials.plastic);
+    this.queue_box([x, 1.2, z + 0.31], [0.31, 0.22, 0.012], materials.screen);
+    this.queue_box([x, 0.86, z], [0.48, 0.03, 0.36], materials.metal);
+    for (const side of [-0.42, 0.42]) {
+      for (const end of [-0.3, 0.3]) {
+        this.queue_box([x + side, 0.42, z + end], [0.023, 0.42, 0.023], materials.metal);
+      }
+    }
   }
 
   cleanup() {
