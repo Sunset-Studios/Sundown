@@ -46,6 +46,24 @@ fn src_lookup_c1(grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
+// Octahedral seams reflect along the same edge; the four corners share the south pole.
+fn src_oct_atlas_source(tx: u32, ty: u32) -> vec2<i32> {
+    let bx = tx == 0u || tx == 7u;
+    let by = ty == 0u || ty == 7u;
+    let sx = clamp(i32(tx) - 1, 0, 5);
+    let sy = clamp(i32(ty) - 1, 0, 5);
+    if bx && by {
+        return vec2<i32>(5 - sx, 5 - sy);
+    }
+    if bx {
+        return vec2<i32>(sx, 5 - sy);
+    }
+    if by {
+        return vec2<i32>(5 - sx, sy);
+    }
+    return vec2<i32>(sx, sy);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -173,26 +191,13 @@ fn cs(
 
     let tx = lane & 7u;
     let ty = lane >> 3u;
-    let bx = tx == 0u || tx == 7u;
-    let by = ty == 0u || ty == 7u;
-    var sx = clamp(i32(tx) - 1, 0, 5);
-    var sy = clamp(i32(ty) - 1, 0, 5);
-    if bx && by {
-        sx = select(0, 5, tx == 0u);
-        sy = select(0, 5, ty == 0u);
-    } else if bx {
-        sx = select(5, 0, tx == 0u);
-        sy = 5 - sy;
-    } else if by {
-        sy = select(5, 0, ty == 0u);
-        sx = 5 - sx;
-    }
+    let source_texel = src_oct_atlas_source(tx, ty);
 
     let tile_x = probe_idx % SRC_ATLAS_COLS;
     let tile_y = probe_idx / SRC_ATLAS_COLS;
     textureStore(
         irradiance_atlas,
         vec2<u32>(tile_x * 8u + tx, tile_y * 8u + ty),
-        shared_oct[u32(sy) * 6u + u32(sx)]
+        shared_oct[u32(source_texel.y) * 6u + u32(source_texel.x)]
     );
 }
