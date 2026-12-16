@@ -519,9 +519,16 @@ test("RTGI keeps stationary history through a noisy sample but rejects unreliabl
         result[10] = src_motion_sample(neon, vec4<f32>(base, 4.0), 1.0, 1.0).y;
         result[11] = src_motion_sample(neon, vec4<f32>(base, 1.0), 1.0, 1.0).y;
         result[12] = src_motion_sample(neon, vec4<f32>(base, 4.0), 1.0, 0.25).y;
+        let dark = vec3<f32>(0.002);
+        result[13] = f32(src_stale_highlight(neon, dark, 0.25, false, 0.0));
+        result[14] = f32(src_stale_highlight(neon, dark, 1.0, true, 0.0));
+        result[15] = f32(src_stale_highlight(neon, dark, 1.0, false, 0.0));
+        result[16] = f32(src_stale_highlight(neon, dark, 1.0, false, -0.51));
+        result[17] = f32(src_stale_highlight(dark, neon, 0.25, true, 0.0));
+        result[18] = f32(src_stale_highlight(base, base * 0.5, 0.0, false, 0.0));
     }
   `;
-  const result = new Float32Array(13);
+  const result = new Float32Array(19);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_history", 1, {
     0: { 0: result },
   });
@@ -533,7 +540,8 @@ test("RTGI keeps stationary history through a noisy sample but rejects unreliabl
   assert.ok(result[8] < 0.01, `alternating sample drift: ${result[8]}`);
   assert.ok(result[9] > 0.33 && result[9] <= 0.375, `eight-frame response: ${result[9]}`);
   assert.ok(result[10] > 0.25 && result[10] < 1);
-  assert.deepEqual([...result.subarray(11)], [100, 100]);
+  assert.deepEqual([...result.subarray(11, 13)], [100, 100]);
+  assert.deepEqual([...result.subarray(13)], [1, 1, 0, 1, 0, 0]);
 });
 
 test("RTGI limits isolated neon hits without desaturating them or clipping supported light", () => {

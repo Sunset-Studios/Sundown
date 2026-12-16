@@ -95,8 +95,8 @@ fn bvh_build_local_ray(ray_world: ptr<function, Ray>, entity_resolved: u32) -> R
     );
 }
 
-// A direct descent keeps the selected child record resident across the loop backedge.
-// This removes one redundant 32-byte node-buffer fetch per descended hierarchy level.
+// Direct descents only need the two payload words after the bounds test.
+// Reuse them in both hierarchies to avoid a dependent 32-byte reload per level.
 fn bvh_trace_blas_closest(
     ray_local: ptr<function, Ray>,
     mesh_asset_id: u32,
@@ -187,50 +187,24 @@ fn bvh_trace_blas_closest(
 #if BVH_TRAVERSAL_COLLECT_STATS
             bvh_traversal_stats.blas_aabb_tests += 2u;
 #endif
-            var t_aabb_child: vec2<f32>;
-            {
-                let child_node = blas_bvh2_nodes[child_idx];
-                t_aabb_child = intersect_aabb(
-                    &current_ray,
-                    child_node.min.xyz,
-                    child_node.max.xyz
-                );
-            }
-            let is_better_child = t_aabb_child.x <= t_aabb_child.y
-                && t_aabb_child.x < current_ray.direction_and_tmax.w;
+            let child_node = blas_bvh2_nodes[child_idx];
+            let t_aabb_child = intersect_aabb(&current_ray, child_node.min.xyz, child_node.max.xyz);
+            let is_better_child = t_aabb_child.x <= t_aabb_child.y && t_aabb_child.x < current_ray.direction_and_tmax.w;
 
             let child_idx_1 = u32(node.max.w);
-            var t_aabb_child_1: vec2<f32>;
-            {
-                let child_node_1 = blas_bvh2_nodes[child_idx_1];
-                t_aabb_child_1 = intersect_aabb(
-                    &current_ray,
-                    child_node_1.min.xyz,
-                    child_node_1.max.xyz
-                );
-            }
-            let is_better_child_1 = t_aabb_child_1.x <= t_aabb_child_1.y
-                && t_aabb_child_1.x < current_ray.direction_and_tmax.w;
+            let child_node_1 = blas_bvh2_nodes[child_idx_1];
+            let t_aabb_child_1 = intersect_aabb(&current_ray, child_node_1.min.xyz, child_node_1.max.xyz);
+            let is_better_child_1 = t_aabb_child_1.x <= t_aabb_child_1.y && t_aabb_child_1.x < current_ray.direction_and_tmax.w;
 
-            if (is_better_child && is_better_child_1) {
-                let child_1_is_nearer = t_aabb_child_1.x < t_aabb_child.x;
+            if is_better_child || is_better_child_1 {
+                let child_1_is_nearer = !is_better_child || (is_better_child_1 && t_aabb_child_1.x < t_aabb_child.x);
+                if is_better_child && is_better_child_1 {
+                    bvh_blas_node_stack[stack_size * BVH_TRAVERSAL_WORKGROUP_SIZE + bvh_stack_lane] = select(child_idx_1, child_idx, child_1_is_nearer);
+                    stack_size++;
+                }
                 node_idx = select(child_idx, child_idx_1, child_1_is_nearer);
-                bvh_blas_node_stack[stack_size * BVH_TRAVERSAL_WORKGROUP_SIZE + bvh_stack_lane] =
-                    select(child_idx_1, child_idx, child_1_is_nearer);
-                stack_size = stack_size + 1u;
-                // Reloading the selected child trades one cacheable node read
-                // for a shorter live range of both 32-byte child records.
-                node = blas_bvh2_nodes[node_idx];
-                node_bounds_valid = true;
-                continue;
-            } else if (is_better_child) {
-                node_idx = child_idx;
-                node = blas_bvh2_nodes[node_idx];
-                node_bounds_valid = true;
-                continue;
-            } else if (is_better_child_1) {
-                node_idx = child_idx_1;
-                node = blas_bvh2_nodes[node_idx];
+                node.min.w = select(child_node.min.w, child_node_1.min.w, child_1_is_nearer);
+                node.max.w = select(child_node.max.w, child_node_1.max.w, child_1_is_nearer);
                 node_bounds_valid = true;
                 continue;
             }
@@ -330,50 +304,25 @@ fn bvh_trace_closest(
 #if BVH_TRAVERSAL_COLLECT_STATS
             bvh_traversal_stats.tlas_aabb_tests += 2u;
 #endif
-            var t_aabb_child: vec2<f32>;
-            {
-                let child_node = tlas_bvh2_bounds[child_idx];
-                t_aabb_child = intersect_aabb(
-                    &current_ray,
-                    child_node.min.xyz,
-                    child_node.max.xyz
-                );
-            }
-            let is_better_child = t_aabb_child.x <= t_aabb_child.y
-                && t_aabb_child.x < result.t_hit;
+            let child_node = tlas_bvh2_bounds[child_idx];
+            let t_aabb_child = intersect_aabb(&current_ray, child_node.min.xyz, child_node.max.xyz);
+            let is_better_child = t_aabb_child.x <= t_aabb_child.y && t_aabb_child.x < result.t_hit;
 
             let child_idx_1 = u32(node.max.w);
-            var t_aabb_child_1: vec2<f32>;
-            {
-                let child_node_1 = tlas_bvh2_bounds[child_idx_1];
-                t_aabb_child_1 = intersect_aabb(
-                    &current_ray,
-                    child_node_1.min.xyz,
-                    child_node_1.max.xyz
-                );
-            }
-            let is_better_child_1 = t_aabb_child_1.x <= t_aabb_child_1.y
-                && t_aabb_child_1.x < result.t_hit;
+            let child_node_1 = tlas_bvh2_bounds[child_idx_1];
+            let t_aabb_child_1 = intersect_aabb(&current_ray, child_node_1.min.xyz, child_node_1.max.xyz);
+            let is_better_child_1 = t_aabb_child_1.x <= t_aabb_child_1.y && t_aabb_child_1.x < result.t_hit;
 
-            if (is_better_child && is_better_child_1) {
-                let child_1_is_nearer = t_aabb_child_1.x < t_aabb_child.x;
+            if is_better_child || is_better_child_1 {
+                let child_1_is_nearer = !is_better_child || (is_better_child_1 && t_aabb_child_1.x < t_aabb_child.x);
+                if is_better_child && is_better_child_1 {
+                    node_stack[stack_size] = select(child_idx_1, child_idx, child_1_is_nearer);
+                    stack_size++;
+                }
                 node_idx = select(child_idx, child_idx_1, child_1_is_nearer);
                 node_tmin = select(t_aabb_child.x, t_aabb_child_1.x, child_1_is_nearer);
-                node_stack[stack_size] = select(child_idx_1, child_idx, child_1_is_nearer);
-                stack_size = stack_size + 1u;
-                node = tlas_bvh2_bounds[node_idx];
-                node_bounds_valid = true;
-                continue;
-            } else if (is_better_child) {
-                node_idx = child_idx;
-                node = tlas_bvh2_bounds[node_idx];
-                node_tmin = t_aabb_child.x;
-                node_bounds_valid = true;
-                continue;
-            } else if (is_better_child_1) {
-                node_idx = child_idx_1;
-                node = tlas_bvh2_bounds[node_idx];
-                node_tmin = t_aabb_child_1.x;
+                node.min.w = select(child_node.min.w, child_node_1.min.w, child_1_is_nearer);
+                node.max.w = select(child_node.max.w, child_node_1.max.w, child_1_is_nearer);
                 node_bounds_valid = true;
                 continue;
             }
