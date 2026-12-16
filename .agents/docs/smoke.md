@@ -208,3 +208,26 @@ Electron windows against local transport fixtures to check custom report paths,
 frame/timeout options, console capture, preload IPC and one-process scene
 switching. It needs a desktop session, but no web build, scene assets or WebGPU
 device.
+
+## Matched RTGI camera replays (example only)
+
+Use a separate report path for each run, on the same machine, build and canvas
+size. Camera replay explicitly selects RTGI even when the ordinary demo leaves
+GI off. Without the flag, cameras and GI defaults are unchanged.
+
+```sh
+npm run smoke:example -- --scene GITestScene --frames 41 --camera-motion fixed --output /tmp/gi-fixed.json
+npm run smoke:example -- --scene GITestScene --frames 41 --camera-motion rotation --output /tmp/gi-rotation.json
+npm run smoke:example -- --scene GITestScene --frames 41 --camera-motion strafe --output /tmp/gi-strafe.json
+```
+
+The three paths share the scene's authored pose and 12 stationary warm-up
+frames after assets are ready. Use an odd frame count (at least 3) to include
+the peak of the 12° world-up yaw or 0.4-unit camera-right strafe. Each path
+returns to its starting pose and the harness fences the final replay submission.
+Replay poses depend on frame number rather than elapsed wall time;
+other scene animation and post-processing are not frozen. For separate capture
+tooling, `window.sundown_smoke_camera` exposes the scene, frame index, replay
+sample, position and quaternion; it is not a GPU completion or screenshot signal.
+These smoke reports do not assert visual quality, measure GPU time, or record
+images automatically.

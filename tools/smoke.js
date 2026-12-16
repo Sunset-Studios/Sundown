@@ -59,6 +59,7 @@ async function run_sample(sample, values, frames, timeout_ms, output) {
   url.searchParams.set("scene", sample.id);
   url.searchParams.set("frames", String(frames));
   url.searchParams.set("timeout", String(timeout_ms));
+  if (values["camera-motion"]) url.searchParams.set("camera_motion", values["camera-motion"]);
   const report = new SmokeSceneReport("electron", url.href);
   const environment = { ...process.env };
   delete environment.ELECTRON_RUN_AS_NODE;
@@ -101,6 +102,7 @@ async function run_sequence(selected, values, frames, timeout_ms, output) {
   for (const sample of selected) url.searchParams.append("scene", sample.id);
   url.searchParams.set("frames", String(frames));
   url.searchParams.set("timeout", String(timeout_ms));
+  if (values["camera-motion"]) url.searchParams.set("camera_motion", values["camera-motion"]);
 
   const scene_ids = selected.map((sample) => sample.id);
   const environment = { ...process.env };
@@ -225,6 +227,7 @@ async function main() {
       scene: { type: "string", multiple: true },
       list: { type: "boolean", default: false },
       url: { type: "string" },
+      "camera-motion": { type: "string" },
       frames: { type: "string", default: "5" },
       timeout: { type: "string", default: "60000" },
       output: { type: "string", default: "diagnostics.json" },
@@ -244,6 +247,14 @@ async function main() {
     timeout_ms < 1
   ) {
     throw new Error("--frames and --timeout must be positive integers");
+  }
+  if (values["camera-motion"] !== undefined && (
+    !["fixed", "rotation", "strafe"].includes(values["camera-motion"]) || frames < 3
+  )) {
+    throw new Error("--camera-motion requires fixed, rotation, or strafe and at least 3 frames");
+  }
+  if (values["camera-motion"] && path.resolve(values.catalog ?? "") !== path.resolve("example/smoke.config.js")) {
+    throw new Error("--camera-motion is supported by the example smoke catalog only");
   }
   const selected = select_scenes(scenes, values.scene);
   const output = path.resolve(values.output);

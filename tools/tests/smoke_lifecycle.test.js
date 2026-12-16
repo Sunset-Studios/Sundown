@@ -121,3 +121,33 @@ test("tooling applies fatal-error and minimum-frame policies", async (context) =
   assert.deepEqual(await second.finished, { type: "failed" });
   assert.equal(second.runtime.report.diagnostics[0].category, "readiness");
 });
+
+test("explicit replay completion ignores warm-up GPU callbacks and detaches once", async (context) => {
+  const { runtime, finished } = create_runtime(context);
+  let post_render;
+  let detach_count = 0;
+  const renderer = {
+    on_post_render(callback) {
+      post_render = callback;
+    },
+    remove_post_render(callback) {
+      assert.equal(callback, post_render);
+      post_render = null;
+    },
+  };
+  const data = Promise.resolve();
+  const smoke = new SmokeTest(renderer, 3, () => true, runtime, false, false);
+  smoke.set_scene({ when_scene_data_ready: () => data }, () => detach_count++);
+  await data;
+  for (let i = 0; i < 12; i++) post_render();
+  assert.equal(smoke.completed_frames, 0);
+  assert.equal(runtime.scene_finished, false);
+  assert.equal(application_state.is_running, true);
+  await smoke.complete(3);
+  assert.deepEqual(await finished, {
+    type: "complete",
+    readiness: { assets_ready: true, completed_frames: 3 },
+  });
+  smoke.dispose();
+  assert.equal(detach_count, 1);
+});
