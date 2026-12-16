@@ -70,6 +70,14 @@ fn src_motion_sample(current: vec3<f32>, history: vec4<f32>, speed: f32, coverag
     return current;
 }
 
+// Use raw support before the stationary coverage ramp hides a missing foreground tap.
+// Fully supported, stationary receivers need a repeated drop to distinguish ray noise.
+fn src_stale_highlight(history: vec3<f32>, current: vec3<f32>, support: f32, moving: bool, trend: f32) -> bool {
+    let previous_peak = max(history.r, max(history.g, history.b));
+    let current_peak = max(current.r, max(current.g, current.b));
+    return previous_peak > 0.05 + 4.0 * current_peak && (support < 0.99 || moving || trend < -0.45);
+}
+
 // Validate the four history taps independently so a bilinear footprint cannot cross a silhouette.
 fn src_stabilize(
     uv: vec2<f32>,
@@ -118,8 +126,8 @@ fn src_stabilize(
         }
         let history = textureLoad(history_texture, coord, 0);
         let w = select(0.0, tap_weight, history.w > 0.0);
-        trend     += src_history_trend(history.w) * w;
-        sum     += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
+        trend       += src_history_trend(history.w) * w;
+        sum       += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
         weight = weight + w;
     }
     if weight < 0.24 {
@@ -127,14 +135,19 @@ fn src_stabilize(
     }
     let history = sum / weight;
     if !valid {
-        return vec4<f32>(history.rgb, 0.0);
+        return select(fresh, vec4<f32>(history.rgb, 0.0), weight >= 0.99);
     }
-    let speed = smoothstep(1.5, 8.0, length(motion_pixels));
+    let previous_trend = trend / weight;
+    let motion_length = length(motion_pixels);
+    if src_stale_highlight(history.rgb, current, weight, motion_length > 1.0, previous_trend) {
+        return fresh;
+    }
+    let speed = smoothstep(1.5, 8.0, motion_length);
     let difference = length(current - history.rgb) / (0.05 + length(current + history.rgb));
     let coverage = mix(smoothstep(0.0, 0.25, weight), smoothstep(0.2, 0.55, weight), speed);
     let count = src_history_count(history.w, speed, coverage, difference);
     let sample = src_motion_sample(current, history, speed, coverage);
-    return src_accumulate(history.rgb, sample, count, speed, trend / weight);
+    return src_accumulate(history.rgb, sample, count, speed, previous_trend);
 }
 
 fn src_lookup_c0(grid: vec3<i32>, lod: u32) -> u32 {
@@ -257,8 +270,10 @@ fn src_edge_history(pixel: vec2<u32>, size: vec2<u32>, lane: u32, slot: u32, cur
     var result = current;
     if frame - entry.x == 2u && entry.y == key {
         let previous = vec4<f32>(unpack2x16float(entry.z), unpack2x16float(entry.w));
-        let count = min(previous.w + 1.0, 4.0);
-        result = vec4<f32>(mix(previous.rgb, current.rgb, 1.0 / count), count);
+        if !src_stale_highlight(previous.rgb, current.rgb, 0.0, false, 0.0) {
+            let count = min(previous.w + 1.0, 4.0);
+            result = vec4<f32>(mix(previous.rgb, current.rgb, 1.0 / count), count);
+        }
     }
     edge_history[index] = vec4<u32>(frame, key, pack2x16float(result.xy), pack2x16float(result.zw));
     return result;
@@ -288,7 +303,7 @@ fn src_repair(lane: u32, center: vec4<f32>) -> vec4<f32> {
         if gap > tolerance || dot(delta.xyz, delta.xyz) > 64.0 * tolerance * tolerance {
             continue;
         }
-        sum       += other.rgb;
+        sum         += other.rgb;
         hi = max(hi, other.rgb);
         count++;
     }

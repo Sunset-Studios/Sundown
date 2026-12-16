@@ -125,14 +125,14 @@ fn cs(
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
     let origin = rtgi_origin(position, normal, correction);
-    var ray = rtgi_ray(origin, direction, params.max_ray_length);
-    let hit = trace_ray_closest(&ray);
     if batch.cache_mode == 0u {
         ray_work[batch.size + local_index] = RTGIRayWork(
             vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal)),
             vec4<u32>(bitcast<vec3<u32>>(direction), 0u)
         );
     }
+    var ray = rtgi_ray(origin, direction, params.max_ray_length);
+    let hit = trace_ray_closest(&ray);
     let distance_bits = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
     if hit.has_hit == 0u {
         ray_work[local_index] = RTGIRayWork(
@@ -148,9 +148,16 @@ fn cs(
         return;
     }
     let entity = entity_index_lookup[hit.prim_store];
-    let v0 = decode_vertex(vertex_buffer[hit.tri_indices.x]).position.xyz;
-    let v1 = decode_vertex(vertex_buffer[hit.tri_indices.y]).position.xyz;
-    let v2 = decode_vertex(vertex_buffer[hit.tri_indices.z]).position.xyz;
+    if !backface && dense_lights_buffer.header.light_count == 0u {
+        ray_work[local_index] = RTGIRayWork(
+            vec4<u32>(entity, hit.tri_indices.xyz),
+            vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), INVALID_IDX, distance_bits)
+        );
+        return;
+    }
+    let v0 = vertex_position(vertex_buffer[hit.tri_indices.x]);
+    let v1 = vertex_position(vertex_buffer[hit.tri_indices.y]);
+    let v2 = vertex_position(vertex_buffer[hit.tri_indices.z]);
     let transform = compact_transforms[entity];
     let e1 = v1 - v0;
     let e2 = v2 - v0;
