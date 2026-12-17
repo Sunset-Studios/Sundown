@@ -567,6 +567,35 @@ test("RTGI limits isolated neon hits without desaturating them or clipping suppo
   assert.deepEqual([...result], [5, 1.25, 0, 0, 100, 25, 0, 0, 100, 25, 0, 0]);
 });
 
+test("RTGI octahedral atlas gutters mirror the same edge without cross-seam light", () => {
+  const merge = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${merge}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(8, 8) fn check_gutter(@builtin(local_invocation_id) id: vec3<u32>) {
+        let texel = src_oct_atlas_source(id.x, id.y);
+        result[id.y * 8u + id.x] = f32(texel.y * 6 + texel.x);
+    }
+  `;
+  const result = new Float32Array(64);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_gutter", 1, {
+    0: { 0: result },
+  });
+  const rows = Array.from({ length: 8 }, (_, y) => [...result.subarray(y * 8, y * 8 + 8)]);
+  assert.deepEqual(rows[0], [35, 5, 4, 3, 2, 1, 0, 30]);
+  for (let y = 0; y < 6; y++) {
+    assert.deepEqual(rows[y + 1], [
+      30 - 6 * y,
+      ...Array.from({ length: 6 }, (_, x) => y * 6 + x),
+      35 - 6 * y,
+    ]);
+  }
+  assert.deepEqual(rows[7], [5, 35, 34, 33, 32, 31, 30, 0]);
+});
+
 test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
   const source = `
     ${src_common}
