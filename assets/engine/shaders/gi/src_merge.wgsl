@@ -12,6 +12,7 @@
 const SRC_DISTANT_TAPS = 27u;
 var<workgroup> shared_neighbor: array<u32, SRC_DISTANT_TAPS>;
 var<workgroup> shared_weight: array<f32, SRC_DISTANT_TAPS>;
+var<workgroup> shared_far_neighbor: array<u32, 6>;
 var<workgroup> shared_chunk: array<vec4<f32>, 64>;
 
 fn src_lookup_upper(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
@@ -35,6 +36,34 @@ fn src_lookup_upper(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
+// Approximate solid angle of a texel in the far octahedral grid at its center.
+fn src_far_solid_angle(d: u32) -> f32 {
+    var ix = 0u;
+    var iy = 0u;
+    for (var b = 0u; b < 5u; b++) {
+        ix |= ((d >> (2u * b)) & 1u) << b;
+        iy |= ((d >> (2u * b + 1u)) & 1u) << b;
+    }
+    return src_oct_solid_angle((vec2<f32>(f32(ix), f32(iy)) + 0.5) / 32.0);
+}
+
+fn src_far_complete(d: u32) -> vec4<f32> {
+    var total = vec3<f32>(0.0);
+    var n = 0u;
+    for (var k = 0u; k < 6u; k++) {
+        let probe = shared_far_neighbor[k];
+        if probe == INVALID_IDX { continue; }
+        let raw = bitcast<vec4<u32>>(cascade_upper[probe * 1024u + d]);
+        let count = raw.w & 0xffffu;
+        if count > 0u {
+            total += vec3<f32>(raw.rgb) * (SRC_RADIANCE_INV_SCALE / f32(count));
+            n++;
+        }
+    }
+    if n < 1u { return vec4<f32>(0.0); }
+    return vec4<f32>(total / f32(n),1.0);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -47,7 +76,14 @@ fn cs(
     }
 
     let dirs = stage.dirs;
-    let upper_stride = dirs << 2u;
+    let upper_stride = select(dirs << 2u, dirs, level == 2u);
+    if level == 3u && lane < 6u {
+        let p = probes[SRC_PROBE_OFFSET_3 + probe_idx];
+        let s = select(-1, 1, (lane & 1u) == 1u);
+        let axis = lane >> 1u;
+        let offset = vec3<i32>(select(0,s,axis==0u),select(0,s,axis==1u),select(0,s,axis==2u));
+        shared_far_neighbor[lane] = src_lookup_upper(3u,p.grid + offset,p.lod);
+    }
     let taps = select(SRC_PARENT_TAPS, SRC_DISTANT_TAPS, level == 2u);
     if level < 3u && lane < taps {
         let p = probes[src_probe_offset(level) + probe_idx];
@@ -69,7 +105,12 @@ fn cs(
     let probe_base = probe_idx * dirs;
     for (var base_d = 0u; base_d < dirs; base_d = base_d + 64u) {
         let d = base_d + lane;
-        let raw = cascade_curr[probe_base + d];
+        var raw: vec4<u32>;
+        if level == 3u {
+            raw = bitcast<vec4<u32>>(cascade_upper[probe_base + d]);
+        } else {
+            raw = cascade_curr[probe_base + d];
+        }
         let count = raw.w & 0xffffu;
         var val = vec4<f32>(0.0);
         if count > 0u {
@@ -110,19 +151,31 @@ fn cs(
         if lane < 16u {
             var sum = vec3<f32>(0.0);
             var valid_count = 0.0;
+            var angular_weight = 0.0;
             let cbase = lane * 4u;
             for (var s = 0u; s < 4u; s++) {
-                let sub = shared_chunk[cbase + s];
+                var sub = shared_chunk[cbase + s];
+                let sd = base_d + cbase + s;
+                var w = 1.0;
+                if level == 3u {
+                    // An observed zero is valid, and is never refilled.
+                    if sub.w == 0.0 {
+                        sub = src_far_complete(sd);
+                    }
+                    w = src_far_solid_angle(sd);
+                }
                 if sub.w > 0.0 {
-                    sum = sum + sub.rgb;
+                    sum = sum + sub.rgb * w;
                     valid_count = valid_count + 1.0;
+                    angular_weight += w;
                 }
             }
             var avg = vec4<f32>(0.0);
             if valid_count > 0.0 {
-                avg = vec4<f32>(sum / valid_count, 1.0);
+                avg = vec4<f32>(sum / angular_weight, 1.0);
             }
-            cascade_curr[probe_base + (base_d >> 2u) + lane] = bitcast<vec4<u32>>(avg);
+            let out_base = select(probe_base, probe_idx * 256u, level == 3u);
+            cascade_curr[out_base + (base_d >> 2u) + lane] = bitcast<vec4<u32>>(avg);
         }
         workgroupBarrier();
     }
