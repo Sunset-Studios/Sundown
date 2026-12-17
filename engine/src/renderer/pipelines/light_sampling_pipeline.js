@@ -73,6 +73,7 @@ export class LightSamplingPipeline {
     const primitive_slot_capacity = Math.floor(
       render_graph.get_resource_config(entity_index_lookup).size / 4
     );
+    const allocated_rows = Math.min(primitive_slot_capacity, EntityManager.get_max_allocated_row());
     const emissive_light_instances = render_graph.create_buffer({
       name: "emissive_light_instances",
       size: Math.max(1, primitive_slot_capacity) * 2,
@@ -86,7 +87,6 @@ export class LightSamplingPipeline {
       {
         shader_setup: prepare_emissive_light_instances_shader_setup,
         inputs: [
-          tlas_bvh_info,
           entity_index_lookup,
           material_buffers.material_offsets_buffer,
           emissive_light_instances,
@@ -96,7 +96,7 @@ export class LightSamplingPipeline {
       (graph, frame_data) => {
         graph
           .get_physical_pass(frame_data.current_pass)
-          .dispatch(Math.ceil(primitive_slot_capacity / COMPUTE_WORKGROUP_SIZE), 1, 1);
+          .dispatch(Math.ceil(allocated_rows / COMPUTE_WORKGROUP_SIZE), 1, 1);
       }
     );
 

@@ -1,7 +1,7 @@
 #include "gi/gi_common.wgsl"
 #include "hashmap.wgsl"
 
-const SURFACE_CACHE_PROBES: u32 = 4u;
+const SURFACE_CACHE_PROBES: u32 = 12u;
 const SURFACE_CACHE_LOCK: u32 = 0x80000000u;
 const SURFACE_CACHE_FRAME_MASK: u32 = 0x7fffffffu;
 const SURFACE_CACHE_UPDATE_SLICES: u32 = 4u;
@@ -51,7 +51,7 @@ struct SurfaceCacheWritableCell {
     irradiance: vec4<f32>,
 };
 
-// Cache setup: origin / lease, then packed normal.
+// Cache setup: origin / lease, then packed normal and source cell level.
 // Trace: entity + triangle vertices, then barycentrics / visible light / hit distance.
 // Shade: packed hit normal + hit position, then radiance / lease + front-face flag.
 // Nearby backfaces retain geometry for occlusion only, with zero radiance.
@@ -84,10 +84,29 @@ fn surface_cache_normal_bin(normal: vec3<f32>) -> i32 {
     return select(4, 5, normal.z >= 0.0);
 }
 
-fn surface_cache_key(position: vec3<f32>, packed_normal: u32, cell_size: f32) -> vec4<i32> {
+// The low three bits of key.w hold the signed normal axis. Cells remain
+// world-anchored as the camera moves between overlapping distance shells.
+const SURFACE_CACHE_MAX_LOD = 6u;
+
+fn surface_cache_lod(radius: f32) -> f32 {
+    let level = min(u32(floor(log2(max(1.0, radius / 3.0)))), SURFACE_CACHE_MAX_LOD);
+    let boundary = 6.0 * f32(1u << level);
+    return f32(level) + select(smoothstep(0.75 * boundary, boundary, radius), 0.0, level == SURFACE_CACHE_MAX_LOD);
+}
+
+fn surface_cache_receiver_lod(position: vec3<f32>) -> f32 {
+    let delta = abs(position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
+    return surface_cache_lod(max(delta.x, max(delta.y, delta.z)));
+}
+
+fn surface_cache_width(base: f32, level: u32) -> f32 {
+    return base * f32(1u << level);
+}
+
+fn surface_cache_key(position: vec3<f32>, packed_normal: u32, cell_size: f32, level: u32) -> vec4<i32> {
     let normal = surface_cache_normal(packed_normal);
     let grid_position = vec3<i32>(floor(position / cell_size + normal * 0.005));
-    return vec4<i32>(grid_position, surface_cache_normal_bin(normal));
+    return vec4<i32>(grid_position, surface_cache_normal_bin(normal) | i32(level << 3u));
 }
 
 // Both planes must agree before a hit can borrow or renew a cache entry.
@@ -95,7 +114,7 @@ fn surface_cache_matches(delta: vec3<f32>, packed_normal: u32, cell_packed_norma
     let normal = surface_cache_normal(packed_normal);
     let cell_normal = surface_cache_normal(cell_packed_normal);
     let gap = max(abs(dot(normal, delta)), abs(dot(cell_normal, delta)));
-    return dot(normal, cell_normal) >= 0.95 && gap <= cell_size * 0.01;
+    return dot(normal, cell_normal) >= 0.95 && gap <= min(cell_size * 0.01, 0.0075);
 }
 
 // A short ray cannot establish visibility to an anchor farther away than its
@@ -181,7 +200,7 @@ fn surface_cache_hash(key: vec4<i32>) -> HashMapKey {
 }
 
 fn surface_cache_probe(hash_value: u32, probe: u32, cell_count: u32) -> u32 {
-    return (hash_value + probe) % cell_count;
+    return (hash_value + ((probe * (probe + 1u)) >> 1u)) % cell_count;
 }
 
 fn surface_cache_update_index(local_index: u32, params: SurfaceCacheParams) -> u32 {

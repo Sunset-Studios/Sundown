@@ -5,22 +5,27 @@
 @group(1) @binding(0) var<storage, read> emitters: EmissiveLightsBuffer;
 @group(1) @binding(1) var<storage, read_write> reservoirs: array<atomic<u32>>;
 
-// Each slot retains the winner of a power-weighted exponential race. The high
-// half is a sortable positive float key, the low half a frame-local light index.
+// Keep the strongest triangles without slot collisions or frame-wide random
+// changes in proposal support. Break power ties by persistent triangle identity.
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let index = gid.x;
-    if index >= min(emitters.header.light_count, arrayLength(&emitters.lights)) {
+    if index >= min(65536u, min(emitters.header.light_count, arrayLength(&emitters.lights))) {
         return;
     }
     let light = emitters.lights[index];
-    let cell = vec3<i32>(floor(light.position_radius.xyz / RTGI_EMITTER_CELL_SIZE));
-    let bucket = rtgi_emitter_bucket(cell, RTGI_EMITTER_BUCKETS);
+    let width = rtgi_emitter_width(light.normal_area.w);
+    let cell = vec3<i32>(floor(light.position_radius.xyz / width));
+    let bucket = rtgi_emitter_bucket(cell, width);
     let seed = hash(light.triangle.x ^ hash(light.triangle.y ^ hash(light.triangle.z ^ hash(light.triangle.w))));
-    let slot = seed % RTGI_EMITTER_SLOTS;
-    let random = max(uint_to_normalized_float(hash(seed ^ hash(u32(frame_info.frame_index)))), 1e-7);
-    let priority = light.radiance_weight.w / -log(random);
-    let key = bitcast<u32>(priority) & 0xffff0000u;
-    let start = arrayLength(&reservoirs) - RTGI_EMITTER_BUCKETS * RTGI_EMITTER_SLOTS;
-    atomicMax(&reservoirs[start + bucket * RTGI_EMITTER_SLOTS + slot], key | index);
+    let power = clamp(128.0 + 8.0 * log2(light.radiance_weight.w), 1.0, 255.0);
+    var candidate = (u32(power) << 24u) | (seed & 0xff0000u) | index;
+    let start = arrayLength(&reservoirs) - (RTGI_EMITTER_BUCKETS - bucket) * RTGI_EMITTER_SLOTS;
+    for (var slot = 0u; slot < RTGI_EMITTER_SLOTS; slot++) {
+        let old = atomicMax(&reservoirs[start + slot], candidate);
+        if old == 0u {
+            break;
+        }
+        candidate = min(old, candidate);
+    }
 }

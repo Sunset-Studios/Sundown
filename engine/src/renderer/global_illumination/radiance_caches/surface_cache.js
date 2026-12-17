@@ -42,25 +42,26 @@ export class SurfaceCacheTraceBatch {
     this.trace_name = `${name}_trace`;
     this.shade_name = `${name}_shade`;
     this.feedback_name = `${name}_feedback`;
-    this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_emissive_prepare`;
+    this.emissive_name = `${name}_emissive_prepare`;
     this.cache_mode = cache_mode;
     this.trace_pass = { shader_setup: trace_shader, inputs: Array(14), outputs: Array(1) };
     this.shade_pass = { shader_setup: shade_shader, inputs: Array(16), outputs: Array(2) };
     this.feedback_pass = {
       shader_setup: feedback_shader,
-      inputs: Array(4),
+      inputs: Array(7),
       outputs: Array(1),
       b_force_keep_pass: true,
     };
     this.prepare_pass = cache_mode
       ? { shader_setup: prepare_shader, inputs: Array(4), outputs: Array(1) }
-      : {
-          shader_setup: {
-            pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
-          },
-          inputs: Array(14),
-          outputs: Array(1),
-        };
+      : null;
+    this.emissive_pass = {
+      shader_setup: {
+        pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
+      },
+      inputs: Array(14),
+      outputs: Array(1),
+    };
     this.execute = (graph, frame_data) =>
       graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
     this.upload = (graph) => graph.get_physical_buffer(this.uniform).write_raw(this.data);
@@ -75,14 +76,19 @@ export class SurfaceCacheTraceBatch {
     this.uniform = graph.create_buffer(this.uniform_config);
     graph.add_pass(this.uniform_config.name, RenderPassFlags.GraphLocal, {}, this.upload);
 
-    const prepare = this.prepare_pass.inputs;
-    prepare[0] = cache.params;
-    prepare[1] = this.uniform;
     if (this.cache_mode) {
+      const prepare = this.prepare_pass.inputs;
+      prepare[0] = cache.params;
+      prepare[1] = this.uniform;
       prepare[2] = cache.cells;
       prepare[3] = cache.ray_work;
       this.prepare_pass.outputs[0] = cache.ray_work;
-      graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute);
+      graph.add_pass(
+        "surface_cache_prepare",
+        RenderPassFlags.Compute,
+        this.prepare_pass,
+        this.execute
+      );
     }
 
     const trace = this.trace_pass.inputs;
@@ -103,15 +109,14 @@ export class SurfaceCacheTraceBatch {
     this.trace_pass.outputs[0] = cache.ray_work;
     graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
 
-    if (!this.cache_mode) {
-      for (let i = 2; i < 10; i++) prepare[i] = trace[i];
-      prepare[10] = frame.emissive_lights;
-      prepare[11] = frame.motion;
-      prepare[12] = frame.prev_normal;
-      prepare[13] = frame.history;
-      this.prepare_pass.outputs[0] = cache.ray_work;
-      graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute);
-    }
+    const emissive = this.emissive_pass.inputs;
+    for (let i = 0; i < 10; i++) emissive[i] = trace[i];
+    emissive[10] = frame.emissive_lights;
+    emissive[11] = frame.motion;
+    emissive[12] = frame.prev_normal;
+    emissive[13] = frame.history;
+    this.emissive_pass.outputs[0] = cache.ray_work;
+    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive_pass, this.execute);
 
     const shade = this.shade_pass.inputs;
     shade[0] = cache.params;
@@ -139,6 +144,9 @@ export class SurfaceCacheTraceBatch {
     feedback[1] = this.uniform;
     feedback[2] = cache.cells;
     feedback[3] = cache.ray_work;
+    feedback[4] = frame.depth;
+    feedback[5] = frame.normal;
+    feedback[6] = frame.motion;
     this.feedback_pass.outputs[0] = cache.cells;
     graph.add_pass(this.feedback_name, RenderPassFlags.Compute, this.feedback_pass, this.execute);
   }
@@ -150,7 +158,7 @@ export class SurfaceRadianceCache {
     this.params_data = new Uint32Array(8);
     this.params_floats = new Float32Array(this.params_data.buffer);
     this.params_data[3] = CELL_COUNT;
-    this.params_floats[4] = 0.375; // World-space cell edge length.
+    this.params_floats[4] = 0.09375; // Finest world-space cell edge length.
     this.params_floats[5] = 128; // Maximum GI ray distance.
     this.params_data[6] = 48; // Frames since the last primary ray reached this chain.
     this.params_floats[7] = 16; // Capped sample count for the running mean.
@@ -219,10 +227,12 @@ export class SurfaceRadianceCache {
 
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
     const ray_capacity = Math.max(
-      this.update_batch.data[1],
+      2 * this.update_batch.data[1],
       2 * Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
     );
-    const work_size = (ray_capacity + EMITTER_BUCKETS) * RAY_WORDS;
+    // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
+    const work_size =
+      Math.max(ray_capacity + EMITTER_BUCKETS, Math.ceil(pixel_count / RAY_WORDS)) * RAY_WORDS;
     this.work_config.force = work_size > this.work_config.size;
     this.work_config.size = Math.max(work_size, this.work_config.size);
     this.ray_work = graph.create_buffer(this.work_config);

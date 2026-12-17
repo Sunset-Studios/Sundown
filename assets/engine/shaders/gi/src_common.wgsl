@@ -27,6 +27,9 @@ const SRC_LOD0_DIST: f32 = 6.0;
 const SRC_T0_RATIO: f32 = 1.6;
 const SRC_MAX_LOD: u32 = 15u;
 const SRC_LOD_MASK: u32 = 0xfu;
+const SRC_FACE_LOD_MASK = 0x7fu;
+const SRC_LAYER_BIT = 0x80u;
+const SRC_LAYER_ALIGNMENT = 0.99999;
 const SRC_RADIANCE_SCALE: f32 = 1024.0;
 const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / 1024.0;
 const SRC_MAX_SLOT_SAMPLES: u32 = 2048u;
@@ -192,14 +195,17 @@ fn src_pixel_footprint(relative: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(span, max(incidence, 0.025));
 }
 
-// Grazing surfaces need more support because the projected footprint is long and thin.
+// Keep layered creases on the same footprint as their planar interiors.
+// Otherwise the last pixel row pools only its own sparse checkerboard rays.
 fn src_select_lod(position: vec3<f32>, receiver: SrcReceiver) -> SrcLod {
     let view = view_buffer[u32(frame_info.view_index)];
     let relative = position - view.view_position.xyz;
     let delta = abs(relative);
     let dist = max(delta.x, max(delta.y, delta.z));
     var ratio = dist / SRC_LOD0_DIST;
-    if receiver.planar && abs(view.projection_matrix[3][3]) < 0.5 {
+    let magnitude = abs(receiver.normal);
+    let layered = max(magnitude.x, max(magnitude.y, magnitude.z)) >= SRC_LAYER_ALIGNMENT;
+    if abs(view.projection_matrix[3][3]) < 0.5 && (receiver.planar || layered) {
         let footprint = src_pixel_footprint(relative, receiver.normal);
         let pixel_span = mix(8.0, 6.0, smoothstep(0.25, 0.6, footprint.y));
         let min_spacing = pixel_span * footprint.x * inverseSqrt(footprint.y);
@@ -223,13 +229,36 @@ fn src_indirect_weight(metallic: f32, roughness: f32) -> f32 {
     return mix(1.0, broad_reflection, clamp(metallic, 0.0, 1.0));
 }
 
-// C0 stores cosine-weighted emitter samples. Keep different receiving faces
-// apart in a shared voxel; the directional parent cascades only need the LOD.
+// Keep visibility and radiance on the same receiving face through every merge.
 fn src_receiver_key(lod: u32, normal: vec3<f32>) -> u32 {
     let magnitude = abs(normal);
     let axis = select(select(2u, 1u, magnitude.y >= magnitude.z), 0u, magnitude.x >= max(magnitude.y, magnitude.z));
     let face = 2u * axis + u32(normal[axis] < 0.0);
     return lod | (face << 4u);
+}
+
+// Split parallel planar layers inside C0 without subdividing the tangent grid.
+// Slopes keep the face key so adjacent samples on a slope can still interpolate.
+fn src_layer_key(lod: u32, normal: vec3<f32>, position: vec3<f32>) -> u32 {
+    let key = src_receiver_key(lod, normal);
+    let axis = key >> 5u;
+    if abs(normal[axis]) < SRC_LAYER_ALIGNMENT {
+        return key;
+    }
+    let layer = i32(round(position[axis] * (8.0 / src_spacing(0u, lod))));
+    return key | SRC_LAYER_BIT | (bitcast<u32>(layer) << 8u);
+}
+
+// A planar layer owns one normal slice. Quantizing it before flooring keeps
+// reconstruction error on a grid boundary from splitting every ray pool.
+fn src_grid_position(position: vec3<f32>, spacing: f32, key: u32) -> vec3<f32> {
+    var grid = position / spacing;
+    let layered = (key & SRC_LAYER_BIT) != 0u;
+    if layered {
+        let axis = (key & SRC_FACE_LOD_MASK) >> 5u;
+        grid[axis] = floor(round(grid[axis] * 8.0) * 0.125) + 0.5;
+    }
+    return grid;
 }
 
 fn src_probe_key_hash(grid: vec3<i32>, lod: u32) -> vec2<u32> {

@@ -35,8 +35,8 @@ fn src_receiver_depth_curvature(
     return curvature;
 }
 
-// Near a depth break the closest neighbors may still span two faces. Trust that plane only
-// when it agrees with the receiver; on continuous surfaces prefer geometry over normal maps.
+// Near a depth break the closest neighbors may still span two faces.
+// Preserve the receiver normal there so one noisy derivative cannot change its layer.
 fn src_receiver(
     pixel: vec2<i32>,
     size: vec2<u32>,
@@ -82,8 +82,8 @@ fn src_receiver(
     let curvature = src_receiver_depth_curvature(pixel, vec2<i32>(size), depth, vec2<f32>(dl, du), vec2<f32>(dr, dd), depth_tex);
     let discontinuity = max(curvature.x, curvature.y) > SRC_DEPTH_CURVATURE_LIMIT;
     let agreement = dot(visible_normal, shading_normal);
-    let reliable = agreement > select(0.25, 0.995, discontinuity);
-    return SrcReceiver(select(shading_normal, visible_normal, reliable), reliable && !discontinuity);
+    let reliable = !discontinuity && agreement > 0.25;
+    return SrcReceiver(select(shading_normal, visible_normal, reliable), reliable);
 }
 
 // Projects the unjittered pixel-center ray onto the receiver plane so TAA jitter does not shift ray hashes.

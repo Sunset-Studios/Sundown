@@ -1,13 +1,19 @@
 #include "common.wgsl"
 #include "gi/surface_cache_common.wgsl"
+#include "gi/src_common.wgsl"
+#include "gi/src_receiver.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
 @group(1) @binding(2) var<storage, read_write> cells: array<SurfaceCacheWritableCell>;
 @group(1) @binding(3) var<storage, read> ray_work: array<RTGIRayWork>;
+@group(1) @binding(4) var depth_texture: texture_2d<f32>;
+@group(1) @binding(5) var normal_texture: texture_2d<f32>;
+@group(1) @binding(6) var motion_texture: texture_2d<f32>;
 
-fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
-    let key = surface_cache_key(position, packed_normal, params.cell_size);
+fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: u32, level: u32) {
+    let width = surface_cache_width(params.cell_size, level);
+    let key = surface_cache_key(position, packed_normal, width, level);
     let key_hash = surface_cache_hash(key);
     var free_index = INVALID_IDX;
     var free_lease = 0u;
@@ -24,10 +30,10 @@ fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
         let checksum = atomicLoad(&cells[index].checksum);
         if live && checksum == key_hash.checksum && all(cells[index].key == key) {
             let delta = cells[index].position - position;
-            if !surface_cache_matches(delta, packed_normal, cells[index].packed_normal, params.cell_size) {
+            if !surface_cache_matches(delta, packed_normal, cells[index].packed_normal, width) {
                 continue;
             }
-            if surface_cache_blocked(delta, atomicLoad(&cells[index].blocker), params.cell_size) {
+            if surface_cache_blocked(delta, atomicLoad(&cells[index].blocker), width) {
                 continue;
             }
             // Refresh only the stamp. Geometry and history are immutable during
@@ -64,11 +70,42 @@ fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
     atomicStore(&cells[free_index].checksum, key_hash.checksum);
 }
 
+fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
+    let lod = surface_cache_receiver_lod(position);
+    surface_cache_allocate_level(position, packed_normal, lease, u32(lod));
+    if fract(lod) > 0.0 {
+        surface_cache_allocate_level(position, packed_normal, lease, u32(lod) + 1u);
+    }
+}
+
+// A visible surface facing open sky may never be hit by a secondary ray.
+// Visit one pixel per 4x4 tile each frame, cycling all phases within a lease.
+fn surface_cache_observe_receiver(index: u32) {
+    let size = params.resolution;
+    let pixel = src_ray_pixel(index, size.x);
+    let phase = (u32(frame_info.frame_index) >> 1u) & 7u;
+    if any(vec2<u32>(pixel) >= size) || ((u32(pixel.x) & 2u) >> 1u) + (u32(pixel.y) & 3u) * 2u != phase {
+        return;
+    }
+    let depth = textureLoad(depth_texture, pixel, 0).r;
+    let normal = textureLoad(normal_texture, pixel, 0);
+    if depth >= 1.0 || normal.w <= 0.0 || dot(normal.xyz, normal.xyz) <= 1e-8 {
+        return;
+    }
+    let correction = textureLoad(motion_texture, pixel, 0).z;
+    let position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, correction, u32(frame_info.view_index));
+    let receiver = src_receiver(pixel, size, safe_normalize(normal.xyz), depth, position, depth_texture, motion_texture);
+    surface_cache_allocate(position, surface_cache_pack_normal(receiver.normal), params.frame);
+}
+
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_index = gid.x;
     if local_index >= batch.size {
         return;
+    }
+    if batch.cache_mode == 0u {
+        surface_cache_observe_receiver(batch.start + local_index);
     }
     let work = ray_work[local_index];
     let lease = work.b.w & SURFACE_CACHE_FRAME_MASK;
@@ -85,7 +122,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let has_geometry = has_hit || any(work.a != vec4<u32>(0u));
         if has_geometry || old_blocker != 0u {
             let delta = cells[source_index].position - bitcast<vec3<f32>>(work.a.yzw);
-            let blocker = surface_cache_blocker(old_blocker, delta, work.a.x, cells[source_index].packed_normal, params.cell_size, has_geometry);
+            let width = surface_cache_width(params.cell_size, u32(cells[source_index].key.w) >> 3u);
+            let blocker = surface_cache_blocker(old_blocker, delta, work.a.x, cells[source_index].packed_normal, width, has_geometry);
             if blocker != old_blocker {
                 atomicStore(&cells[source_index].blocker, blocker);
             }
