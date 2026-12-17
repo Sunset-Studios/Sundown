@@ -36,6 +36,17 @@ fn src_history_count(previous: f32, speed: f32, coverage: f32, difference: f32) 
     return 1.0 + min(previous, budget) * coverage;
 }
 
+// Near the entering viewport edge, cap retention over the distance a surface
+// can travel while history catches up, including the extra mature-history
+// damping. This does not seed offscreen history or relax surface validation.
+fn src_viewport_history_count(count: f32, uv: vec2<f32>, size: vec2<u32>, motion_pixels: vec2<f32>) -> f32 {
+    let motion_axis = abs(motion_pixels);
+    let entry_distance = select(vec2<f32>(1.0) - uv, uv, motion_pixels < vec2<f32>(0.0)) * vec2<f32>(size);
+    let entered = smoothstep(vec2<f32>(0.0), max(vec2<f32>(1.0), 18.0 * motion_axis), entry_distance);
+    let edge_confidence = mix(vec2<f32>(1.0), entered, smoothstep(vec2<f32>(0.25), vec2<f32>(1.0), motion_axis));
+    return mix(1.0, count, min(edge_confidence.x, edge_confidence.y));
+}
+
 // Mature history uses [7,8] for a signed trend. Decode before bilinear blending.
 fn src_history_trend(confidence: f32) -> f32 {
     return select(0.0, 2.0 * confidence - 15.0, confidence >= 7.0);
@@ -133,8 +144,8 @@ fn src_stabilize(
         }
         let history = textureLoad(history_texture, coord, 0);
         let w = select(0.0, tap_weight, history.w > 0.0);
-        trend                 += src_history_trend(history.w) * w;
-        sum                 += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
+        trend                   += src_history_trend(history.w) * w;
+        sum                   += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
         weight = weight + w;
     }
     if weight < 0.24 {
@@ -152,7 +163,9 @@ fn src_stabilize(
     let speed = smoothstep(1.5, 8.0, motion_length);
     let difference = length(current - history.rgb) / (0.05 + length(current + history.rgb));
     let coverage = mix(smoothstep(0.0, 0.25, weight), smoothstep(0.2, 0.55, weight), speed);
-    let count = src_history_count(history.w, speed, coverage, difference);
+    let count = src_viewport_history_count(
+        src_history_count(history.w, speed, coverage, difference), uv, size, motion_pixels
+    );
     let sample = src_motion_sample(current, history, speed, coverage);
     return src_accumulate(history.rgb, sample, count, speed, previous_trend);
 }
@@ -259,8 +272,8 @@ fn src_recover_receiver(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, 
         }
         let offset = vec2<f32>(coord - pixel);
         let weight = 1.0 / (1.0 + dot(offset, offset));
-        sum         += surface_cache_decode(packed) * weight;
-        total         += weight;
+        sum           += surface_cache_decode(packed) * weight;
+        total           += weight;
     }
     return vec4<f32>(sum / max(total, 1e-6), total);
 }
@@ -383,7 +396,7 @@ fn src_repair(lane: u32, center: vec4<f32>) -> vec4<f32> {
         if gap > tolerance || dot(delta.xyz, delta.xyz) > 64.0 * tolerance * tolerance {
             continue;
         }
-        sum                   += other.rgb;
+        sum                     += other.rgb;
         hi = max(hi, other.rgb);
         count++;
     }
