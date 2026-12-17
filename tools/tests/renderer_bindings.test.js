@@ -411,6 +411,40 @@ test("RTGI covers the azimuth on checkerboard revisits within one history window
   assert.ok(quadrants.size >= 3);
 });
 
+test("RTGI holds a world-seeded quarter of primary directions without changing the animated sequence", () => {
+  const source = `
+    fn hash(x: u32) -> u32 { return x; }
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_primary() {
+        for (var i = 0u; i < 16u; i++) {
+            let world = 0xfffffff0u + i;
+            let frame = 1234u;
+            let animated = world + frame * SRC_FRAME_STRIDE;
+            result[3u * i] = src_primary_ray_index(animated, frame);
+            result[3u * i + 1u] = src_primary_ray_index(animated + SRC_FRAME_STRIDE, frame + 1u);
+            result[3u * i + 2u] = animated;
+        }
+    }
+  `;
+  const result = new Uint32Array(48);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_primary", 1, {
+    0: { 0: result },
+  });
+  const stride = 7685310;
+  let heldCount = 0;
+  for (let i = 0; i < 16; i++) {
+    const world = (0xfffffff0 + i) >>> 0;
+    const animated = (world + 1234 * stride) >>> 0;
+    const expectedHeld = ((world ^ 0xc2b2ae35) & 3) === 0;
+    assert.equal(result[3 * i + 2], animated);
+    assert.equal(result[3 * i], expectedHeld ? world : animated);
+    assert.equal(result[3 * i + 1], expectedHeld ? world : (animated + stride) >>> 0);
+    heldCount += Number(expectedHeld);
+  }
+  assert.equal(heldCount, 4);
+});
+
 test("RTGI separates six receiving faces while preserving the spacing LOD", () => {
   const source = `
     ${src_common}

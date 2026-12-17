@@ -361,10 +361,20 @@ fn src_world_ray_index(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> u32 
     return (morton & 1023u) + phase + u32(frame_info.frame_index) * SRC_FRAME_STRIDE;
 }
 
+// Hold one in four primary directions by world seed. The direction stays
+// stable, but each ray still traces the current geometry every frame. The
+// original animated index remains available to the independent light samplers.
+fn src_primary_ray_index(animated_index: u32, frame: u32) -> u32 {
+    let world_index = animated_index - frame * SRC_FRAME_STRIDE;
+    let held = (hash(world_index ^ 0xc2b2ae35u) & 3u) == 0u;
+    return select(animated_index, world_index, held);
+}
+
 // Deterministic outward world-space ray direction locked to the receiver's world surface.
 fn src_world_ray_dir(position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> vec3<f32> {
     let index = src_world_ray_index(position, normal, ds0);
-    var dir = src_decode_sphere(src_r2(index));
+    let primary_index = src_primary_ray_index(index, u32(frame_info.frame_index));
+    var dir = src_decode_sphere(src_r2(primary_index));
     if dot(dir, normal) < 0.0 {
         dir = -dir;
     }
