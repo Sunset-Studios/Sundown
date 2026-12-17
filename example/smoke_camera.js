@@ -3,10 +3,10 @@ import { quat, vec3 } from "gl-matrix";
 export const smoke_camera_modes = ["fixed", "rotation", "strafe"];
 export const smoke_camera_warmup = 12;
 const yaw_angle = Math.PI / 15;
-const strafe_distance = 0.4;
+const default_strafe_distance = 0.4;
 
 // Always evaluate from the same scene-authored anchor to avoid accumulation drift.
-export function smoke_camera_pose(mode, position, rotation, sample, frames) {
+export function smoke_camera_pose(mode, position, rotation, sample, frames, strafe_distance = default_strafe_distance) {
   const phase = frames <= 1 ? 0 : sample / (frames - 1);
   const gain = phase <= 0.5 ? 2 * phase : 2 * (1 - phase);
   const next_position = Array.from(position);
@@ -24,9 +24,10 @@ export function smoke_camera_pose(mode, position, rotation, sample, frames) {
 // Called in the example's simulation pre-update, before ViewProcessor derives the
 // frame's matrices. Pose progression is independent of wall time and GPU latency.
 export class SmokeCameraReplay {
-  constructor(mode, frames) {
+  constructor(mode, frames, strafe_distance = default_strafe_distance) {
     this.mode = mode;
     this.frames = frames;
+    this.strafe_distance = strafe_distance;
     this.warmup = 0;
     this.sample = 0;
     this.finished = false;
@@ -43,7 +44,7 @@ export class SmokeCameraReplay {
     const warm = this.warmup >= smoke_camera_warmup && ready;
     const sample = Math.min(this.sample, this.frames - 1);
     const pose = smoke_camera_pose(
-      this.mode, this.anchor.position, this.anchor.rotation, warm ? sample : 0, this.frames
+      this.mode, this.anchor.position, this.anchor.rotation, warm ? sample : 0, this.frames, this.strafe_distance
     );
     view.view_position = pose.position;
     view.view_rotation = pose.rotation;

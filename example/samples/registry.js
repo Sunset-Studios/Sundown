@@ -37,10 +37,12 @@ export function select_sample_scenes(filters = []) {
   return sample_scenes.filter((sample) => selected.has(sample));
 }
 
-export async function create_sample_scene(sample) {
+export async function create_sample_scene(sample, { camera_replay = false } = {}) {
   const module = await sample.load();
   const scene_class = module[sample.id];
   if (typeof scene_class !== "function")
     throw new Error(`Sample '${sample.id}' does not export its scene class`);
-  return new scene_class(sample.id);
+  const scene = new scene_class(sample.id);
+  if (camera_replay) scene.prepare_camera_replay?.();
+  return scene;
 }

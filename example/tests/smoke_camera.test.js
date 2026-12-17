@@ -58,3 +58,12 @@ test("the anchor is captured after asynchronous scene readiness", () => {
   view.view_position = [...origin];
   assert.deepEqual(replay.next(view, true).position, origin);
 });
+
+test("sample-specific strafe distance preserves the same anchor and return path", () => {
+  const view = { view_position: [...origin], view_rotation: [...identity] };
+  const replay = new SmokeCameraReplay("strafe", 3, 8);
+  for (let i = 0; i < smoke_camera_warmup; i++) replay.next(view, true);
+  assert.deepEqual(replay.next(view, true).position, origin);
+  assert.deepEqual(replay.next(view, true).position, [9, 2, 3, 1]);
+  assert.deepEqual(replay.next(view, true).position, origin);
+});

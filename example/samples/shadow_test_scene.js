@@ -14,6 +14,7 @@ import { Mesh } from "../../engine/src/renderer/mesh.js";
 import { SharedEnvironmentData, SharedViewBuffer } from "../../engine/src/core/shared_data.js";
 import { spawn_mesh_entity, delete_entity } from "../../engine/src/core/ecs/entity_utils.js";
 import { log } from "../../engine/src/utility/logging.js";
+import { create_shadow_replay_random, shadow_sway_time } from "./shadow_test_replay.js";
 import { quat } from "gl-matrix";
 
 export class ShadowTestScene extends Scene {
@@ -21,9 +22,17 @@ export class ShadowTestScene extends Scene {
   entities = [];
   swaying_balls = [];
   swaying_ball_base_positions = [];
+  camera_replay = false;
+  // The city blocks are 35 m apart; the default 0.4 m does not stress their edges.
+  smoke_camera_strafe_distance = 8.0;
+
+  prepare_camera_replay() {
+    this.camera_replay = true;
+  }
 
   init(parent_context) {
     super.init(parent_context);
+    const random = this.camera_replay ? create_shadow_replay_random() : Math.random;
 
     // Add arcball camera control
     const freeform_arcball_control_processor = this.add_layer(FreeformArcballControlProcessor);
@@ -150,7 +159,7 @@ export class ShadowTestScene extends Scene {
         const base = 8.0;
         const max = 180.0;
         const exponent = 4.0; // Higher = more short buildings
-        const height = base + Math.pow(Math.random(), exponent) * (max - base);
+        const height = base + Math.pow(random(), exponent) * (max - base);
 
         const position = [
           gx * building_spacing - half_grid,
@@ -205,7 +214,7 @@ export class ShadowTestScene extends Scene {
     // Decide which buildings receive signs and where they go.
     for (let i = 0; i < instance_index; i++) {
       // Roughly 30 % of buildings receive a sign.
-      if (Math.random() < 0.3) {
+      if (random() < 0.3) {
         const building_tf = EntityManager.get_fragment(building_entity, TransformFragment, i);
         if (!building_tf) continue;
 
@@ -213,7 +222,7 @@ export class ShadowTestScene extends Scene {
         const bs = building_tf.scale;
 
         // Choose a random face: 0 = +z front, 1 = -z back, 2 = -x left, 3 = +x right
-        const face = Math.floor(Math.random() * 4);
+        const face = Math.floor(random() * 4);
 
         // Sign parameters
         const sign_depth = 0.25;
@@ -222,7 +231,7 @@ export class ShadowTestScene extends Scene {
         let sign_pos;
         let sign_scale;
 
-        const vertical_offset = 0.2 + Math.random() * 0.6; // between 20 % and 80 % up the wall
+        const vertical_offset = 0.2 + random() * 0.6; // between 20 % and 80 % up the wall
 
         switch (face) {
           case 0: // +z (front)
@@ -261,7 +270,7 @@ export class ShadowTestScene extends Scene {
         }
 
         neon_sign_transforms.push({ position: sign_pos, scale: sign_scale });
-        neon_sign_material_indices.push(Math.floor(Math.random() * neon_material_ids.length));
+        neon_sign_material_indices.push(Math.floor(random() * neon_material_ids.length));
       }
     }
 
@@ -352,6 +361,9 @@ export class ShadowTestScene extends Scene {
   update(delta_time) {
     super.update(delta_time);
 
+    // Hold the animated emitters at a known phase for camera-only comparisons.
+    const t = shadow_sway_time(this.camera_replay, performance.now());
+
     // Animate the swaying balls
     for (let i = 0; i < this.swaying_balls.length; i++) {
       const entity = this.swaying_balls[i];
@@ -359,7 +371,6 @@ export class ShadowTestScene extends Scene {
 
       const sway_amplitude = 1200;
       const sway_frequency = 0.15;
-      const t = performance.now() * 0.001;
       const phase = i * Math.PI * 0.5; // Offset phase for variety
 
       const x = base_pos[0] + Math.sin(t * Math.PI * 2 * sway_frequency + phase) * sway_amplitude;

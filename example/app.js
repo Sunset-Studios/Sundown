@@ -28,7 +28,7 @@ async function run_smoke_sequence(switcher, selected, runtime, start_rendering, 
 
       let smoke_test = null;
       try {
-        const scene = await create_sample_scene(sample);
+        const scene = await create_sample_scene(sample, { camera_replay: !!camera_motion });
         await switcher.set_scene(scene);
         smoke_test = start_smoke_test(scene, runtime, camera_motion, false);
       } catch (error) {
@@ -62,7 +62,7 @@ function start_smoke_test(scene, runtime, mode, stop_application = true) {
     return smoke_test;
   }
 
-  const replay = new SmokeCameraReplay(mode, runtime.frames);
+  const replay = new SmokeCameraReplay(mode, runtime.frames, scene.smoke_camera_strafe_distance);
   const original_pre_update = scene.pre_update;
   let submitted = false;
   scene.pre_update = function (delta_time) {
@@ -145,7 +145,7 @@ async function main() {
 
     if (selected.length !== 1)
       throw new Error("Each smoke instance must select exactly one sample scene");
-    const scene = await create_sample_scene(selected[0]);
+    const scene = await create_sample_scene(selected[0], { camera_replay: !!camera_motion });
     simulator.add_sim_layer(scene);
     start_smoke_test(scene, runtime, camera_motion);
   } else {
