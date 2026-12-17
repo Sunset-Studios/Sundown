@@ -748,6 +748,41 @@ test("RTGI limits isolated neon hits without desaturating them or clipping suppo
   assert.deepEqual([...result], [5, 1.25, 0, 0, 100, 25, 0, 0, 100, 25, 0, 0]);
 });
 
+test("RTGI fades viewport entry history without changing static or interior retention", () => {
+  const shade = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${src_common}
+    ${shade}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_viewport_history() {
+        let size = vec2<u32>(1024u, 512u);
+        let half_left = vec2<f32>(36.0 / 1024.0, 0.5);
+        let half_right = vec2<f32>(1.0 - half_left.x, 0.5);
+        let half_top = vec2<f32>(0.5, 36.0 / 512.0);
+        let half_bottom = vec2<f32>(0.5, 1.0 - half_top.y);
+        result[0] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(-4.0, 0.0));
+        result[1] = src_viewport_history_count(7.0, half_left, size, vec2<f32>(-4.0, 0.0));
+        result[2] = src_viewport_history_count(7.0, half_right, size, vec2<f32>(4.0, 0.0));
+        result[3] = src_viewport_history_count(7.0, half_top, size, vec2<f32>(0.0, -4.0));
+        result[4] = src_viewport_history_count(7.0, half_bottom, size, vec2<f32>(0.0, 4.0));
+        result[5] = src_viewport_history_count(7.0, half_left, size, vec2<f32>(4.0, 0.0));
+        result[6] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(-0.25, 0.0));
+        result[7] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(0.0));
+        result[8] = src_viewport_history_count(7.0, vec2<f32>(0.5), size, vec2<f32>(4.0, 4.0));
+        result[9] = src_viewport_history_count(1.0, half_left, size, vec2<f32>(-4.0, 0.0));
+        result[10] = src_viewport_history_count(3.0, vec2<f32>(0.0, 0.0), size, vec2<f32>(-8.0, -8.0));
+    }
+  `;
+  const result = new Float32Array(11);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_viewport_history", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result], [1, 4, 4, 4, 4, 7, 7, 7, 7, 1, 1]);
+});
+
 test("RTGI octahedral atlas gutters mirror the same edge without cross-seam light", () => {
   const merge = readFileSync(
     new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
