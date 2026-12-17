@@ -135,7 +135,8 @@ fn cs(
         let stable_position = src_unjittered_position(pixel, params.resolution, position, normal, ds0);
         let ray_index = src_world_ray_index(stable_position, normal, ds0);
         emitter_sequence = ray_index;
-        direction = src_decode_sphere(src_r2(ray_index));
+        let primary_index = src_primary_ray_index(ray_index, u32(frame_info.frame_index));
+        direction = src_decode_sphere(src_r2(primary_index));
         if dot(direction, normal) < 0.0 {
             direction = -direction;
         }
