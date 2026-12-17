@@ -159,3 +159,16 @@ If you kept the samples during setup, remove them once your app passes smoke tes
 
 Keep the generic `smoke` npm script alongside `smoke:app` so commands such as
 `npm run smoke -- --scene MainScene` continue to work.
+
+## ShadowTestScene camera replay
+
+```sh
+npm run smoke:example -- --scene ShadowTestScene --camera-motion strafe --frames 41
+```
+
+Use `fixed`, `rotation` and `strafe` for camera-only RTGI checks. In these
+replays ShadowTestScene uses a fixed city seed and holds its animated emissive
+spheres at their starting phase; the strafe moves 8 metres out and back to
+exercise the city-scale geometry. Interactive play and ordinary smoke runs
+still use random layouts and live animation. Match the sampled frame and actual
+GPU frame phase when comparing renders; test animated-light response separately.
