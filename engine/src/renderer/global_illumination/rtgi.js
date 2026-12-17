@@ -94,9 +94,9 @@ export class RTGI {
     this.stages = Array(4);
 
     this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(6), outputs: Array(3) };
-    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(10), outputs: Array(4) };
+    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(11), outputs: Array(5) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(6), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(12), outputs: Array(2) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(15), outputs: Array(2) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
@@ -290,6 +290,7 @@ export class RTGI {
     dep[7] = this.deposit_pass.outputs[1] = this.cascades[1];
     dep[8] = this.deposit_pass.outputs[2] = this.cascades[2];
     dep[9] = this.deposit_pass.outputs[3] = this.cascades[3];
+    dep[10] = this.deposit_pass.outputs[4] = this.radiance_cache.ray_work;
     graph.add_pass(
       "rtgi_src_deposit",
       RenderPassFlags.Compute,
@@ -336,6 +337,9 @@ export class RTGI {
     shade[9] = frame.prev_depth;
     shade[10] = frame.prev_normal;
     shade[11] = this.shade_pass.outputs[1] = frame.edge_history;
+    shade[12] = this.radiance_cache.ray_work;
+    shade[13] = this.radiance_cache.params;
+    shade[14] = this.radiance_cache.cells;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,

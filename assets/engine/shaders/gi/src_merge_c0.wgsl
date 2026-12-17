@@ -78,7 +78,7 @@ fn cs(
         let p = probes[SRC_PROBE_OFFSET_0 + probe_idx];
         let offset = src_parent_offset(p.grid, lane);
         let corner = (p.grid >> vec3<u32>(1u)) + offset;
-        shared_neighbor[lane] = src_lookup_c1(corner, p.lod & SRC_LOD_MASK);
+        shared_neighbor[lane] = src_lookup_c1(corner, p.lod & SRC_FACE_LOD_MASK);
         shared_weight[lane] = src_parent_weight(offset);
     }
     if lane < 16u {

@@ -24,13 +24,13 @@
 
 #include "gi/surface_cache_lookup.wgsl"
 
-fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool) -> RTGIRayWork {
+fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, light_weight: f32) -> RTGIRayWork {
     let entity = work.a.x;
     let transform = compact_transforms[entity];
     let v0 = decode_vertex(vertex_buffer[work.a.y]);
     let v1 = decode_vertex(vertex_buffer[work.a.z]);
     let v2 = decode_vertex(vertex_buffer[work.a.w]);
-    let bary = bitcast<vec2<f32>>(work.b.xy);
+    let bary = select(bitcast<vec2<f32>>(work.b.xy), unpack2x16unorm(work.b.x), emission_only);
     let w = 1.0 - bary.x - bary.y;
     let e1 = v1.position.xyz - v0.position.xyz;
     let e2 = v2.position.xyz - v0.position.xyz;
@@ -80,8 +80,7 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool) 
         let light = dense_lights_buffer.lights[work.b.z];
         let direction = get_light_dir(light, position);
         let cosine = max(dot(normal, direction), 0.0);
-        let count = min(dense_lights_buffer.header.light_count, arrayLength(&dense_lights_buffer.lights));
-        let light_scale = light.intensity * get_light_attenuation(light, position) * cosine * f32(count) / PI;
+        let light_scale = light.intensity * get_light_attenuation(light, position) * cosine * light_weight / PI;
         incident = incident + light.color.rgb * light_scale;
     }
     let reflectance = clamp(albedo, vec3<f32>(0.0), vec3<f32>(0.98)) * weight;
@@ -103,12 +102,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let traced = ray_work[local_index];
     var hit_distance = -1.0;
     var primary_weight = 1.0;
+    var light_weight = 0.0;
     var guided = vec3<f32>(0.0);
-    if batch.cache_mode == 0u && traced.a.x != RTGI_INACTIVE {
+    if traced.a.x != RTGI_INACTIVE {
         let guide = ray_work[batch.size + local_index];
         primary_weight = bitcast<f32>(guide.b.w);
+        light_weight = bitcast<f32>(guide.b.y);
         if guide.a.x != INVALID_IDX {
-            let sample = rtgi_shade_hit(guide, bitcast<f32>(guide.b.z), true);
+            let sample = rtgi_shade_hit(guide, bitcast<f32>(guide.b.z), true, 0.0);
             guided = bitcast<vec3<f32>>(sample.b.xyz);
         }
         hit_distance = bitcast<f32>(traced.b.w);
@@ -127,12 +128,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
     } else if traced.a.x != RTGI_INACTIVE {
-        shaded = rtgi_shade_hit(traced, primary_weight, false);
+        shaded = rtgi_shade_hit(traced, primary_weight, false, light_weight);
     }
 
     if traced.a.x != RTGI_INACTIVE {
         var lease = params.frame;
         if batch.cache_mode != 0u {
+            shaded.b = vec4<u32>(bitcast<vec3<u32>>(bitcast<vec3<f32>>(shaded.b.xyz) + guided), shaded.b.w);
             lease = cells[surface_cache_update_index(local_index, params)].lease & SURFACE_CACHE_FRAME_MASK;
         }
         shaded.b.w = shaded.b.w | lease;

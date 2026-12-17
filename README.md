@@ -92,10 +92,14 @@ and report details.
   RTGI covers each 2×2 tile in two frames. Nearby receivers share emissive
   triangle candidates and test visibility independently, with extra samples
   for bright emitters and newly exposed receivers. Multiple importance
-  sampling combines those samples with hemisphere rays. World-space Split
-  Radiance Cascades shade every pixel with up to eight effective frames of
+  sampling combines those samples with hemisphere rays on both visible
+  surfaces and cached bounces. Analytic lights are sampled by estimated
+  contribution. World-space Split Radiance Cascades keep differently oriented
+  faces separate and shade every pixel with up to eight effective frames of
   diffuse history. The filter suppresses isolated flashes and responds faster
-  to sustained lighting changes. A surface cache reuses later bounces.
+  to sustained lighting changes. A distance-scaled surface cache reuses
+  later bounces. If a probe pool fills, RTGI retains the traced light in
+  the last available interval or gathers compatible checkerboard samples.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar

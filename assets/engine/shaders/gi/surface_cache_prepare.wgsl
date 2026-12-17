@@ -19,4 +19,5 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     ray_work[gid.x].a = vec4<u32>(bitcast<vec3<u32>>(cells[index].position), lease);
     ray_work[gid.x].b.x = cells[index].packed_normal;
+    ray_work[gid.x].b.y = u32(cells[index].key.w) >> 3u;
 }

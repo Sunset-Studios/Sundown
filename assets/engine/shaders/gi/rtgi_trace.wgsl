@@ -28,25 +28,46 @@ fn rtgi_origin(position: vec3<f32>, normal: vec3<f32>, correction: f32) -> vec3<
     return position + normal * max(bias, rounding_margin);
 }
 
-fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, light_sample: f32) -> u32 {
+// A random rotation gives each light the same inclusion probability. Resample
+// up to four stratified candidates by unoccluded diffuse contribution, then
+// trace only the winner. Return its index and reciprocal selection weight.
+fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, light_sample: f32, seed: u32) -> vec2<u32> {
     let count = min(dense_lights_buffer.header.light_count, arrayLength(&dense_lights_buffer.lights));
-    if count == 0u {
-        return INVALID_IDX;
+    let hidden = vec2<u32>(INVALID_IDX, 0u);
+    let candidates = min(count, 4u);
+    let start = min(u32(light_sample * f32(count)), count - 1u);
+    var index = INVALID_IDX;
+    var selected = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < candidates; i++) {
+        let id = (start + i * count / candidates) % count;
+        let candidate = dense_lights_buffer.lights[id];
+        let power = candidate.intensity * luminance(candidate.color.rgb);
+        if power <= 0.0 {
+            continue;
+        }
+        let cosine = max(dot(hit_normal, get_light_dir(candidate, position)), 0.0);
+        let weight = power * get_light_attenuation(candidate, position) * cosine;
+        total         += weight;
+        if weight > 0.0 && (index == INVALID_IDX || uint_to_normalized_float(hash(seed + i)) * total < weight) {
+            index = id;
+            selected = weight;
+        }
     }
-    let index = min(u32(light_sample * f32(count)), count - 1u);
-    let light = dense_lights_buffer.lights[index];
-    if light.intensity <= 0.0 || get_light_attenuation(light, position) <= 0.0 {
-        return INVALID_IDX;
+    if index == INVALID_IDX {
+        return hidden;
     }
 
+    let light = dense_lights_buffer.lights[index];
     let origin = rtgi_origin(position, hit_normal, 0.0);
     let to_light = select(light.position.xyz - origin, light.position.xyz, light.light_type == 0.0);
     if dot(hit_normal, to_light) <= 0.0 {
-        return INVALID_IDX;
+        return hidden;
     }
     let distance = select(length(to_light), params.max_ray_length, light.light_type == 0.0);
     var shadow_ray = rtgi_ray(origin, normalize(to_light), distance * 0.9999);
-    return select(index, INVALID_IDX, trace_ray_any(&shadow_ray));
+    let scale = (f32(count) / f32(candidates)) * (total / selected);
+    return select(vec2<u32>(index, bitcast<u32>(scale)), hidden, trace_ray_any(&shadow_ray));
 }
 
 @compute @workgroup_size(128, 1, 1)
@@ -61,6 +82,7 @@ fn cs(
     bvh_stack_lane = lane;
 
     var source_index = batch.start + local_index;
+    var emitter_sequence: u32;
     var position: vec3<f32>;
     var receiver: SrcReceiver;
     var correction = 0.0;
@@ -112,6 +134,7 @@ fn cs(
         let ds0 = src_spacing(0u, lod.base);
         let stable_position = src_unjittered_position(pixel, params.resolution, position, normal, ds0);
         let ray_index = src_world_ray_index(stable_position, normal, ds0);
+        emitter_sequence = ray_index;
         direction = src_decode_sphere(src_r2(ray_index));
         if dot(direction, normal) < 0.0 {
             direction = -direction;
@@ -120,17 +143,16 @@ fn cs(
     } else {
         let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
         let sequence = hash(source_index) + visit;
+        emitter_sequence = sequence;
         let sample_uv = src_r2(sequence);
         light_sample = uint_to_normalized_float(surface_cache_light_bits(source_index, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
     let origin = rtgi_origin(position, normal, correction);
-    if batch.cache_mode == 0u {
-        ray_work[batch.size + local_index] = RTGIRayWork(
-            vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal)),
-            vec4<u32>(bitcast<vec3<u32>>(direction), 0u)
-        );
-    }
+    ray_work[batch.size + local_index] = RTGIRayWork(
+        vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal)),
+        vec4<u32>(surface_cache_pack_normal(direction), 0u, 0u, emitter_sequence)
+    );
     var ray = rtgi_ray(origin, direction, params.max_ray_length);
     let hit = trace_ray_closest(&ray);
     let distance_bits = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
@@ -143,7 +165,7 @@ fn cs(
     }
 
     let backface = hit.tri_indices.w == 0u;
-    if backface && (batch.cache_mode == 0u || hit.t_hit > params.cell_size) {
+    if backface && (batch.cache_mode == 0u || hit.t_hit > surface_cache_width(params.cell_size, ray_work[local_index].b.y)) {
         ray_work[local_index] = RTGIRayWork(vec4<u32>(RTGI_BACKFACE, 0u, 0u, 0u), vec4<u32>(0u, 0u, 0u, distance_bits));
         return;
     }
@@ -170,9 +192,10 @@ fn cs(
         return;
     }
     let hit_position = transform_local_point_from_instance(transform, v0 + e1 * hit.barycentrics.x + e2 * hit.barycentrics.y);
-    let light = rtgi_visible_light(hit_position, hit_normal, light_sample);
+    let light = rtgi_visible_light(hit_position, hit_normal, light_sample, hash(emitter_sequence ^ 0x239b961bu));
+    ray_work[batch.size + local_index].b.y = light.y;
     ray_work[local_index] = RTGIRayWork(
         vec4<u32>(entity, hit.tri_indices.xyz),
-        vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), light, distance_bits)
+        vec4<u32>(bitcast<vec2<u32>>(hit.barycentrics), light.x, distance_bits)
     );
 }

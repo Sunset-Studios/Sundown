@@ -316,6 +316,59 @@ const src_common = readFileSync(
   "utf8"
 );
 
+test("RTGI deposits distant light exactly once when any parent pool is full", () => {
+  const deposit = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_deposit.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${src_common.replace("SRC_MAX_PROBES_0 * 16u", "1u")}
+    ${deposit.slice(deposit.indexOf("@group(1) @binding(6)"), deposit.indexOf("@group(1) @binding(10)"))}
+    var<private> last_level: u32;
+    fn src_lookup_local(level: u32, grid: vec3<i32>, key: u32) -> u32 {
+      return select(INVALID_IDX, 0u, level <= last_level);
+    }
+    ${deposit.slice(deposit.indexOf("fn src_deposit_lod"), deposit.indexOf("@compute"))}
+    @compute @workgroup_size(1) fn check_deposit() {
+      for (var level = 0u; level < 4u; level++) {
+        last_level = level;
+        src_deposit_lod(vec3<f32>(0.0), vec2<f32>(0.0), vec3<u32>(7u, 11u, 13u),
+          65504.0, 0u, vec3<u32>(0u), vec3<f32>(0.0, 1.0, 0.0));
+      }
+    }
+  `;
+  const slots = Array.from({ length: 4 }, () => new Uint32Array(8));
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_deposit", 1, {
+    1: { 6: slots[0], 7: slots[1], 8: slots[2], 9: slots[3] },
+  });
+  for (let level = 0; level < 4; level++) {
+    assert.deepEqual([...slots[level].slice(0, 4)], [7, 11, 13, (3 - level) * 65537 + 1]);
+  }
+});
+
+test("RTGI cache spacing blends continuously and saturates at the last shell", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_shells(@builtin(global_invocation_id) id: vec3<u32>) {
+      let radius = 6.0 * f32(1u << id.x);
+      result[id.x * 3u] = surface_cache_lod(radius * 0.875);
+      result[id.x * 3u + 1u] = surface_cache_lod(radius * 0.99999);
+      result[id.x * 3u + 2u] = surface_cache_lod(radius * 1.00001);
+    }
+  `;
+  const result = new Float32Array(24);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_shells", 8, {
+    0: { 0: result },
+  });
+  for (let i = 0; i < 8; i++) {
+    assert.equal(result[i * 3], Math.min(6, i + 0.5));
+    assert.ok(Math.abs(result[i * 3 + 1] - result[i * 3 + 2]) < 1e-5);
+  }
+});
+
 test("RTGI rough metal receives broad reflected light without adding a diffuse floor", () => {
   const source = `
     ${src_common}
@@ -358,7 +411,7 @@ test("RTGI covers the azimuth on checkerboard revisits within one history window
   assert.ok(quadrants.size >= 3);
 });
 
-test("RTGI separates six receiving faces without splitting their directional parent", () => {
+test("RTGI separates six receiving faces while preserving the spacing LOD", () => {
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
@@ -379,6 +432,112 @@ test("RTGI separates six receiving faces without splitting their directional par
   assert.deepEqual([...result.subarray(6)], Array(6).fill(11));
 });
 
+test("RTGI isolates parallel trim inside a probe while retaining directional parent support", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_layers() {
+      let normal = vec3<f32>(0.0, 0.0, -1.0);
+      let wall = vec3<f32>(0.0, 0.0, -0.12);
+      let trim = vec3<f32>(0.0, 0.0, -0.145);
+      result[0] = src_layer_key(0u, normal, wall);
+      result[1] = src_layer_key(0u, normal, trim);
+      result[2] = src_layer_key(0u, normal, wall + vec3<f32>(0.1, 0.3, 0.00001));
+      result[3] = result[0] & SRC_FACE_LOD_MASK;
+      result[4] = result[1] & SRC_FACE_LOD_MASK;
+      result[5] = src_layer_key(0u, -normal, wall) & SRC_FACE_LOD_MASK;
+    }
+  `;
+  const result = new Uint32Array(6);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_layers", 1, {
+    0: { 0: result },
+  });
+  assert.notEqual(result[0], result[1]);
+  assert.equal(result[0], result[2]);
+  assert.equal(result[3], result[4]);
+  assert.notEqual(result[3], result[5]);
+});
+
+test("RTGI keeps a ceiling on one grid slice and reproduces a linear field through a strafe", () => {
+  const shade = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    ${src_common}
+    ${shade.slice(shade.indexOf("fn src_plane_kernel"), shade.indexOf("fn src_sample_lod"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_plane(@builtin(global_invocation_id) id: vec3<u32>) {
+      let n = vec3<f32>(0.0, -1.0, 0.0);
+      let pos = vec3<f32>(f32(id.x) / 16.0 - 1.0, select(-0.00001, 0.00001, id.x % 2u == 0u), -0.17);
+      let grid = src_grid_position(pos, 1.0, src_layer_key(0u, n, pos));
+      let base = floor(grid);
+      var sum = vec2<f32>(0.0);
+      for (var i = 0; i < 9; i++) {
+        let center = base + vec3<f32>(f32(i % 3) - 0.5, 0.5, f32(i / 3) - 0.5);
+        sum += vec2<f32>(1.0, center.x) * src_plane_kernel(center - grid);
+      }
+      result[3u * id.x] = grid.y;
+      result[3u * id.x + 1u] = sum.x;
+      result[3u * id.x + 2u] = sum.y;
+    }
+  `;
+  const result = new Float32Array(33 * 3);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_plane", 33, {
+    0: { 0: result },
+  });
+  for (let i = 0; i < 33; i++) {
+    assert.equal(result[3 * i], 0.5);
+    assert.ok(Math.abs(result[3 * i + 1] - 1) < 1e-6);
+    assert.ok(Math.abs(result[3 * i + 2] - (i / 16 - 1)) < 1e-6);
+  }
+});
+
+test("RTGI analytic resampling preserves unequal light energy across candidate rotations", () => {
+  const trace = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_trace.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    struct Light { position: vec4<f32>, color: vec4<f32>, intensity: f32, light_type: f32 }
+    struct Header { light_count: u32 }
+    struct Lights { header: Header, lights: array<Light, 8> }
+    var<private> dense_lights_buffer: Lights;
+    struct Params { max_ray_length: f32 }
+    var<private> params: Params;
+    fn hash(n: u32) -> u32 { return n; }
+    fn uint_to_normalized_float(n: u32) -> f32 { return 0.0; }
+    fn luminance(c: vec3<f32>) -> f32 { return c.x; }
+    fn get_light_dir(l: Light, p: vec3<f32>) -> vec3<f32> { return l.position.xyz; }
+    fn get_light_attenuation(l: Light, p: vec3<f32>) -> f32 { return 1.0; }
+    fn rtgi_origin(p: vec3<f32>, n: vec3<f32>, c: f32) -> vec3<f32> { return p; }
+    fn rtgi_ray(p: vec3<f32>, d: vec3<f32>, t: f32) -> f32 { return t; }
+    fn trace_ray_any(ray: ptr<function, f32>) -> bool { return false; }
+    ${trace.slice(trace.indexOf("fn rtgi_visible_light"), trace.indexOf("@compute"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_lights() {
+      let up = vec3<f32>(0.0, 1.0, 0.0);
+      dense_lights_buffer.header.light_count = 8u;
+      for (var i = 0u; i < 8u; i++) {
+        dense_lights_buffer.lights[i] = Light(vec4<f32>(up, 0.0), vec4<f32>(1.0), f32(i), 0.0);
+      }
+      for (var i = 0u; i < 8u; i++) {
+        let pick = rtgi_visible_light(vec3<f32>(0.0), up, f32(i) / 8.0, 0u);
+        result[i] = f32(pick.x) * bitcast<f32>(pick.y);
+      }
+    }
+  `;
+  const result = new Float32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_lights", 1, {
+    0: { 0: result },
+  });
+  for (let i = 0; i < result.length; i++) {
+    const expected = i % 2 === 0 ? 2 * (0 + 2 + 4 + 6) : 2 * (1 + 3 + 5 + 7);
+    assert.ok(Math.abs(result[i] - expected) < 0.001);
+  }
+});
+
 test("RTGI balances emitter and hemisphere energy across projected solid angles", () => {
   const common = readFileSync(
     new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url),
@@ -392,17 +551,30 @@ test("RTGI balances emitter and hemisphere energy across projected solid angles"
       let h = uniform_hemisphere_pdf();
       let p = rtgi_triangle_pdf(9.0, 0.5, 2.0);
       result[0] = p;
-      result[1] = rtgi_emission_balance(0.0, h, 1u);
-      result[2] = rtgi_emission_balance(h, h, 1u);
-      result[3] = rtgi_emission_balance(p, h, 2u) + 2.0 * p * rtgi_emission_balance(p, 0.25, 2u) / 0.25;
+      result[1] = rtgi_primary_weight(0.0, h, 1u);
+      result[2] = rtgi_primary_weight(h, h, 1u);
+      result[3] = rtgi_primary_weight(p, h, 2u) + 2.0 * p * rtgi_guided_weight(p, h, 0.25, 2u) / 0.25;
+      let cosine = 0.025;
+      result[4] = rtgi_primary_weight(p, cosine, 1u) + p * rtgi_guided_weight(p, cosine, cosine, 1u) / cosine;
+      result[5] = rtgi_primary_weight(p, h, 2u);
+      var center = vec2<f32>(0.0);
+      for (var i = 0u; i < 4u; i++) {
+        center += rtgi_triangle_stratum(vec2<f32>(1.0 / 3.0), i) * 0.25;
+      }
+      result[6] = center.x;
+      result[7] = center.y;
     }
   `;
-  const result = new Float32Array(4);
+  const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_pdf", 1, {
     0: { 0: result },
   });
   assert.deepEqual([...result.subarray(0, 3)], [9, 1, 0.5]);
   assert.ok(Math.abs(result[3] - 1) < 1e-6);
+  assert.ok(Math.abs(result[4] - 1) < 1e-6);
+  assert.ok(result[5] > 0 && result[5] < 0.0001);
+  assert.ok(Math.abs(result[6] - 1 / 3) < 1e-6);
+  assert.ok(Math.abs(result[7] - 1 / 3) < 1e-6);
 });
 
 test("RTGI primary emission uses the full candidate distribution even when another light wins", () => {
@@ -448,16 +620,25 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       result[0] = f32(choice.index);
       result[1] = choice.weight / choice.total;
       result[2] = choice.hit_density / choice.total;
+      emitters.lights[1] = Light(hit.a, vec4<f32>(up * 14.0, 0.0), vec4<f32>(-up, 19.2), vec4<f32>(1.0));
+      let before = rtgi_select_emitter(vec3<f32>(-0.001, 0.0, 0.0), up, 0u, hit, up);
+      let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up);
+      result[3] = before.hit_support;
+      result[4] = after.hit_support;
+      result[5] = rtgi_emitter_support(28.0 * 28.0, rtgi_emitter_width(19.2));
+      result[6] = rtgi_emitter_support(32.0 * 32.0, rtgi_emitter_width(19.2));
     }
   `;
   const work = new Uint32Array((buckets + 2) * words);
   work[2 * words] = 1;
   work[3 * words - 1] = 2;
-  const result = new Float32Array(3);
+  const result = new Float32Array(7);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_candidates", 1, {
     0: { 0: work, 1: result },
   });
-  assert.deepEqual([...result], [2, 0.75, 0.5]);
+  assert.deepEqual([...result.subarray(0, 5)], [2, 0.75, 0.5, 1, 1]);
+  assert.ok(result[5] > 0 && result[5] < 1);
+  assert.equal(result[6], 0);
 });
 
 test("TAA reprojects opposite jitter phases to the previous raw lighting sample", () => {
@@ -674,7 +855,10 @@ test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", (
     const result = new Float32Array(width * height * 2).fill(NaN);
     new WgslExec(ast).dispatchWorkgroups("check_receiver", [width, height, 1], {
       0: {
-        0: { texture: [texture.buffer], descriptor: { size: [width, height, 1], format: "r32float" } },
+        0: {
+          texture: [texture.buffer],
+          descriptor: { size: [width, height, 1], format: "r32float" },
+        },
         1: result,
       },
     });

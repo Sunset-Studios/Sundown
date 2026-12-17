@@ -61,7 +61,7 @@ export const engine_cvar_config = Object.freeze({
     {
       name: EngineCVars.Renderer.GIEnabled,
       type: CVarType.Boolean,
-      default_value: false,
+      default_value: true,
       description: "Enables global illumination.",
     },
     {
