@@ -945,3 +945,68 @@ test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", (
   assert.equal(horizontal_break[40], 0);
   assert.equal(horizontal_break[41], 0.5);
 });
+
+// Run the production WGSL control flow under a deliberately weak CAS. Native
+// drivers needn't expose a deterministic spurious failure on demand.
+function probe_cas_writer(shader) {
+  const start = shader.indexOf("    for (var probe =");
+  const end = shader.indexOf("\n}\n", start);
+  let body = shader.slice(start, end);
+  const a = body.indexOf("if res.exchanged {");
+  let cursor = body.indexOf("{", a) + 1,
+    depth = 1;
+  while (depth) {
+    if (body[cursor] === "{") depth++;
+    if (body[cursor] === "}") depth--;
+    cursor++;
+  }
+  body = body.slice(0, a) + "if res.exchanged { publish(slot); return; }" + body.slice(cursor);
+  body = body
+    .replace(/let slot = .*?;/, "let slot = probe;")
+    .replace(/atomicCompareExchangeWeak\(&hashmaps\[slot\]\.tag, 0u, kh.y\)/g, "cas(slot,kh.y)")
+    .replace(/(\d)u\b/g, "$1")
+    .replace(/if ([^\n{]+) \{/g, "if ($1) {");
+  return runInNewContext(`(function (cas, publish, kh, SRC_HASH_PROBES) {
+${body}
+})`);
+}
+function probe_cas_fixture(source, spurious) {
+  const tags = [71, 0, 0, 0],
+    indices = [5, 0, 0, 0],
+    attempts = [];
+  probe_cas_writer(source)(
+    (slot, tag) => {
+      attempts.push(slot);
+      const old_value = tags[slot];
+      if (old_value !== 0 || spurious(slot, attempts)) return { old_value, exchanged: false };
+      tags[slot] = tag;
+      return { old_value, exchanged: true };
+    },
+    (slot) => {
+      indices[slot] = 6;
+    },
+    { y: 83 },
+    tags.length
+  );
+  const firstEmpty = tags.indexOf(0);
+  const found = tags.slice(0, firstEmpty < 0 ? tags.length : firstEmpty).indexOf(83);
+  return { tags, attempts, index: found < 0 ? 0 : indices[found] };
+}
+for (const n of ["src_init_c0", "src_init_parent"]) {
+  const shader = readFileSync(
+    new URL(`../../assets/engine/shaders/gi/${n}.wgsl`, import.meta.url),
+    "utf8"
+  );
+  test(n + " retries a weak failure before publishing", () => {
+    const inject = (slot, trials) => slot === 1 && trials.filter((i) => i === 1).length === 1;
+    const actual = probe_cas_fixture(shader, inject);
+    assert.deepEqual(actual.tags, [71, 83, 0, 0]);
+    assert.deepEqual(actual.attempts, [0, 1, 1]);
+    assert.equal(actual.index, 6);
+  });
+  test(n + " aborts if the empty slot never accepts CAS", () => {
+    const actual = probe_cas_fixture(shader, (slot) => slot === 1);
+    assert.deepEqual(actual.tags, [71, 0, 0, 0]);
+    assert.equal(actual.index, 0);
+  });
+}
