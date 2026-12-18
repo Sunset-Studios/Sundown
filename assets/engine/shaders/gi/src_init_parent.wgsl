@@ -15,18 +15,27 @@ fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) {
     let probe_base = src_probe_offset(level);
     for (var probe = 0u; probe < SRC_HASH_PROBES; probe++) {
         let slot = offset + ((kh.x + probe) & mask);
-        let res = atomicCompareExchangeWeak(&hashmaps[slot].tag, 0u, kh.y);
-        if res.exchanged {
-            let idx = atomicAdd(&dst_counter.probe_count, 1u);
-            if idx < max_probes {
-                probes[probe_base + idx] = SrcProbe(grid, lod);
-                atomicStore(&hashmaps[slot].probe_index, idx + 1u);
-                atomicMax(&dst_counter.thread_dispatch_x, (idx >> 6u) + 1u);
-                atomicMax(&dst_counter.probe_dispatch_x, idx + 1u);
+        // Lookup stops at the first empty slot; never skip one on a
+        // spurious weak-CAS failure.
+        var observed = 0u;
+        for (var retry = 0u; retry < 4u; retry++) {
+            let res = atomicCompareExchangeWeak(&hashmaps[slot].tag, 0u, kh.y);
+            if res.exchanged {
+                let idx = atomicAdd(&dst_counter.probe_count, 1u);
+                if idx < max_probes {
+                    probes[probe_base + idx] = SrcProbe(grid, lod);
+                    atomicStore(&hashmaps[slot].probe_index, idx + 1u);
+                    atomicMax(&dst_counter.thread_dispatch_x, (idx >> 6u) + 1u);
+                    atomicMax(&dst_counter.probe_dispatch_x, idx + 1u);
+                }
+                return;
             }
-            return;
+            observed = res.old_value;
+            if observed != 0u {
+                break;
+            }
         }
-        if res.old_value == kh.y {
+        if observed == 0u || observed == kh.y {
             return;
         }
     }
