@@ -104,7 +104,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         
         // Sky directly visible - no demodulation needed since primary_albedo is (1,1,1) for sky hits
         let sky_contrib = safe_clamp_vec3_max(sky_radiance, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance     += vec4<f32>(sky_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance       += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -139,11 +139,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let emissive_radiance = emitted_radiance(albedo, emissive);
         // Demodulate: divide by primary albedo since output will multiply it back
         let demod_emissive = demodulate(emissive_radiance, primary_albedo);
-        let emissive_contrib = safe_clamp_vec3_max(
-            demod_emissive * PI * path_state[pixel_index].path_weight.xyz,
-            MAX_NEE_LUMINANCE
-        );
-        path_state[pixel_index].accumulated_radiance     += vec4<f32>(emissive_contrib, 0.0);
+        let emissive_contrib = safe_clamp_vec3(demod_emissive * path_state[pixel_index].path_weight.xyz);
+        path_state[pixel_index].accumulated_radiance       += vec4<f32>(emissive_contrib, 0.0);
     }
     
     // ─────────────────────────────────────────────────────────────────────────

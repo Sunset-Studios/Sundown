@@ -81,6 +81,8 @@ the skill and implementation reference material in `.agents/docs/`.
 
 ## Rendering Architecture
 
+* For graphics changes, capture and compare before/after renders using the same scene, camera, resolution, settings and warm-up. Include relevant debug views and report the comparisons or any capture blockers; smoke checks alone are not visual verification.
+
 * When adding new rendering features, strategies or passes, use the render_graph.js API. A render graph is usually passed in via dependency injection.
 * Define pass inputs and outputs clearly.
 * Avoid unnecessary resource creation each frame.

@@ -5,7 +5,7 @@
 @group(1) @binding(1) var<storage, read> hashmaps: array<SrcHashEntry>;
 @group(1) @binding(2) var<storage, read> probes: array<SrcProbe>;
 @group(1) @binding(3) var<storage, read> counter: SrcCounter;
-@group(1) @binding(4) var<storage, read> cascade_upper: array<vec4<f32>>;
+@group(1) @binding(4) var<storage, read> cascade_upper: array<vec4<u32>>;
 @group(1) @binding(5) var<storage, read_write> cascade_curr: array<vec4<u32>>;
 
 // Only the open-ended interval needs a wide gather to distribute sparse distant emitter hits.
@@ -36,15 +36,17 @@ fn src_lookup_upper(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
-// Approximate solid angle of a texel in the far octahedral grid at its center.
-fn src_far_solid_angle(d: u32) -> f32 {
-    var ix = 0u;
-    var iy = 0u;
-    for (var b = 0u; b < 5u; b++) {
-        ix |= ((d >> (2u * b)) & 1u) << b;
-        iy |= ((d >> (2u * b + 1u)) & 1u) << b;
+// Compact the two interleaved Morton axes and premultiply valid bins by their solid angle.
+fn src_weight_direction(d: u32, level: u32, radiance: vec4<f32>) -> vec4<f32> {
+    if radiance.w == 0.0 {
+        return vec4<f32>(0.0);
     }
-    return src_oct_solid_angle((vec2<f32>(f32(ix), f32(iy)) + 0.5) / 32.0);
+    var xy = vec2<u32>(d, d >> 1u) & vec2<u32>(0x155u);
+    xy = (xy | (xy >> vec2<u32>(1u))) & vec2<u32>(0x133u);
+    xy = (xy | (xy >> vec2<u32>(2u))) & vec2<u32>(0x10fu);
+    xy = (xy | (xy >> vec2<u32>(4u))) & vec2<u32>(0x1fu);
+    let uv = (vec2<f32>(xy) + 0.5) / f32(4u << level);
+    return radiance * src_oct_solid_angle(uv);
 }
 
 fn src_far_complete(d: u32) -> vec4<f32> {
@@ -53,10 +55,10 @@ fn src_far_complete(d: u32) -> vec4<f32> {
     for (var k = 0u; k < 6u; k++) {
         let probe = shared_far_neighbor[k];
         if probe == INVALID_IDX { continue; }
-        let raw = bitcast<vec4<u32>>(cascade_upper[probe * 1024u + d]);
+        let raw = cascade_upper[probe * 1024u + d];
         let count = raw.w & 0xffffu;
         if count > 0u {
-            total += vec3<f32>(raw.rgb) * (SRC_RADIANCE_INV_SCALE / f32(count));
+            total = total + vec3<f32>(raw.rgb) * (SRC_RADIANCE_INV_SCALE / f32(count));
             n++;
         }
     }
@@ -81,7 +83,7 @@ fn cs(
         let p = probes[SRC_PROBE_OFFSET_3 + probe_idx];
         let s = select(-1, 1, (lane & 1u) == 1u);
         let axis = lane >> 1u;
-        let offset = vec3<i32>(select(0,s,axis==0u),select(0,s,axis==1u),select(0,s,axis==2u));
+        let offset = vec3<i32>(select(0,s,axis == 0u),select(0,s,axis == 1u),select(0,s,axis == 2u));
         shared_far_neighbor[lane] = src_lookup_upper(3u,p.grid + offset,p.lod);
     }
     let taps = select(SRC_PARENT_TAPS, SRC_DISTANT_TAPS, level == 2u);
@@ -107,7 +109,7 @@ fn cs(
         let d = base_d + lane;
         var raw: vec4<u32>;
         if level == 3u {
-            raw = bitcast<vec4<u32>>(cascade_upper[probe_base + d]);
+            raw = cascade_upper[probe_base + d];
         } else {
             raw = cascade_curr[probe_base + d];
         }
@@ -125,7 +127,7 @@ fn cs(
                 for (var k = 0u; k < taps; k++) {
                     let nidx = shared_neighbor[k];
                     if nidx != INVALID_IDX {
-                        let entry = cascade_upper[nidx * upper_stride + d];
+                        let entry = bitcast<vec4<f32>>(cascade_upper[nidx * upper_stride + d]);
                         if entry.w > 0.0 {
                             let w = shared_weight[k];
                             upper_rad = upper_rad + entry.rgb * w;
@@ -144,35 +146,22 @@ fn cs(
             }
         }
 
-        shared_chunk[lane] = val;
+        if level == 3u && count == 0u {
+            val = src_far_complete(d);
+        }
+        shared_chunk[lane] = src_weight_direction(d, level, val);
         storageBarrier();
         workgroupBarrier();
 
         if lane < 16u {
-            var sum = vec3<f32>(0.0);
-            var valid_count = 0.0;
-            var angular_weight = 0.0;
+            var sum = vec4<f32>(0.0);
             let cbase = lane * 4u;
             for (var s = 0u; s < 4u; s++) {
-                var sub = shared_chunk[cbase + s];
-                let sd = base_d + cbase + s;
-                var w = 1.0;
-                if level == 3u {
-                    // An observed zero is valid, and is never refilled.
-                    if sub.w == 0.0 {
-                        sub = src_far_complete(sd);
-                    }
-                    w = src_far_solid_angle(sd);
-                }
-                if sub.w > 0.0 {
-                    sum = sum + sub.rgb * w;
-                    valid_count = valid_count + 1.0;
-                    angular_weight += w;
-                }
+                sum = sum + shared_chunk[cbase + s];
             }
             var avg = vec4<f32>(0.0);
-            if valid_count > 0.0 {
-                avg = vec4<f32>(sum / angular_weight, 1.0);
+            if sum.w > 0.0 {
+                avg = vec4<f32>(sum.rgb / sum.w, 1.0);
             }
             let out_base = select(probe_base, probe_idx * 256u, level == 3u);
             cascade_curr[out_base + (base_d >> 2u) + lane] = bitcast<vec4<u32>>(avg);

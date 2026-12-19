@@ -60,7 +60,7 @@ export class SciFiCityScene extends Scene {
     const area_light_material = StandardMaterial.create("scifi_area_light_material");
     const area_light_material_id = area_light_material.material_id;
     area_light_material.set_albedo([0.9, 0.95, 1.0, 1.0]); // Slightly cool white
-    area_light_material.set_emission(2000.0);
+    area_light_material.set_emission(100.0);
     area_light_material.set_metallic(0.0);
     area_light_material.set_roughness(1.0);
 

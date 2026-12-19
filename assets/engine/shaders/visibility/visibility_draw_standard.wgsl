@@ -151,7 +151,8 @@ fn resolve_fragment(
 
     var sample_uv = base_uv;
     let height_flag = u32(material.texture_flags2.y);
-    if ((height_flag & 1u) != 0u) {
+    let has_height_map = (height_flag & 1u) != 0u;
+    if has_height_map {
         let view_dir = normalize(view_buffer[view_index].view_position.xyz - input.world_position.xyz);
         let tbn_matrix = mat3x3<f32>(
             input.tangent.xyz,
@@ -177,7 +178,8 @@ fn resolve_fragment(
     let ao_lod = compute_lod_from_uv(sample_uv, vec2<f32>(textureDimensions(texture_pool_ao).xy));
     let emission_lod = compute_lod_from_uv(sample_uv, vec2<f32>(textureDimensions(texture_pool_emission).xy));
     let specular_lod = compute_lod_from_uv(sample_uv, vec2<f32>(textureDimensions(texture_pool_specular).xy));
-    let normal_lod = compute_lod_from_uv(sample_uv, vec2<f32>(textureDimensions(texture_pool_normal).xy));
+    let normal_uv = sample_uv * material.normal.xy + material.normal.zw;
+    let normal_lod = compute_lod_from_uv(normal_uv, vec2<f32>(textureDimensions(texture_pool_normal).xy));
 
     let albedo = sample_texture_or_vec4_param_handle(
         u32(material.albedo_handle),
@@ -229,14 +231,15 @@ fn resolve_fragment(
     );
 
     let normal_flags = u32(material.texture_flags1.y);
-    if ((normal_flags & NORMAL_TEXTURE_FLAG_PRESENT) != 0u) {
+    let has_normal_map = (normal_flags & NORMAL_TEXTURE_FLAG_PRESENT) != 0u;
+    if has_normal_map {
         let tbn_matrix = mat3x3<f32>(
             input.tangent.xyz,
             input.bitangent.xyz,
             input.normal.xyz
         );
         let normal_sample = decode_normal_texture_sample(
-            sample_handle_rgba(u32(material.normal_handle), sample_uv, texture_pool_normal, normal_lod).xyz,
+            sample_handle_rgba(u32(material.normal_handle), normal_uv, texture_pool_normal, normal_lod).xyz,
             normal_flags
         );
         f_out.normal = vec4<f32>(safe_normalize(tbn_matrix * normal_sample), 1.0);

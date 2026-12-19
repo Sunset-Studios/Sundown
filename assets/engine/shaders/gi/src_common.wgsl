@@ -31,8 +31,10 @@ const SRC_FACE_LOD_MASK = 0x7fu;
 const SRC_LAYER_BIT = 0x80u;
 const SRC_LAYER_ALIGNMENT = 0.99999;
 const SRC_RADIANCE_SCALE: f32 = 1024.0;
-const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / 1024.0;
+const SRC_RADIANCE_INV_SCALE: f32 = 1.0 / SRC_RADIANCE_SCALE;
 const SRC_MAX_SLOT_SAMPLES: u32 = 2048u;
+// Largest half-float below the fixed-point overflow boundary at full occupancy.
+const SRC_MAX_RADIANCE: f32 = 2047.0;
 const SRC_ATLAS_COLS: u32 = 256u;
 const SRC_ATLAS_WIDTH: f32 = 2048.0;
 const SRC_ATLAS_HEIGHT: f32 = 2048.0;
