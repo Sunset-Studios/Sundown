@@ -1,3 +1,4 @@
+import { shared_uv_transform, transform_uvs } from "./gltf_uv.js";
 import { Mesh } from "./mesh.js";
 import { MeshData, vertex_stride } from "./mesh_data.js";
 import { MeshoptClusterizer } from "meshoptimizer/clusterizer";
@@ -208,11 +209,14 @@ function read_primitive_source_data(gltf_obj, primitive, vertex_count) {
       ? Mesh._read_accessor_f32(primitive.attributes.TEXCOORD_0)
       : new Float32Array(0);
 
+  const transform = shared_uv_transform(primitive.material);
+  const rebuild_tangents =
+    transform && (transform.rotation || transform.scale[0] < 0 || transform.scale[1] < 0);
   return {
     positions,
     normals,
-    tangents,
-    uvs,
+    tangents: rebuild_tangents ? new Float32Array(0) : tangents,
+    uvs: transform_uvs(uvs, transform),
     indices: read_primitive_indices(gltf_obj, primitive, vertex_count),
   };
 }

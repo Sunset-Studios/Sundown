@@ -144,11 +144,10 @@ fn surface_cache_decode(packed: u32) -> vec3<f32> {
 }
 
 // Advance one quarter of the way to the mean over a full slice interval.
-// Feedback commits the endpoint; lookups interpolate without per-frame writes.
+// Confidence weights LOD interpolation, not the radiance of a valid sample.
 fn surface_cache_resolve(filtered: u32, estimate: vec4<f32>, elapsed: u32) -> vec3<f32> {
-    let confidence = min(estimate.w * 0.125, 1.0);
     let response = f32(elapsed) * (0.25 / f32(SURFACE_CACHE_UPDATE_SLICES));
-    return mix(surface_cache_decode(filtered), estimate.xyz * confidence, response);
+    return mix(surface_cache_decode(filtered), estimate.xyz, response);
 }
 
 // Ray shading precedes the current slice update, so a matching slice is four

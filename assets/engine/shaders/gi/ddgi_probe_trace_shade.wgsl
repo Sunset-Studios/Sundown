@@ -52,7 +52,7 @@ fn stabilize_emissive_hit_radiance(raw_emissive_radiance: vec3<f32>) -> vec3<f32
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let active_ray_count = probe_ray_data.header.active_ray_count;
 
-    if (gid.x >= active_ray_count) {
+    if gid.x >= active_ray_count {
         return;
     }
 
@@ -68,13 +68,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Backface leak reduction:
     // - Backface hits are encoded with negative t values.
     // - We record 0 radiance to avoid lighting surfaces that should be shadowed.
-    if (hit.hit_distance < 0.0) {
+    if hit.hit_distance < 0.0 {
         ddgi_probe_ray_set_radiance(&probe_ray_data.rays[gid.x], vec3<f32>(0.0));
         return;
     }
 
     let is_miss = hit.prim_store == INVALID_IDX;
-    if (is_miss) {
+    if is_miss {
         // Ray miss: evaluate environment radiance.
         let env_radiance = evaluate_environment(ray_dir, sun_dir, scene_lighting_data, skybox_texture);
         ddgi_probe_ray_set_radiance(
@@ -82,8 +82,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             safe_clamp_vec3_max(env_radiance, MAX_RADIANCE_LUMINANCE)
         );
     }
-    
-    if (!is_miss) {
+
+    if !is_miss {
         // Ray hit: shade the hit.
         let prim_store = hit.prim_store;
         let entity_resolved = entity_index_lookup[prim_store];
@@ -101,11 +101,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let material = material_params[mat_params_index];
 
         let tiling = material.emission_roughness_metallic_tiling.w;
-        let base_uv = (
-            vertex0.uv * w_bc +
-            vertex1.uv * u_bc +
-            vertex2.uv * v_bc
-        ) * tiling;
+        let base_uv = (vertex0.uv * w_bc + vertex1.uv * u_bc + vertex2.uv * v_bc) * tiling;
         let lod = 0.0;
 
         let albedo = sample_texture_or_vec4_param_handle(
@@ -118,36 +114,29 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             u32(material.texture_flags2.w), texture_pool_emission, lod
         );
 
-        let n_local = vertex0.normal.xyz * w_bc +
-            vertex1.normal.xyz * u_bc +
-            vertex2.normal.xyz * v_bc;
+        let n_local = vertex0.normal.xyz * w_bc + vertex1.normal.xyz * u_bc + vertex2.normal.xyz * v_bc;
         let world_n = safe_normalize(
             (entity_transform.transpose_inverse_model_matrix * vec4<f32>(n_local, 0.0)).xyz
         );
-        let t_local = vertex0.tangent.xyz * w_bc +
-            vertex1.tangent.xyz * u_bc +
-            vertex2.tangent.xyz * v_bc;
+        let t_local = vertex0.tangent.xyz * w_bc + vertex1.tangent.xyz * u_bc + vertex2.tangent.xyz * v_bc;
         let world_t = safe_normalize(
             (entity_transform.transpose_inverse_model_matrix * vec4<f32>(t_local, 0.0)).xyz
         );
-        let b_local = vertex0.bitangent.xyz * w_bc +
-            vertex1.bitangent.xyz * u_bc +
-            vertex2.bitangent.xyz * v_bc;
+        let b_local = vertex0.bitangent.xyz * w_bc + vertex1.bitangent.xyz * u_bc + vertex2.bitangent.xyz * v_bc;
         let world_b = safe_normalize(
             (entity_transform.transpose_inverse_model_matrix * vec4<f32>(b_local, 0.0)).xyz
         );
-        let p_local = vertex0.position.xyz * w_bc +
-            vertex1.position.xyz * u_bc +
-            vertex2.position.xyz * v_bc;
+        let p_local = vertex0.position.xyz * w_bc + vertex1.position.xyz * u_bc + vertex2.position.xyz * v_bc;
         let hit_position = (entity_transform.transform * vec4<f32>(p_local, 1.0)).xyz;
 
         var n = world_n;
         let normal_flags = u32(material.texture_flags1.y);
-        if ((normal_flags & NORMAL_TEXTURE_FLAG_PRESENT) != 0u) {
+        let has_normal_map = (normal_flags & NORMAL_TEXTURE_FLAG_PRESENT) != 0u;
+        if has_normal_map {
             let tbn = mat3x3<f32>(world_t, world_b, world_n);
             let nm = decode_normal_texture_sample(
                 sample_handle_rgba(
-                    u32(material.normal_handle), base_uv,
+                    u32(material.normal_handle), base_uv * material.normal.xy + material.normal.zw,
                     texture_pool_normal, lod
                 ).xyz,
                 normal_flags
@@ -176,13 +165,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             hit_position,
             n
         );
-        radiance += safe_clamp_vec3_max(sh_irradiance, MAX_RADIANCE_LUMINANCE);
+        radiance     += safe_clamp_vec3_max(sh_irradiance, MAX_RADIANCE_LUMINANCE);
 
         // Apply Lambertian BRDF to reflected light (NEE + multi-bounce SH)
-        radiance *= albedo * (1.0 / (2.0 * PI));
+        radiance     *= albedo * (1.0 / (2.0 * PI));
 
-        if (emissive > 0.0) {
-            radiance += stabilize_emissive_hit_radiance(emissive * albedo);
+        if emissive > 0.0 {
+            radiance     += stabilize_emissive_hit_radiance(emissive * albedo);
         }
 
         ddgi_probe_ray_set_radiance(&probe_ray_data.rays[gid.x], radiance);

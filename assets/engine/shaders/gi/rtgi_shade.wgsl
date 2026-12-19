@@ -149,7 +149,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
             let complement = vec2<i32>(pixel.x ^ 1, pixel.y);
             if u32(complement.x) < params.resolution.x {
-                textureStore(diffuse_output, complement, vec4<f32>(min(guided, vec3<f32>(255.0)), 0.0));
+                textureStore(diffuse_output, complement, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
             }
         }
     }

@@ -3,6 +3,11 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { WgslExec, WgslParser, WgslReflect } from "wgsl_reflect/wgsl_reflect.module.js";
+import {
+  shared_uv_transform,
+  normal_uv_transform,
+  transform_uvs,
+} from "../../engine/src/renderer/gltf_uv.js";
 import { reflect_shader } from "../shader_preprocessor.js";
 import { MaterialPassType, ShaderResourceType } from "../../engine/src/renderer/renderer_types.js";
 
@@ -241,6 +246,24 @@ test("RTGI short rays reject distant cache anchors and full cells have no radial
   for (const [i, value] of [38, 12, 1].entries()) assert.ok(Math.abs(result[i + 4] - value) < 0.13);
 });
 
+test("RTGI confidence does not attenuate a young cell's irradiance", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn cs() {
+        let estimate = vec4<f32>(4.0, 2.0, 1.0, 1.0);
+        result[0] = surface_cache_resolve(0u, estimate, 4u).x;
+        let base = surface_cache_encode(estimate.xyz);
+        result[1] = surface_cache_resolve(base, estimate, 4u).x;
+    }
+  `;
+  const result = new Float32Array(2);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.equal(result[0], 1);
+  assert.ok(Math.abs(result[1] - 4) < 0.02);
+});
+
 test("RTGI spreads a bright hit over four frames without a jump at slice rollover", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
@@ -316,6 +339,50 @@ const src_common = readFileSync(
   "utf8"
 );
 
+test("glTF shared UVs rotate after scale without changing the source or doubling normal tiling", () => {
+  const map = {
+    extensions: {
+      KHR_texture_transform: { scale: [2, 3], rotation: Math.PI / 2, offset: [-2, 1] },
+    },
+  };
+  const material = {
+    pbrMetallicRoughness: { baseColorTexture: map },
+    normalTexture: structuredClone(map),
+  };
+  const source = new Float32Array([0.25, 0.5]);
+  assert.deepEqual([...transform_uvs(source, shared_uv_transform(material))], [-3.5, 1.5]);
+  assert.deepEqual([...source], [0.25, 0.5]);
+  assert.equal(normal_uv_transform(material), null);
+  material.pbrMetallicRoughness.baseColorTexture = {};
+  material.normalTexture.extensions.KHR_texture_transform = { scale: [80, 80], offset: [0, -79] };
+  assert.equal(shared_uv_transform(material), null);
+  assert.deepEqual(normal_uv_transform(material), [80, 80, 0, -79]);
+});
+
+test("RTGI preserves cool-white panel radiance and bounds full slots below u32 overflow", () => {
+  const deposit = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_deposit.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${src_common}
+    ${deposit.slice(deposit.indexOf("fn src_quantize_radiance"), deposit.indexOf("fn src_deposit_lod"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check() {
+      let q = src_quantize_radiance(vec3<f32>(1800.0,1900.0,2000.0));
+      result[0] = q.x;
+      result[1] = q.y;
+      result[2] = q.z;
+      result[3] = src_quantize_radiance(vec3<f32>(65504.0)).x;
+      result[4] = SRC_MAX_SLOT_SAMPLES;
+    }`;
+  const result = new Uint32Array(5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result.slice(0, 3)], [1800 * 1024, 1900 * 1024, 2000 * 1024]);
+  assert.ok(result[3] >= result[2] && result[3] * result[4] < 2 ** 32);
+});
+
 test("RTGI deposits distant light exactly once when any parent pool is full", () => {
   const deposit = readFileSync(
     new URL("../../assets/engine/shaders/gi/src_deposit.wgsl", import.meta.url),
@@ -345,6 +412,12 @@ test("RTGI deposits distant light exactly once when any parent pool is full", ()
   for (let level = 0; level < 4; level++) {
     assert.deepEqual([...slots[level].slice(0, 4)], [7, 11, 13, (3 - level) * 65537 + 1]);
   }
+  slots[0][3] = 2048;
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_deposit", 1, {
+    1: { 6: slots[0], 7: slots[1], 8: slots[2], 9: slots[3] },
+  });
+  assert.deepEqual([...slots[0].slice(0, 4)], [7, 11, 13, 2048]);
+  assert.deepEqual([...slots[3].slice(0, 4)], [14, 22, 26, 2]);
 });
 
 test("RTGI cache spacing blends continuously and saturates at the last shell", () => {
@@ -844,6 +917,48 @@ test("RTGI octahedral atlas gutters mirror the same edge without cross-seam ligh
     ]);
   }
   assert.deepEqual(rows[7], [5, 35, 34, 33, 32, 31, 30, 0]);
+});
+
+test("RTGI weights Morton children by octahedral solid angle at every merge level", () => {
+  const merge = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_merge.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    ${src_common}
+    ${merge.slice(merge.indexOf("fn src_weight_direction"), merge.indexOf("fn src_far_complete"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+        let level = id.z + 1u;
+        let dim = 4u << level;
+        if id.x >= dim || id.y >= dim { return; }
+        let uv = (vec2<f32>(id.xy) + 0.5) / f32(dim);
+        let d = src_dir_index(uv, level);
+        let light = src_weight_direction(d, level, vec4<f32>(2.0, 0.0, 0.0, 1.0));
+        let black = src_weight_direction(d, level, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        let missing = src_weight_direction(d, level, vec4<f32>(0.0));
+        result[id.z * 1024u + id.y * dim + id.x] = vec4<f32>(light.r, light.w, black.w, missing.w);
+    }
+  `;
+  const result = new Float32Array(3 * 1024 * 4);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [32, 32, 3], {
+    0: { 0: result },
+  });
+  for (let level = 1; level <= 3; level++) {
+    const dim = 4 << level;
+    for (let i = 0; i < dim * dim; i++) {
+      const x = Math.abs((2 * (i % dim) + 1) / dim - 1);
+      const y = Math.abs((2 * Math.floor(i / dim) + 1) / dim - 1);
+      const z = 1 - x - y;
+      const length = z < 0 ? Math.hypot(1 - y, 1 - x, z) : Math.hypot(x, y, z);
+      const offset = ((level - 1) * 1024 + i) * 4;
+      const weight = result[offset + 1];
+      assert.ok(Math.abs(weight - length ** -3) < 1e-5, `C${level} bin ${i}: ${weight}`);
+      assert.equal(result[offset], 2 * weight);
+      assert.equal(result[offset + 2], weight);
+      assert.equal(result[offset + 3], 0);
+    }
+  }
 });
 
 test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {

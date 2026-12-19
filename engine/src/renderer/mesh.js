@@ -5,6 +5,7 @@ import { Name } from "../utility/names.js";
 import { CacheTypes, TextureChannel, MaterialFamilyType } from "./renderer_types.js";
 import { RenderTaskQueue } from "./task_queues/render_task_queue.js";
 import { Type2NumOfComponent } from "../utility/gltf_loader.js";
+import { normal_uv_transform } from "./gltf_uv.js";
 import { StandardMaterial } from "./material.js";
 import {
   build_gltf_mesh,
@@ -859,7 +860,7 @@ export class Mesh {
     }
 
     if (normal_tex) {
-      std.sample_normal(normal_tex);
+      std.sample_normal(normal_tex, normal_uv_transform(mat));
     } else {
       std.set_normal([0, 1, 0, 1]);
     }
@@ -900,13 +901,12 @@ export class Mesh {
         };
       }
     }
-    // glTF convention: roughness in B, metallic in G
-    if (r_tex) {
+    if (r_tex && roughness_val !== 0) {
       std.sample_roughness(r_tex, TextureChannel.G);
     } else {
       std.set_roughness(roughness_val);
     }
-    if (m_tex) {
+    if (m_tex && metallic_val !== 0) {
       std.sample_metallic(m_tex, TextureChannel.B);
     } else {
       std.set_metallic(metallic_val);
