@@ -32,15 +32,13 @@ const runtime_meshlet_defaults = {
 function read_index_accessor(accessor) {
   const byte_offset = accessor.byteOffset || 0;
   if (accessor.componentType === 5123) {
-    const temp_indices = new Uint16Array(accessor.bufferView.data, byte_offset, accessor.count);
-    return Uint32Array.from(temp_indices);
+    return new Uint16Array(accessor.bufferView.data, byte_offset, accessor.count);
   }
   if (accessor.componentType === 5125) {
     return new Uint32Array(accessor.bufferView.data, byte_offset, accessor.count);
   }
   if (accessor.componentType === 5121) {
-    const temp_indices = new Uint8Array(accessor.bufferView.data, byte_offset, accessor.count);
-    return Uint32Array.from(temp_indices);
+    return new Uint8Array(accessor.bufferView.data, byte_offset, accessor.count);
   }
   return new Uint32Array(0);
 }
@@ -551,12 +549,16 @@ function write_primitive_indices_to_staging(
     return;
   }
 
-  let write_index = write_offsets[descriptor.section_index];
+  const write_index = write_offsets[descriptor.section_index];
   const vertex_offset = descriptor.vertex_offset;
-  for (let i = 0; i < source_indices.length; i++) {
-    target_indices[write_index++] = vertex_offset + source_indices[i];
+  if (vertex_offset === 0) {
+    target_indices.set(source_indices, write_index);
+  } else {
+    for (let i = 0; i < source_indices.length; i++) {
+      target_indices[write_index + i] = vertex_offset + source_indices[i];
+    }
   }
-  write_offsets[descriptor.section_index] = write_index;
+  write_offsets[descriptor.section_index] = write_index + source_indices.length;
 }
 
 function create_runtime_meshlet_upload_data(positions, indices, sections, settings) {
@@ -687,14 +689,15 @@ export async function create_runtime_meshlet_data_async(
   );
 }
 
+// Size typed staging buffers from the selected records to avoid growing and converting boxed index arrays.
 function create_meshlet_upload_data(sidecar, primitive_descriptors, section_count) {
   if (!sidecar || primitive_descriptors.length === 0) {
     return null;
   }
 
   const meshlets = [];
-  const meshlet_vertices = [];
-  const meshlet_triangles = [];
+  let vertex_count = 0;
+  let triangle_index_count = 0;
   const meshlet_groups = [];
   const sorted_descriptors = primitive_descriptors
     .filter((descriptor) => descriptor.section_index >= 0)
@@ -708,6 +711,7 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
   const manifest_mesh = sidecar.manifest.meshes?.[sorted_descriptors[0]?.mesh_index];
   const lod_count = Math.max(1, manifest_mesh?.lodCount ?? 1);
   const lods = [];
+  const primitive_runs = [];
 
   for (let lod = 0; lod < lod_count; lod++) {
     const sections = build_empty_meshlet_sections(section_count);
@@ -738,55 +742,32 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
       const primitive_meshlet_offset = meshlets.length;
 
       for (let meshlet_offset = 0; meshlet_offset < primitive_info.meshletCount; meshlet_offset++) {
-        const meshlet_record = transform_meshlet_record(
-          read_meshlet_record(sidecar, primitive_info.meshletOffset + meshlet_offset),
-          descriptor
-        );
-        const rebased_vertex_offset = meshlet_vertices.length;
-        const rebased_triangle_offset = meshlet_triangles.length;
-
-        for (let i = 0; i < meshlet_record.vertex_count; i++) {
-          const local_vertex = sidecar.meshlet_vertices[meshlet_record.vertex_offset + i] ?? 0;
-          meshlet_vertices.push(descriptor.vertex_offset + local_vertex);
+        let record = read_meshlet_record(sidecar, primitive_info.meshletOffset + meshlet_offset);
+        if (descriptor.world_matrix || descriptor.normal_matrix) {
+          record = transform_meshlet_record(record, descriptor);
         }
-
-        const triangle_index_count = meshlet_record.triangle_count * 3;
-        for (let i = 0; i < triangle_index_count; i++) {
-          meshlet_triangles.push(
-            sidecar.meshlet_triangles[meshlet_record.triangle_offset + i] ?? 0
-          );
-        }
-
-        meshlets.push({
-          vertex_offset: rebased_vertex_offset,
-          vertex_count: meshlet_record.vertex_count,
-          triangle_offset: rebased_triangle_offset,
-          triangle_count: meshlet_record.triangle_count,
-          center: meshlet_record.center,
-          radius: meshlet_record.radius,
-          bounds_min: meshlet_record.bounds_min,
-          bounds_max: meshlet_record.bounds_max,
-          normal_cone_axis: meshlet_record.normal_cone_axis,
-          normal_cone_cutoff: meshlet_record.normal_cone_cutoff,
-        });
+        vertex_count += record.vertex_count;
+        triangle_index_count += record.triangle_count * 3;
+        meshlets.push(record);
       }
 
       for (let group_offset = 0; group_offset < primitive_info.meshletGroupCount; group_offset++) {
-        const group_record = transform_meshlet_group_record(
-          read_meshlet_group_record(sidecar, primitive_info.meshletGroupOffset + group_offset),
-          descriptor
+        let group = read_meshlet_group_record(
+          sidecar,
+          primitive_info.meshletGroupOffset + group_offset
         );
-        meshlet_groups.push({
-          meshlet_offset:
-            primitive_meshlet_offset + (group_record.meshlet_offset - primitive_info.meshletOffset),
-          meshlet_count: group_record.meshlet_count,
-          center: group_record.center,
-          radius: group_record.radius,
-          bounds_min: group_record.bounds_min,
-          bounds_max: group_record.bounds_max,
-        });
+        if (descriptor.world_matrix) {
+          group = transform_meshlet_group_record(group, descriptor);
+        }
+        group.meshlet_offset += primitive_meshlet_offset - primitive_info.meshletOffset;
+        meshlet_groups.push(group);
       }
 
+      primitive_runs.push({
+        first: primitive_meshlet_offset,
+        end: meshlets.length,
+        vertex_base: descriptor.vertex_offset,
+      });
       section.meshlet_count += primitive_info.meshletCount;
       section.meshlet_group_count += primitive_info.meshletGroupCount;
     }
@@ -798,10 +779,33 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
     return null;
   }
 
+  const meshlet_vertices = new Uint32Array(vertex_count);
+  const meshlet_triangles = new Uint8Array(triangle_index_count);
+  let vertex_offset = 0;
+  let triangle_offset = 0;
+  for (const run of primitive_runs) {
+    for (let i = run.first; i < run.end; i++) {
+      const record = meshlets[i];
+      const index_count = record.triangle_count * 3;
+      for (let j = 0; j < record.vertex_count; j++) {
+        meshlet_vertices[vertex_offset + j] =
+          run.vertex_base + (sidecar.meshlet_vertices[record.vertex_offset + j] ?? 0);
+      }
+      for (let j = 0; j < index_count; j++) {
+        meshlet_triangles[triangle_offset + j] =
+          sidecar.meshlet_triangles[record.triangle_offset + j] ?? 0;
+      }
+      record.vertex_offset = vertex_offset;
+      record.triangle_offset = triangle_offset;
+      vertex_offset += record.vertex_count;
+      triangle_offset += index_count;
+    }
+  }
+
   return {
     meshlets,
-    meshlet_vertices: Uint32Array.from(meshlet_vertices),
-    meshlet_triangles: Uint8Array.from(meshlet_triangles),
+    meshlet_vertices,
+    meshlet_triangles,
     meshlet_groups,
     sections: lods[0].sections,
     lods,

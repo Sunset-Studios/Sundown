@@ -1,4 +1,6 @@
 import { glTFLoader } from "../utility/gltf_loader.js";
+import { load_meshlet_sidecar_async } from "./meshlet_runtime.js";
+import { load_sbvh_sidecar_async } from "../acceleration/sbvh_sidecar.js";
 import { Mesh } from "./mesh.js";
 import { vec3, quat, mat4 } from "gl-matrix";
 import { EntityManager } from "../core/ecs/entity.js";
@@ -112,9 +114,7 @@ export class GLTFSceneLoader {
       rotation: node.rotation
         ? quat.fromValues(node.rotation[0], node.rotation[1], node.rotation[2], node.rotation[3])
         : [0, 0, 0, 1],
-      scale: node.scale
-        ? vec3.fromValues(node.scale[0], node.scale[1], node.scale[2])
-        : [1, 1, 1]
+      scale: node.scale ? vec3.fromValues(node.scale[0], node.scale[1], node.scale[2]) : [1, 1, 1],
     };
   }
 
@@ -142,7 +142,12 @@ export class GLTFSceneLoader {
     let world_matrix = mat4.create();
     for (let i = 0; i < chain.length; i++) {
       const local = this.get_node_local_transform(chain[i]);
-      const local_matrix = mat4.fromRotationTranslationScale(mat4.create(), local.rotation, local.position, local.scale);
+      const local_matrix = mat4.fromRotationTranslationScale(
+        mat4.create(),
+        local.rotation,
+        local.position,
+        local.scale
+      );
       world_matrix = mat4.mul(mat4.create(), world_matrix, local_matrix);
     }
 
@@ -196,12 +201,7 @@ export class GLTFSceneLoader {
     // ─────────────────────────────────────────────────────────────────────────
     // INSTANCED/FLAT MODE: Create root entity and load scene hierarchy
     // ─────────────────────────────────────────────────────────────────────────
-    const root_entity = spawn_transform_entity(
-      position,
-      rotation,
-      scale,
-      parent_entity
-    );
+    const root_entity = spawn_transform_entity(position, rotation, scale, parent_entity);
 
     const load_token = {};
     this.#root_loads.set(root_entity, load_token);
@@ -217,6 +217,9 @@ export class GLTFSceneLoader {
       });
       return root_entity;
     }
+
+    void load_meshlet_sidecar_async(gltf_path);
+    void load_sbvh_sidecar_async(gltf_path);
 
     const loader = new glTFLoader();
     loader.load(gltf_path, (gltf_obj) => {

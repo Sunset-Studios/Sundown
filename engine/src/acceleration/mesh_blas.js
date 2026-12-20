@@ -121,7 +121,7 @@ export class MeshBLAS {
   // ║                              📊 MESH LIFECYCLE TRACKING                                   ║
   // ╚════════════════════════════════════════════════════════════════════════════════════════════╝
   static #mesh_metadata = new Map(); // mesh_id -> comprehensive build metadata
-  static #dirty_meshes = new Set(); // mesh_ids requiring BVH rebuild
+  static #dirty_meshes = new Set(); // mesh_ids awaiting node upload
 
   // ╔════════════════════════════════════════════════════════════════════════════════════════════╗
   // ║                        🚀 DYNAMIC SINGLE-MESH SCRATCH SYSTEM                              ║
@@ -271,7 +271,7 @@ export class MeshBLAS {
    *
    * Analyzes a mesh and prepares BVH2 allocations based on triangle count.
    * Calculates optimal page requirements and updates the allocation directory. Marks the
-   * mesh as dirty to trigger a rebuild during the next build pass.
+   * mesh as dirty for upload before the next ray query.
    *
    * 🔍 ALLOCATION ANALYSIS:
    *    • Triangle Count Extraction: From mesh.indices.length / 3
@@ -635,18 +635,6 @@ export class MeshBLAS {
     }
     this.#bvh2_free_pages.sort((a, b) => a - b);
 
-    // Rehydrate the recreated BLAS buffer immediately so traversal never sees
-    // valid directory entries pointing at zeroed node memory between frames.
-    for (const mesh_meta of this.#mesh_metadata.values()) {
-      if (!mesh_meta?.node_data || mesh_meta.bvh2_base_node_index === undefined) {
-        continue;
-      }
-
-      const byte_offset = mesh_meta.bvh2_base_node_index * BVH2_NODE_DATA_SIZE * UINT32_BYTES;
-      this.#bvh2_nodes_buffer.write(mesh_meta.node_data, byte_offset);
-    }
-
-    // Keep meshes marked dirty so any queue-driven rebuild bookkeeping still runs.
     for (const mesh_id of this.#bvh2_allocations.keys()) {
       this.#dirty_meshes.add(mesh_id);
     }
@@ -773,7 +761,7 @@ export class MeshBLAS {
   // │                              🏷️  SYSTEM STATE ACCESSORS                                    │
   // └─────────────────────────────────────────────────────────────────────────────────────────────┘
 
-  /** @returns {Set<number>} Set of mesh IDs requiring BVH rebuild */
+  /** @returns {Set<number>} Set of mesh IDs awaiting node upload */
   static get dirty_meshes() {
     return this.#dirty_meshes;
   }
@@ -909,8 +897,21 @@ export class MeshBLAS {
     parent_idx_buffer: null,
     bvh_index_pairs_buffer: null,
   };
+
+  /** Upload only the latest nodes to the final buffer before any ray consumer binds it. */
+  static #flush_dirty_meshes() {
+    for (const mesh_id of this.#dirty_meshes) {
+      const mesh = this.#mesh_metadata.get(mesh_id);
+      const byte_offset = mesh.bvh2_base_node_index * BVH2_NODE_DATA_SIZE * UINT32_BYTES;
+      this.#bvh2_nodes_buffer.write(mesh.node_data, byte_offset);
+    }
+    this.#dirty_meshes.clear();
+  }
+
   static to_gpu_data() {
     this.initialize();
+    if (this.#dirty_meshes.size) this.#flush_dirty_meshes();
+
     this.#gpu_data_cache.bvh2_nodes_buffer = this.#bvh2_nodes_buffer;
     this.#gpu_data_cache.directory_buffer = this.#directory_buffer;
     this.#gpu_data_cache.morton_codes_buffer = this.#morton_codes_buffer;

@@ -44,7 +44,7 @@ export class SurfaceCacheTraceBatch {
     this.feedback_name = `${name}_feedback`;
     this.emissive_name = `${name}_emissive_prepare`;
     this.cache_mode = cache_mode;
-    this.trace_pass = { shader_setup: trace_shader, inputs: Array(14), outputs: Array(1) };
+    this.trace_pass = { shader_setup: trace_shader, inputs: Array(11), outputs: Array(1) };
     this.shade_pass = { shader_setup: shade_shader, inputs: Array(16), outputs: Array(2) };
     this.feedback_pass = {
       shader_setup: feedback_shader,
@@ -52,9 +52,12 @@ export class SurfaceCacheTraceBatch {
       outputs: Array(1),
       b_force_keep_pass: true,
     };
-    this.prepare_pass = cache_mode
-      ? { shader_setup: prepare_shader, inputs: Array(4), outputs: Array(1) }
-      : null;
+    this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_prepare`;
+    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(7), outputs: Array(1) };
+    this.execute_prepare = (graph, frame_data) =>
+      graph
+        .get_physical_pass(frame_data.current_pass)
+        .dispatch(Math.ceil(this.data[1] / 1024), 1, 1);
     this.emissive_pass = {
       shader_setup: {
         pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
@@ -76,20 +79,20 @@ export class SurfaceCacheTraceBatch {
     this.uniform = graph.create_buffer(this.uniform_config);
     graph.add_pass(this.uniform_config.name, RenderPassFlags.GraphLocal, {}, this.upload);
 
-    if (this.cache_mode) {
-      const prepare = this.prepare_pass.inputs;
-      prepare[0] = cache.params;
-      prepare[1] = this.uniform;
-      prepare[2] = cache.cells;
-      prepare[3] = cache.ray_work;
-      this.prepare_pass.outputs[0] = cache.ray_work;
-      graph.add_pass(
-        "surface_cache_prepare",
-        RenderPassFlags.Compute,
-        this.prepare_pass,
-        this.execute
-      );
-    }
+    const prepare = this.prepare_pass.inputs;
+    prepare[0] = cache.params;
+    prepare[1] = this.uniform;
+    prepare[2] = cache.cells;
+    prepare[3] = this.prepare_pass.outputs[0] = cache.ray_work;
+    prepare[4] = frame.depth;
+    prepare[5] = frame.normal;
+    prepare[6] = frame.motion;
+    graph.add_pass(
+      this.prepare_name,
+      RenderPassFlags.Compute,
+      this.prepare_pass,
+      this.execute_prepare
+    );
 
     const trace = this.trace_pass.inputs;
     trace[0] = cache.params;
@@ -103,9 +106,6 @@ export class SurfaceCacheTraceBatch {
     trace[8] = frame.index_buffer;
     trace[9] = cache.entity_index_lookup;
     trace[10] = frame.dense_lights;
-    trace[11] = frame.depth;
-    trace[12] = frame.normal;
-    trace[13] = frame.motion;
     this.trace_pass.outputs[0] = cache.ray_work;
     graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
 
