@@ -170,41 +170,11 @@ export class MeshBLASProcessor extends SimulationLayer {
     // H-PLOC BVH2 Construction Phase Bindings
     this.bvh2_inputs = new Array(8); // [bounds, indices, build_info, codes, parent_idx, index_pairs, entity_flags, entity_index_lookup]
     this.bvh2_outputs = new Array(2); // [bounds, bounds] (reused for efficiency)
-
-    // ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-    // │                          📋 BUILD QUEUE MANAGEMENT SYSTEM                               │
-    // │                                                                                          │
-    // │  Queue system to process only one mesh BVH build per frame, preventing frame rate      │
-    // │  drops from multiple simultaneous builds while maintaining steady progress through      │
-    // │  all dirty meshes.                                                                      │
-    // └─────────────────────────────────────────────────────────────────────────────────────────┘
-    this.build_queue = []; // Queue of pending mesh builds: [{mesh_id, leaf_count, mesh_info_buffer, mesh_selector_buffer}]
   }
 
   // ╔════════════════════════════════════════════════════════════════════════════════════════════╗
   // ║                                🔄 PUBLIC PIPELINE METHODS                                 ║
   // ╚════════════════════════════════════════════════════════════════════════════════════════════╝
-
-  /**
-   * ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-   * │                            🕰️ SIMULATION LAYER UPDATE                                   │
-   * └─────────────────────────────────────────────────────────────────────────────────────────┘
-   *
-   * Called each frame to manage mesh BVH construction queue. This method maintains optimal
-   * frame rates by queuing dirty meshes and processing only one mesh build per frame,
-   * ensuring consistent performance while making steady progress through all builds.
-   *
-   * @param {number} delta_time - Frame delta time (inherited from SimulationLayer)
-   */
-  update(delta_time) {
-    super.update(delta_time);
-    
-    // Queue any newly dirty meshes for processing
-    this.queue_dirty_meshes();
-    
-    // Process one queued build per frame to maintain performance
-    this.process_queued_build();
-  }
 
   /**
    * ┌─────────────────────────────────────────────────────────────────────────────────────────┐
@@ -254,7 +224,6 @@ export class MeshBLASProcessor extends SimulationLayer {
     // │  enabling efficient clustering during BVH construction.                                 │
     // └─────────────────────────────────────────────────────────────────────────────────────────┘
 
-    
     // Setup Morton code generation compute dispatch
     const tlas_gpu_data = BVH.to_gpu_data();
     const blas_gpu_data = MeshBLAS.to_gpu_data();
@@ -484,99 +453,5 @@ export class MeshBLASProcessor extends SimulationLayer {
     );
 
     // BVH2 construction completes the BLAS build.
-  }
-
-  // ╔════════════════════════════════════════════════════════════════════════════════════════════╗
-  // ║                           🔧 PRIVATE PIPELINE ORCHESTRATION METHODS                       ║
-  // ╚════════════════════════════════════════════════════════════════════════════════════════════╝
-
-  /**
-   * ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-   * │                        🏭 DIRTY MESH QUEUE ORCHESTRATOR                                 │
-   * └─────────────────────────────────────────────────────────────────────────────────────────┘
-   *
-   * Queues all meshes marked as dirty and requiring BVH reconstruction for processing.
-   * This method prepares the necessary resources and adds builds to the processing queue
-   * instead of executing them immediately, enabling frame-rate-friendly single-build-per-frame
-   * processing.
-   *
-   * 🔄 QUEUING WORKFLOW:
-   *    Step 1: Dirty Mesh Detection    → Query MeshBLAS system for pending builds
-   *    Step 2: Resource Preparation    → Auto-resize scratch buffers for largest mesh
-   *    Step 3: Buffer Creation         → Create per-mesh parameter buffers
-   *    Step 4: Queue Addition          → Add prepared build to processing queue
-   *    Step 5: State Management        → Clear dirty flags after queuing
-   *
-   * 🚀 PERFORMANCE OPTIMIZATIONS:
-   *    • Deferred Processing: Builds queued for later single-per-frame execution
-   *    • Resource Pre-allocation: Buffers created during queuing phase
-   *    • Queue Management: FIFO processing maintains build order consistency
-   */
-  queue_dirty_meshes() {
-    const dirty_meshes = MeshBLAS.dirty_meshes;
-    if (!dirty_meshes || dirty_meshes.size === 0) return;
-
-    // ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-    // │                           📋 BATCH PROCESSING SETUP                                     │
-    // └─────────────────────────────────────────────────────────────────────────────────────────┘
-
-    // Process each dirty mesh and add to build queue
-    for (const mesh_id of dirty_meshes) {
-      const mesh_meta = MeshBLAS.get_mesh_meta(mesh_id);
-      if (!mesh_meta) continue; // Skip meshes without valid metadata
-
-      const leaf_count = mesh_meta.leaf_count >>> 0;
-      if (!leaf_count || !mesh_meta.node_data) continue; // Skip empty or incomplete BLAS builds
-
-      // ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-      // │                              📋 ADD BUILD TO QUEUE                                      │
-      // └─────────────────────────────────────────────────────────────────────────────────────────┘
-
-      // Add prepared build to processing queue for frame-rate-friendly execution
-      this.build_queue.push({
-        mesh_id: mesh_id,
-        leaf_count: leaf_count,
-        mesh_meta: mesh_meta
-      });
-    }
-
-    // ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-    // │                          🏁 QUEUING COMPLETION & STATE CLEANUP                          │
-    // └─────────────────────────────────────────────────────────────────────────────────────────┘
-
-    // Clear dirty mesh flags after successful queuing (builds will be processed later)
-    dirty_meshes.clear();
-  }
-
-  /**
-   * ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-   * │                           🔄 SINGLE BUILD PROCESSOR                                      │
-   * └─────────────────────────────────────────────────────────────────────────────────────────┘
-   *
-   * Processes one queued mesh BVH build per frame to maintain optimal performance.
-   * This method executes the complete 5-phase pipeline for a single mesh, including
-   * leaf bounds generation, Morton code computation, OneSweep sorting, H-PLOC BVH2
-   * construction.
-   *
-   * 🎯 FRAME-RATE OPTIMIZATION:
-   *    • Single Build Processing: Only one mesh build executed per frame
-   *    • FIFO Queue Management: Maintains consistent build order
-   *    • Resource Cleanup: Automatic buffer cleanup after build completion
-   *    • Progressive Processing: Steady advancement through all queued builds
-   */
-  process_queued_build() {
-    // Return early if no builds are queued
-    if (this.build_queue.length === 0) return;
-
-    // ┌─────────────────────────────────────────────────────────────────────────────────────────┐
-    // │                           📋 DEQUEUE NEXT BUILD                                         │
-    // └─────────────────────────────────────────────────────────────────────────────────────────┘
-
-    // Get the next build from queue (FIFO order)
-    const build_item = this.build_queue.shift();
-    const { mesh_id, mesh_meta } = build_item;
-    const blas_data = MeshBLAS.to_gpu_data();
-    const byte_offset = mesh_meta.bvh2_base_node_index * 8 * 4;
-    blas_data.bvh2_nodes_buffer.write(mesh_meta.node_data, byte_offset);
   }
 }

@@ -61,6 +61,23 @@ struct RTGIRayWork {
     b: vec4<u32>,
 };
 
+// Same 32-byte stride as RTGIRayWork. Scalar fields keep sorted queue writes
+// independent of receiver writes, even when they belong to different workgroups.
+struct RTGITraceWork {
+    a: vec4<u32>,
+    direction_or_level: u32,
+    light_scale: u32,
+    trace_index: u32,
+    sequence: u32,
+};
+
+// Include half a binary16 spacing for motion.z and four binary32 epsilons for world coordinates.
+fn rtgi_origin(position: vec3<f32>, normal: vec3<f32>, correction: f32) -> vec3<f32> {
+    let bias = RTGI_RAY_BIAS + abs(correction) * (1.0 / 2048.0);
+    let rounding_margin = dot(abs(position), abs(normal)) * (4.0 / 8388608.0);
+    return position + normal * max(bias, rounding_margin);
+}
+
 fn surface_cache_is_live(lease: u32, params: SurfaceCacheParams) -> bool {
     return lease != 0u && ((params.frame - lease) & SURFACE_CACHE_FRAME_MASK) <= params.lifetime;
 }

@@ -1,0 +1,103 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import { SimulationLayer } from "../../engine/src/core/simulation_layer.js";
+import { FrameQueueAllocator, RandomAccessAllocator } from "../../engine/src/memory/allocator.js";
+import { StreamProvider, StreamUpdateStatus } from "../../engine/src/streaming/stream_provider.js";
+
+// Isolate the real scheduling code from Vite worker imports and WebGPU.
+function load_module(path, names, globals) {
+  const source = readFileSync(new URL(`../../engine/src/${path}`, import.meta.url), "utf8");
+  return runInNewContext(
+    source.replace(/^import .*;$/gm, "").replace(/^export /gm, "") + `\n({${names}})`,
+    globals
+  );
+}
+
+class JobWorker {
+  postMessage(message) {
+    this.message = message;
+  }
+}
+const { JobSystem, JobStatus } = load_module("utility/job_system.js", "JobSystem,JobStatus", {
+  SimulationLayer,
+  FrameQueueAllocator,
+  RandomAccessAllocator,
+  JobWorker,
+});
+const { TextureStreamingProvider } = load_module(
+  "streaming/providers/texture_streaming_provider.js",
+  "TextureStreamingProvider",
+  { StreamProvider, StreamUpdateStatus, JobStatus }
+);
+
+test("a free worker takes the next queued decode without another simulation update", () => {
+  const jobs = new JobSystem();
+  jobs.init();
+  const first = jobs.submit("load_texture_bitmaps");
+  const second = jobs.submit("load_texture_bitmaps");
+  jobs.update(0);
+  const worker = jobs.workers.get(0).worker;
+  worker.onmessage({ data: { kind: "progress", job_id: first.job_id } });
+  assert.equal(second.status, JobStatus.PENDING);
+  worker.onmessage({ data: { kind: "complete", job_id: first.job_id } });
+  assert.equal(first.status, JobStatus.COMPLETED);
+  assert.equal(worker.message.job_id, second.job_id);
+  assert.equal(second.status, JobStatus.RUNNING);
+});
+
+function drain(options, compressed, count = 64) {
+  const provider = new TextureStreamingProvider(options);
+  const chain = Array.from({ length: 11 }, (_, level) => {
+    const width = 1024 >> level;
+    const blocks = Math.ceil(width / 4);
+    return {
+      width,
+      height: width,
+      data: true,
+      bytes_per_row: compressed ? blocks * 16 : width * 4,
+      rows_per_image: compressed ? blocks : width,
+    };
+  });
+  provider.submit_load_request = () => ({
+    status: JobStatus.COMPLETED,
+    result: { width: 1024, height: 1024, mip_levels: chain.length, mip_chains: [chain] },
+  });
+  const requests = Array.from({ length: count }, () => {
+    let next = 0;
+    const target = {
+      config: { paths: ["test.ktx2"] },
+      _upload_texture_data(layer, mip) {
+        assert.equal(layer, 0);
+        assert.equal(mip, next++);
+      },
+    };
+    const state = provider.begin_stream({ target, options: { reload_only: true } });
+    return { target, state };
+  });
+  let frames = 0;
+  while (requests.length) {
+    assert.ok(++frames <= count * chain.length);
+    const context = { frame: provider.begin_frame() };
+    for (let i = requests.length - 1; i >= 0; i--) {
+      const request = requests[i];
+      if (provider.update_stream(request, context).status === StreamUpdateStatus.COMPLETE) {
+        assert.equal(request.state.next_layer, 1);
+        requests.splice(i, 1);
+      }
+    }
+  }
+  return frames;
+}
+
+test("full 1K mip chains share the frame budget at physical upload cost", () => {
+  assert.equal(drain({}, true), 11);
+  assert.equal(drain({}, false), 22);
+});
+
+test("explicit upload and pixel limits still apply and oversized mips make progress", () => {
+  assert.equal(drain({ uploads_per_frame: 8 }, true), 88);
+  assert.equal(drain({ pixels_per_frame: 4 * 1024 * 1024 }, true), 22);
+  assert.equal(drain({ pixels_per_frame: 1 }, true, 1), 11);
+});

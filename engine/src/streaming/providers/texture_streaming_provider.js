@@ -11,8 +11,10 @@ import { deserialize_json, serialize_json } from "../streaming_io.js";
 export const texture_stream_provider_type = "texture";
 
 const texture_stream_format_version = 1;
-const default_uploads_per_frame = 8;
-const default_pixels_per_frame = 4 * 1024 * 1024;
+// Allow several complete mip chains, including cheap tail levels, per frame.
+const default_uploads_per_frame = 64;
+// Preserve the old 4 MP RGBA8 bandwidth while charging BC7 at its physical size.
+const default_bytes_per_frame = 16 * 1024 * 1024;
 const texture_stream_requests = new WeakMap();
 
 const TextureLoadPhase = Object.freeze({
@@ -236,7 +238,8 @@ export class TextureStreamingProvider extends StreamProvider {
   constructor(options = {}) {
     super(options);
     this.uploads_per_frame = options.uploads_per_frame ?? default_uploads_per_frame;
-    this.pixels_per_frame = options.pixels_per_frame ?? default_pixels_per_frame;
+    this.pixels_per_frame = options.pixels_per_frame ?? null;
+    this.frame_budget = { uploads_remaining: 0, bytes_remaining: 0 };
   }
 
   begin_stream(request) {
@@ -259,11 +262,19 @@ export class TextureStreamingProvider extends StreamProvider {
   }
 
   begin_frame() {
-    return {
-      uploads_remaining: this.uploads_per_frame,
-      pixels_remaining: this.pixels_per_frame,
-      initial_upload_count: this.uploads_per_frame,
-    };
+    const budget = this.frame_budget;
+    budget.uploads_remaining = this.uploads_per_frame;
+    budget.bytes_remaining =
+      this.pixels_per_frame == null ? default_bytes_per_frame : this.pixels_per_frame * 4;
+    return budget;
+  }
+
+  // Explicit pixel budgets count logical texels regardless of compression.
+  upload_cost(mip) {
+    if (this.pixels_per_frame == null && mip.data) {
+      return mip.bytes_per_row * mip.rows_per_image;
+    }
+    return 4 * Math.max(1, mip.width * mip.height);
   }
 
   update_stream(request, context) {
@@ -279,6 +290,14 @@ export class TextureStreamingProvider extends StreamProvider {
         return StreamUpdateStatus.CANCEL;
       }
       if (state.handle?.status !== JobStatus.COMPLETED) {
+        return StreamUpdateStatus.PENDING;
+      }
+
+      if (
+        budget.uploads_remaining <= 0 ||
+        (budget.uploads_remaining < this.uploads_per_frame &&
+          this.upload_cost(state.handle.result.mip_chains[0][0]) > budget.bytes_remaining)
+      ) {
         return StreamUpdateStatus.PENDING;
       }
 
@@ -299,12 +318,9 @@ export class TextureStreamingProvider extends StreamProvider {
     ) {
       const mip_chain = state.texture_data.mip_chains[state.next_layer];
       const mip_data = mip_chain[state.next_mip];
-      const pixel_cost = Math.max(1, mip_data.width * mip_data.height);
+      const byte_cost = this.upload_cost(mip_data);
 
-      if (
-        budget.uploads_remaining < budget.initial_upload_count &&
-        pixel_cost > budget.pixels_remaining
-      ) {
+      if (budget.uploads_remaining < this.uploads_per_frame && byte_cost > budget.bytes_remaining) {
         break;
       }
 
@@ -320,7 +336,7 @@ export class TextureStreamingProvider extends StreamProvider {
       }
 
       budget.uploads_remaining--;
-      budget.pixels_remaining = Math.max(0, budget.pixels_remaining - pixel_cost);
+      budget.bytes_remaining = Math.max(0, budget.bytes_remaining - byte_cost);
 
       state.next_mip++;
       if (state.next_mip >= mip_chain.length) {

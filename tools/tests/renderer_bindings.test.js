@@ -147,7 +147,17 @@ test("RTGI read and feedback views agree on the persistent cell layout", () => {
   assert.equal(read_cell.size, 64);
   assert.equal(write_cell.size, read_cell.size);
   assert.deepEqual(layout(write_cell), layout(read_cell));
-  assert.equal(reflect.structs.find(({ name }) => name === "RTGIRayWork").size, 32);
+  const work = reflect.structs.find(({ name }) => name === "RTGIRayWork");
+  const trace = reflect.structs.find(({ name }) => name === "RTGITraceWork");
+  assert.equal(work.size, 32);
+  assert.equal(trace.size, work.size);
+  assert.deepEqual(layout(trace), [
+    ["a", 0, 16],
+    ["direction_or_level", 16, 4],
+    ["light_scale", 20, 4],
+    ["trace_index", 24, 4],
+    ["sequence", 28, 4],
+  ]);
 });
 
 test("RTGI publication releases claims without changing inherited leases or payloads", () => {

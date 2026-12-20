@@ -107,13 +107,15 @@ Search each grid separately. The 27 cells always contain a sphere of one cell wi
 
 Within four triangle radii, sample four equal-area subtriangles and select one point proportional to its guided weight. Trace only its visibility and use the mean of all four weights, including zeroes. This reduces near-field noise without increasing the shadow-ray count. These are candidates for one proposal, so they do not multiply `N`.
 
-Both modes use two work records per lane. The second record's `b` holds the oct-encoded ray direction, analytic light scale, reserved word and sampling sequence. Preparation replaces these with packed unorm16 barycentrics, the same scale, summed emitter weight and primary emission weight. Keep the primary hit's barycentrics full precision for cache geometry.
+Both modes use two work records per lane. The second record's `b` holds the oct-encoded ray direction, analytic light scale, trace queue index and sampling sequence. Preparation replaces these with packed unorm16 barycentrics, the same scale, summed emitter weight and primary emission weight. Keep the primary hit's barycentrics full precision for cache geometry.
 
 Test visibility separately for each area sample. Resample one visible point proportional to its contribution and multiply its textured `albedo * emission` by the summed weights. Write guided diffuse to the unused checkerboard neighbor, average it (including misses) in one extra C0 slot per probe (1 MiB), and add it after directional integration. Unpaired edge pixels use hemisphere sampling alone.
 
 Deferred TAA reads the previous jittered lighting input. Stationary views pair opposite jitter phases when their depth ranges overlap. Moving silhouettes use foreground motion, validate reprojected depth and normals, and favor current coverage over FXAA, sharpening and stale history at high-contrast HDR edges.
 
-1. **`rtgi_pixels_*_trace` (`rtgi_trace.wgsl`, `cache_mode = 0`):**
+Both prepare passes count-sort 1,024 samples at a time into 64 octahedral bins, followed by inactive lanes. Complete 32-row pixel bands are transposed for spatial locality; partial bands and cache slots stay linear before sorting. Only traversal order changes. The queue aliases word 6 in the second record, so `RTGITraceWork` uses scalar fields there: different workgroups can write the receiver and its queue word. Never overwrite the whole second record during preparation or tracing. All downstream passes use original sample order.
+
+1. **`rtgi_pixels_*_prepare` (`surface_cache_prepare.wgsl`) and `rtgi_pixels_*_trace` (`rtgi_trace.wgsl`, `cache_mode = 0`):**
    - Reconstructs identical `normal`, `lod`, `ds0`, and `stable_pos` as `src_init_c0`.
     - Generates a **progressive world-space ray direction** (`src_world_ray_index` + `src_r2` + `src_decode_sphere`): project `stable_pos` onto its dominant tri-planar axis quantized to `ds0 / 32`. Keep Morton order within each 32×32 block and hash the block, layer and axis for its phase. `SRC_FRAME_STRIDE` advances the fixed-point R2 sequence by approximately one R2 step per two-frame revisit. Map uniformly onto the sphere and flip into the outward geometric hemisphere. Trace and deposit must use the same frame index.
    - Traces `trace_ray_closest` through TLAS/BLAS from the corrected raster sample, **not** `stable_pos`, which can cross an edge. The normal offset covers the half-float residual's rounding error plus `RTGI_RAY_BIAS`, with a world-coordinate precision floor shared by primary, cache and shadow rays.
@@ -135,7 +137,7 @@ Immediately after the pixel batches, `SurfaceRadianceCache.add_passes` runs one 
 
 - Updates `1/4` of the 262,144 cells per frame (`UPDATE_SLICES = 4`, interleaved by `params.frame % 4`).
 - **6 passes:**
-   1. `surface_cache_prepare` (`surface_cache_prepare.wgsl`): stages live cells (`age <= 48` frames) from the current slice into `ray_work`, stripping the allocation lock before passing the lease to tracing.
+   1. `surface_cache_prepare` (`surface_cache_prepare.wgsl`): stages live cells (`age <= 48` frames) from the current slice into `ray_work`, masking the allocation lock before checking liveness and sorting rays.
   2. `surface_cache_update_trace` (`rtgi_trace.wgsl`, `cache_mode = 1`): traces 1 cosine-weighted hemisphere ray from a per-cell R2 sequence + 1 normal-biased shadow ray per live cell. A scrambled bit-reversed visit index covers each sixteenth of the uniform light distribution once per aligned 16-visit block, independently of the R2 direction.
    3. `surface_cache_update_emissive_prepare` samples one visible-emitter proposal with cosine-hemisphere MIS.
    4. `surface_cache_update_shade` (`rtgi_shade.wgsl`, `cache_mode = 1`): shades the hit using direct light + `surface_cache_lookup` and adds the guided contribution to the source estimate, including on primary misses. Never writes to `diffuse_output`.
@@ -209,7 +211,7 @@ G-Buffer (Depth, Normal, Motion)
    │         Allocates sparse 4-level LOD probe hashmaps + indirect dispatch counters
    │
     ├─► [2] Bin emitters, then pixel batches (262k pairs/batch, half-rate, cache_mode=0):
-   │         rtgi_trace (progressive world-space Morton-R2 dir + BVH + normal-biased 1-light shadow)
+   │         rtgi_pixels_*_prepare (Morton-R2 direction + sort) ─► rtgi_trace (BVH + shadow)
    │         rtgi_pixels_*_emissive_prepare (candidate MIS + visibility)
    │           └─► rtgi_shade (direct + surface_cache_lookup ─► temp frame.output = (rgb, hit_dist))
    │                 └─► surface_cache_feedback (allocates/refreshes hit cells in 262k cache)
@@ -248,7 +250,7 @@ G-Buffer (Depth, Normal, Motion)
 4. **Hashmap overflow safety:** When `probe_count >= max_probes`, `hashmaps[slot].probe_index` must stay `0u` and indirect dispatch counters must not advance. All consumers clamp `min(counter.probe_count, src_max_probes(level))` and require `entry.probe_index != 0u`.
 
 ### 5.3 Spatial, Angular & Radiometric Contracts
-1. **Cross-pass determinism:** `src_init_c0`, `rtgi_trace` (`cache_mode == 0`), and `src_deposit` must compute identical `src_receiver`, corrected world position, `src_select_lod`, `src_unjittered_position`, and `src_world_ray_dir`.
+1. **Cross-pass determinism:** `src_init_c0`, `surface_cache_prepare` (`cache_mode == 0`), and `src_deposit` must compute identical `src_receiver`, corrected world position, `src_select_lod`, `src_unjittered_position`, and `src_world_ray_dir`.
 2. **Unjittered NDC sign contract:** `src_unjittered_position` assumes right-handed perspective projection (`P[2][3] == -1`) matching `apply_projection_jitter` in `engine/src/core/shared_data.js` (`jitter_ndc = -vec2(P[2][0], P[2][1])`).
 3. **Morton ordering & in-place 4:1 collapse:** `src_dir_index`, `src_c0_oct_uv`, `src_merge.wgsl`, and `src_merge_c0.wgsl` depend on 2D Morton bin ordering so `[4k..4k+3]` at level $L+1$ map to bin `k` at level $L$ and can be collapsed in-place behind the read cursor.
 4. **Sky miss distance:** Primary ray misses must record `MAX_HIT_DISTANCE` (`65504.0`) so sky radiance passes through $C_0..C_2$ into $C_3$ across all LODs `0..15` ($t_2(\text{LOD } 15) = 62,914.56 < 65,504.0$).

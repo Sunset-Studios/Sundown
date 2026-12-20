@@ -86,9 +86,7 @@ class WorkerJobHandle {
     this.error = error;
     this.result = null;
     this.status =
-      error?.message === job_cancelled_error_string
-        ? JobStatus.CANCELLED
-        : JobStatus.FAILED;
+      error?.message === job_cancelled_error_string ? JobStatus.CANCELLED : JobStatus.FAILED;
     this._reject(error);
   }
 
@@ -267,6 +265,7 @@ export class JobSystem extends SimulationLayer {
     }
   }
 
+  // Refill workers on terminal messages instead of idling until the next frame.
   #handle_worker_message(slot, message) {
     if (!message?.kind) {
       return;
@@ -277,7 +276,7 @@ export class JobSystem extends SimulationLayer {
     switch (message.kind) {
       case progress_message_kind_string:
         handle?.emit_progress(message.progress);
-        break;
+        return;
       case complete_message_kind_string:
         this.#handle_worker_success(slot, message.payload);
         break;
@@ -287,7 +286,10 @@ export class JobSystem extends SimulationLayer {
       case cancelled_message_kind_string:
         this.#handle_worker_fail(slot, new Error(job_cancelled_error_string));
         break;
+      default:
+        return;
     }
+    this.#schedule();
   }
 
   #handle_worker_success(slot, payload) {
