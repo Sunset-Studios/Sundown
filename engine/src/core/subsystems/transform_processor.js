@@ -96,6 +96,7 @@ export class TransformProcessor extends SimulationLayer {
 
   _update_internal() {
     this.#update_interactive_transforms();
+    EntityManager.flush_gpu_buffers();
     this.#queue_gpu_transform_tasks();
   }
 
@@ -156,6 +157,7 @@ export class TransformProcessor extends SimulationLayer {
     }
   }
 
+  /** Capture layer counts and buffer references only after the current hierarchy is uploaded. */
   #queue_gpu_transform_tasks() {
     const entity_index_map_buffer = FragmentGpuBuffer.entity_index_map_buffer;
     const positions = EntityManager.get_fragment_gpu_buffer(

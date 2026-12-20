@@ -42,6 +42,37 @@ export class GLTFSceneLoader {
   // ───────────────────────────────────────────────────────────────────────────
   static #mesh_cache = new Map();
 
+  /** Keep only local TRS, parent indices and cached meshes, never source buffers or live entities. */
+  static #hierarchies = new Map();
+  static #cached_node_count = 0;
+  static #node_budget = 65536;
+
+  static #cache_hierarchy(key, nodes) {
+    if (!nodes.length || nodes.length > this.#node_budget || this.#hierarchies.has(key)) return;
+
+    while (this.#cached_node_count + nodes.length > this.#node_budget) {
+      const oldest = this.#hierarchies.keys().next().value;
+      this.#cached_node_count -= this.#hierarchies.get(oldest).length;
+      this.#hierarchies.delete(oldest);
+    }
+    this.#hierarchies.set(key, nodes);
+    this.#cached_node_count += nodes.length;
+  }
+
+  static #spawn_hierarchy(root, nodes) {
+    const entities = [root];
+    for (let i = 0; i < nodes.length; i++) {
+      const { parent_index, position, rotation, scale, mesh } = nodes[i];
+      const parent = entities[parent_index];
+      entities.push(
+        mesh
+          ? spawn_mesh_entity(position, rotation, scale, mesh, 0, parent, [], true, 0)
+          : spawn_transform_entity(position, rotation, scale, parent, 0)
+      );
+    }
+    return entities;
+  }
+
   /**
    * Gets or creates a mesh for a given GLTF node.
    * Uses caching to ensure unique meshes are only created once.
@@ -176,6 +207,17 @@ export class GLTFSceneLoader {
     this.#root_loads.set(root_entity, load_token);
     EntityManager.on_delete(this.#release_root);
 
+    const hierarchy_key = JSON.stringify([gltf_path, scene_index, mesh_variant]);
+    const cached = this.#hierarchies.get(hierarchy_key);
+    if (cached) {
+      queueMicrotask(() => {
+        if (this.#root_loads.get(root_entity) !== load_token) return;
+        const entities = this.#spawn_hierarchy(root_entity, cached);
+        callback?.(root_entity, entities);
+      });
+      return root_entity;
+    }
+
     const loader = new glTFLoader();
     loader.load(gltf_path, (gltf_obj) => {
       if (this.#root_loads.get(root_entity) !== load_token) return;
@@ -191,7 +233,7 @@ export class GLTFSceneLoader {
         }
       }
 
-      const entities = [root_entity];
+      const nodes = [];
       const scene_meshes = new Set();
 
       const scene_to_use =
@@ -199,43 +241,23 @@ export class GLTFSceneLoader {
       const scene = scene_to_use !== null ? gltf_obj.scenes[scene_to_use] : null;
       const root_nodes = scene ? scene.nodes : gltf_obj.nodes;
 
-      const spawn_node_hierarchy = (node, parent) => {
-        const local_transform = this.get_node_local_transform(node);
+      const collect_node = (node, parent_index) => {
+        const local = this.get_node_local_transform(node);
         const mesh = this.get_mesh_for_node(gltf_path, gltf_obj, node, mesh_variant);
-        if (mesh) {
-          scene_meshes.add(mesh);
-        }
+        if (mesh) scene_meshes.add(mesh);
 
-        const entity = mesh
-          ? spawn_mesh_entity(
-            local_transform.position,
-            local_transform.rotation,
-            local_transform.scale,
-            mesh,
-            0,
-            parent,
-            [],
-            true,
-            0
-          )
-          : spawn_transform_entity(
-            local_transform.position,
-            local_transform.rotation,
-            local_transform.scale,
-            parent,
-            0
-          );
-
-        entities.push(entity);
-
+        local.parent_index = parent_index;
+        local.mesh = mesh;
+        const index = nodes.push(local);
         for (const child of node.children ?? []) {
-          spawn_node_hierarchy(child, entity);
+          collect_node(child, index);
         }
       };
 
       for (const node of root_nodes) {
-        spawn_node_hierarchy(node, root_entity);
+        collect_node(node, 0);
       }
+      const entities = this.#spawn_hierarchy(root_entity, nodes);
 
       void Promise.all(
         Array.from(scene_meshes, (mesh) => mesh.pending_gltf_build_promise).filter(Boolean)
@@ -244,6 +266,7 @@ export class GLTFSceneLoader {
           Mesh.finalize_prepared_gltf_mesh(mesh, gltf_obj);
         }
 
+        this.#cache_hierarchy(hierarchy_key, nodes);
         if (callback && this.#root_loads.get(root_entity) === load_token) {
           callback(root_entity, entities);
         }

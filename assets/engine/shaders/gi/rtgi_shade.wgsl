@@ -24,6 +24,9 @@
 
 #include "gi/surface_cache_lookup.wgsl"
 
+// Match DDGI's uniform-sky response (E) while keeping RTGI integration in E / PI.
+const RTGI_SKYLIGHT_GAIN: f32 = PI;
+
 fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, light_weight: f32) -> RTGIRayWork {
     let entity = work.a.x;
     let transform = compact_transforms[entity];
@@ -124,7 +127,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sun = safe_normalize(-view_buffer[u32(scene_lighting_data.view_index)].view_direction.xyz);
             radiance = evaluate_sky(direction, sun, scene_lighting_data);
         }
-        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), 0u);
+        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance * RTGI_SKYLIGHT_GAIN)), 0u);
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
     } else if traced.a.x != RTGI_INACTIVE {

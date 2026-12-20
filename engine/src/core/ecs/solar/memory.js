@@ -652,12 +652,9 @@ export class FragmentGpuBuffer {
         entity_flags_buffer_name, // name
         FragmentGpuBuffer.initial_max_rows, // max rows
         4, // 4 bytes per row (Uint32 flags)
-        true, // CPU-readback
+        false, // cpu_readback
         dispatch, // dispatch events?
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-        null, // fragment_class_ref
-        null, // config_key_within_fragment
-        (chunk) => chunk.flags_meta // sync_target_accessor for entity_flags
+        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
       );
     }
   }
@@ -666,6 +663,9 @@ export class FragmentGpuBuffer {
    * Flush all fragment SSBOs.
    * - Upload dirty chunks into stable chunk-sized regions keyed by row field.
    * - Only fall back to a full flush when buffers are recreated/resized.
+   * - Keep CPU ownership of entity flags so old readbacks cannot overwrite recycled rows.
+   * - Consume dirty state synchronously so a late GPU completion cannot discard
+   *   newer writes and the render-time flush only uploads changes since simulation.
    */
   static flush_gpu_buffers(allocator) {
     // if nothing dirty and no buffer requested a full-chunk repack, bail
@@ -685,6 +685,10 @@ export class FragmentGpuBuffer {
       const chunk = chunks_to_upload[i];
       this._upload_chunk_index_map(allocator, chunk);
       this._upload_chunk_buffers(chunk, force_full_flush);
+      if (chunk.dirty) {
+        chunk.clear_entity_dirty_flags();
+        chunk.clear_dirty();
+      }
     }
 
     FragmentGpuBuffer.need_full_flush = false;
@@ -782,7 +786,7 @@ export class FragmentGpuBuffer {
   static async sync_all_buffers() {
     for (let i = 0; i < this.all_buffers.length; i++) {
       const buffer = this.all_buffers[i];
-      BufferSync.request_readback(buffer);
+      if (buffer.cpu_readback) BufferSync.request_readback(buffer);
     }
   }
 

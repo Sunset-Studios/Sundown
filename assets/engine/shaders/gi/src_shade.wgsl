@@ -27,24 +27,24 @@ var<workgroup> tile_surface: array<vec4<f32>, 64>;
 var<workgroup> tile_normal: array<vec3<f32>, 64>;
 var<workgroup> edge_owner: array<atomic<u32>, 4>;
 
-// A noisy ray is not evidence of disocclusion on a stationary, validated surface.
+// Keep the full history budget during motion only with good support and agreement.
 fn src_history_count(previous: f32, speed: f32, coverage: f32, difference: f32) -> f32 {
     let disagreement = smoothstep(0.45, 0.95, difference);
-    let agreement = 1.0 - smoothstep(0.22, 0.45, difference);
-    let motion_penalty = speed * (1.0 - 0.85 * agreement * coverage);
+    let agreement = 1.0 - smoothstep(0.3, 0.6, difference);
+    let motion_penalty = speed * (1.0 - agreement * coverage);
     let budget = mix(7.0, 3.0, motion_penalty) * (1.0 - disagreement * speed);
     return 1.0 + min(previous, budget) * coverage;
 }
 
-// Near the entering viewport edge, cap retention over the distance a surface
-// can travel while history catches up, including the extra mature-history
-// damping. This does not seed offscreen history or relax surface validation.
+// Cap history by the seven frames needed to mature after viewport entry.
+// Multiplying the count every frame compounds the fade during long pans.
 fn src_viewport_history_count(count: f32, uv: vec2<f32>, size: vec2<u32>, motion_pixels: vec2<f32>) -> f32 {
     let motion_axis = abs(motion_pixels);
     let entry_distance = select(vec2<f32>(1.0) - uv, uv, motion_pixels < vec2<f32>(0.0)) * vec2<f32>(size);
-    let entered = smoothstep(vec2<f32>(0.0), max(vec2<f32>(1.0), 18.0 * motion_axis), entry_distance);
+    let entered = smoothstep(vec2<f32>(0.0), max(vec2<f32>(1.0), 7.0 * motion_axis), entry_distance);
     let edge_confidence = mix(vec2<f32>(1.0), entered, smoothstep(vec2<f32>(0.25), vec2<f32>(1.0), motion_axis));
-    return mix(1.0, count, min(edge_confidence.x, edge_confidence.y));
+    let confidence = min(edge_confidence.x, edge_confidence.y);
+    return min(count, 1.0 + 7.0 * confidence);
 }
 
 // Mature history uses [7,8] for a signed trend. Decode before bilinear blending.
@@ -63,13 +63,12 @@ fn src_accumulate(history: vec3<f32>, current: vec3<f32>, count: f32, speed: f32
     let negative = min(delta.x, min(delta.y, delta.z));
     let change = select(-1.0, 1.0, positive >= -negative) * min(1.0, ratio * 6.0);
     let agreement = smoothstep(0.45, 0.75, trend * change);
-    let stationary = 1.0 - speed;
-    let trust = smoothstep(4.0, 7.0, count) * stationary * smoothstep(0.0, 0.2, length(current) / signal);
+    let trust = smoothstep(4.0, 7.0, count) * smoothstep(0.0, 0.2, length(current) / signal);
     let gain = mix(1.0, inverseSqrt(1.0 + excess * excess), trust);
-    let settled = smoothstep(5.0, 7.0, count) * (1.0 - smoothstep(0.12, 0.32, ratio));
-    let damping = 1.0 - 0.8 * settled * (1.0 - smoothstep(0.08, 0.45, trend * change));
+    let settled = smoothstep(5.0, 7.0, count) * (1.0 - smoothstep(0.16, 0.4, ratio));
+    let damping = 1.0 - mix(0.85, 0.7, speed) * settled * (1.0 - smoothstep(0.08, 0.45, trend * change));
     let response = mix(damping * gain / count, 0.25, agreement * trust * (1.0 - smoothstep(1.0, 2.0, ratio)));
-    let next_trend = mix(trend, change, 0.3) * stationary;
+    let next_trend = mix(trend, change, 0.3);
     let retained = mix(count, min(4.0, count), smoothstep(1.0, 1.5, ratio) * trust);
     let confidence = select(min(retained, 6.99), 7.5 + 0.5 * next_trend, retained >= 7.0);
     return vec4<f32>(mix(history, current, response), confidence);
@@ -144,8 +143,8 @@ fn src_stabilize(
         }
         let history = textureLoad(history_texture, coord, 0);
         let w = select(0.0, tap_weight, history.w > 0.0);
-        trend                   += src_history_trend(history.w) * w;
-        sum                   += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
+        trend                           += src_history_trend(history.w) * w;
+        sum                           += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
         weight = weight + w;
     }
     if weight < 0.24 {
@@ -272,8 +271,8 @@ fn src_recover_receiver(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, 
         }
         let offset = vec2<f32>(coord - pixel);
         let weight = 1.0 / (1.0 + dot(offset, offset));
-        sum           += surface_cache_decode(packed) * weight;
-        total           += weight;
+        sum = sum + surface_cache_decode(packed) * weight;
+        total = total + weight;
     }
     return vec4<f32>(sum / max(total, 1e-6), total);
 }
@@ -396,7 +395,7 @@ fn src_repair(lane: u32, center: vec4<f32>) -> vec4<f32> {
         if gap > tolerance || dot(delta.xyz, delta.xyz) > 64.0 * tolerance * tolerance {
             continue;
         }
-        sum                     += other.rgb;
+        sum = sum + other.rgb;
         hi = max(hi, other.rgb);
         count++;
     }
