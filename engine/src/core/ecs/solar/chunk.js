@@ -239,11 +239,14 @@ export class Chunk {
   }
 
   /**
-   * Clears all dirty flags for all chunks.
+   * Retire GPU transient bits locally. Only the CPU transform processor may
+   * consume an interactive edit, which can arrive after its simulation update.
    */
   clear_entity_dirty_flags() {
     for (let i = 0; i < this.flags_meta.length; i++) {
-      this.flags_meta[i] &= ~EntityFlags.DIRTY;
+      const flags = this.flags_meta[i];
+      const transform_mask = flags & EntityFlags.INTERACTIVE ? 0 : EntityFlags.TRANSFORM_DIRTY;
+      this.flags_meta[i] = flags & ~(EntityFlags.DIRTY | EntityFlags.MOVED | transform_mask);
     }
   }
 

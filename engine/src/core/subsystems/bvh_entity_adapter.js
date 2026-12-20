@@ -22,7 +22,13 @@ export class BVHEntityAdapter extends SimulationLayer {
    */
   init() {
     this.tlas_processor = new BVHProcessor();
-    Renderer.get().on_post_render(this.on_post_render.bind(this));
+    this.on_post_render = this.on_post_render.bind(this);
+    Renderer.get().on_post_render(this.on_post_render);
+  }
+
+  cleanup() {
+    Renderer.get().remove_post_render(this.on_post_render);
+    super.cleanup();
   }
 
   update(delta_time) {

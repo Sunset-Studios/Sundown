@@ -814,9 +814,19 @@ test("RTGI keeps stationary history through a noisy sample but rejects unreliabl
         result[16] = f32(src_stale_highlight(neon, dark, 1.0, false, -0.51));
         result[17] = f32(src_stale_highlight(dark, neon, 0.25, true, 0.0));
         result[18] = f32(src_stale_highlight(base, base * 0.5, 0.0, false, 0.0));
+        let moving_count = src_history_count(8.0, 1.0, 1.0, 0.28);
+        result[19] = moving_count;
+        var moving = vec4<f32>(base, 7.5);
+        for (var i = 0u; i < 8u; i++) {
+            moving = src_accumulate(moving.rgb, vec3<f32>(0.375), moving_count, 1.0, src_history_trend(moving.w));
+            if i == 0u {
+                result[20] = moving.x;
+            }
+        }
+        result[21] = moving.x;
     }
   `;
-  const result = new Float32Array(19);
+  const result = new Float32Array(22);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_history", 1, {
     0: { 0: result },
   });
@@ -829,7 +839,10 @@ test("RTGI keeps stationary history through a noisy sample but rejects unreliabl
   assert.ok(result[9] > 0.33 && result[9] <= 0.375, `eight-frame response: ${result[9]}`);
   assert.ok(result[10] > 0.25 && result[10] < 1);
   assert.deepEqual([...result.subarray(11, 13)], [100, 100]);
-  assert.deepEqual([...result.subarray(13)], [1, 1, 0, 1, 0, 0]);
+  assert.deepEqual([...result.subarray(13, 19)], [1, 1, 0, 1, 0, 0]);
+  assert.equal(result[19], 8);
+  assert.ok(result[20] > 0.25 && result[20] < 0.26, `moving spike: ${result[20]}`);
+  assert.ok(result[21] > 0.33 && result[21] <= 0.375, `moving response: ${result[21]}`);
 });
 
 test("RTGI limits isolated neon hits without desaturating them or clipping supported light", () => {
@@ -866,9 +879,9 @@ test("RTGI fades viewport entry history without changing static or interior rete
     @group(0) @binding(0) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check_viewport_history() {
         let size = vec2<u32>(1024u, 512u);
-        let half_left = vec2<f32>(36.0 / 1024.0, 0.5);
+        let half_left = vec2<f32>(14.0 / 1024.0, 0.5);
         let half_right = vec2<f32>(1.0 - half_left.x, 0.5);
-        let half_top = vec2<f32>(0.5, 36.0 / 512.0);
+        let half_top = vec2<f32>(0.5, 14.0 / 512.0);
         let half_bottom = vec2<f32>(0.5, 1.0 - half_top.y);
         result[0] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(-4.0, 0.0));
         result[1] = src_viewport_history_count(7.0, half_left, size, vec2<f32>(-4.0, 0.0));
@@ -881,13 +894,14 @@ test("RTGI fades viewport entry history without changing static or interior rete
         result[8] = src_viewport_history_count(7.0, vec2<f32>(0.5), size, vec2<f32>(4.0, 4.0));
         result[9] = src_viewport_history_count(1.0, half_left, size, vec2<f32>(-4.0, 0.0));
         result[10] = src_viewport_history_count(3.0, vec2<f32>(0.0, 0.0), size, vec2<f32>(-8.0, -8.0));
+        result[11] = src_viewport_history_count(3.0, half_left, size, vec2<f32>(-4.0, 0.0));
     }
   `;
-  const result = new Float32Array(11);
+  const result = new Float32Array(12);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_viewport_history", 1, {
     0: { 0: result },
   });
-  assert.deepEqual([...result], [1, 4, 4, 4, 4, 7, 7, 7, 7, 1, 1]);
+  assert.deepEqual([...result], [1, 4.5, 4.5, 4.5, 4.5, 7, 7, 7, 7, 1, 1, 3]);
 });
 
 test("RTGI octahedral atlas gutters mirror the same edge without cross-seam light", () => {

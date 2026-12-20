@@ -7,8 +7,38 @@ globalThis.GPUBufferUsage = { STORAGE: 1, COPY_SRC: 2, COPY_DST: 4 };
 
 /** Keep Solar, the scene graph, and the glTF hierarchy builder real without opening a GPU device. */
 const stubs = new Map([
-  ["renderer.js", "export class Renderer {}"],
-  ["buffer.js", "export class Buffer {} export class BufferSync {}"],
+  [
+    "renderer.js",
+    `export class Renderer {
+    static callbacks = new Set();
+    static get() { return this; }
+    static on_post_render(fn) { this.callbacks.add(fn); }
+    static remove_post_render(fn) { this.callbacks.delete(fn); }
+    static refresh_global_shader_bindings() {}
+  }`,
+  ],
+  [
+    "buffer.js",
+    `export class Buffer {
+    static create(config) {
+      return {
+        config: { ...config, size: config.raw_data?.byteLength ?? config.size * 4 },
+        writes: [],
+        write_raw(data, offset) { this.writes.push({data: data.slice(), offset}); }
+      };
+    }
+  }
+  export class BufferSync { static request_readback() {} }`,
+  ],
+  [
+    "compute_task_queue.js",
+    `export class ComputeTaskQueue {
+    static tasks = [];
+    static new_task(name, path, inputs, outputs, count) { this.tasks.push({name, inputs, count}); }
+  }`,
+  ],
+  ["bvh_processor.js", "export class BVHProcessor {}"],
+  ["bvh_raycast.js", "export class BVHRaycast {}"],
   [
     "mesh.js",
     `export class Mesh {
@@ -40,14 +70,28 @@ const { StaticMeshFragment } =
   await import("../../engine/src/core/ecs/fragments/static_mesh_fragment.js");
 const { VisibilityFragment } =
   await import("../../engine/src/core/ecs/fragments/visibility_fragment.js");
+const { TransformFragment } =
+  await import("../../engine/src/core/ecs/fragments/transform_fragment.js");
+const { TransformProcessor } =
+  await import("../../engine/src/core/subsystems/transform_processor.js");
+const { BVHEntityAdapter } = await import("../../engine/src/core/subsystems/bvh_entity_adapter.js");
+const { EntityPreprocessor } =
+  await import("../../engine/src/core/subsystems/entity_preprocessor.js");
+const { ComputeTaskQueue } =
+  await import("../../engine/src/renderer/task_queues/compute_task_queue.js");
+const { Renderer } = await import("../../engine/src/renderer/renderer.js");
+const { SceneGraph } = await import("../../engine/src/core/scene_graph.js");
+const { FragmentGpuBuffer } = await import("../../engine/src/core/ecs/solar/memory.js");
+const { EntityFlags } = await import("../../engine/src/core/minimal.js");
+const { get_current_world_position } = await import("../../engine/src/utility/transform_utils.js");
 hooks.deregister();
 
 test("switching scenes releases nested glTF meshes and ignores late loads on reused roots", async () => {
   const model = { scenes: [{ nodes: [{ children: [{ mesh: { meshID: 1 } }] }] }] };
   let callbacks = 0;
-  const load = () =>
+  const load = (path) =>
     GLTFSceneLoader.load_scene(
-      "model",
+      path,
       undefined,
       undefined,
       undefined,
@@ -59,11 +103,11 @@ test("switching scenes releases nested glTF meshes and ignores late loads on reu
   const persistent_id = persistent.id;
 
   for (let i = 0; i < 20; i++) {
-    const old_root = load();
+    const old_root = load(`model-${i}`);
     const late_load = glTFLoader.loads.shift();
     delete_entity(old_root);
     EntityManager.process_pending_deletes();
-    const root = load();
+    const root = load(`model-${i}`);
     assert.equal(root, old_root);
     late_load(model);
     assert.equal(EntityManager.get_entity_count(), 2);
@@ -79,6 +123,63 @@ test("switching scenes releases nested glTF meshes and ignores late loads on reu
   assert.equal(callbacks, 10);
   delete_entity(persistent);
   EntityManager.process_pending_deletes();
+});
+
+test("revisiting a glTF reuses local transforms but not live entities or stale callbacks", async () => {
+  const path = "warm-scene";
+  const load = (x, callback) =>
+    GLTFSceneLoader.load_scene(path, [x, 0, 0], undefined, undefined, null, null, callback);
+  const root = load(10);
+  glTFLoader.loads.shift()({
+    scenes: [
+      {
+        nodes: [
+          { translation: [2, 0, 0], children: [{ mesh: { meshID: 1 }, translation: [3, 0, 0] }] },
+        ],
+      },
+    ],
+  });
+  await Promise.resolve();
+  const child = EntityManager.get_entity_children(root)[0];
+  EntityManager.get_fragment(child, TransformFragment).position = [999, 0, 0];
+  delete_entity(root);
+  EntityManager.process_pending_deletes();
+
+  const stale = load(20, () => assert.fail("stale callback"));
+  delete_entity(stale);
+  EntityManager.process_pending_deletes();
+  let spawned;
+  const replacement = load(30, (root, entities) => {
+    spawned = entities;
+  });
+  assert.equal(spawned, undefined);
+  await Promise.resolve();
+  assert.equal(glTFLoader.loads.length, 0);
+  assert.equal(EntityManager.get_entity_count(), 3);
+  assert.equal(spawned[0], replacement);
+  assert.equal(EntityManager.get_entity_parent(spawned[2]), spawned[1]);
+  assert.equal(get_current_world_position(spawned[2])[0], 35);
+  delete_entity(replacement);
+  EntityManager.process_pending_deletes();
+
+  for (const [index, options] of [
+    [0, {}],
+    [null, { blend_material_mode: "MASK" }],
+  ]) {
+    const variant = GLTFSceneLoader.load_scene(
+      path,
+      undefined,
+      undefined,
+      undefined,
+      index,
+      null,
+      null,
+      options
+    );
+    assert.equal(typeof glTFLoader.loads.shift(), "function");
+    delete_entity(variant);
+    EntityManager.process_pending_deletes();
+  }
 });
 
 test("resizing and releasing multi-chunk meshes clears all rows and restores defaults", () => {
@@ -115,4 +216,73 @@ test("resizing and releasing multi-chunk meshes clears all rows and restores def
   }
   delete_entity(replacement);
   EntityManager.process_pending_deletes();
+});
+
+test("scene teardown releases every post-render listener", () => {
+  for (let i = 0; i < 20; i++) {
+    const adapter = new BVHEntityAdapter();
+    const preprocessor = new EntityPreprocessor();
+    adapter.init();
+    preprocessor.init();
+    assert.equal(Renderer.callbacks.size, 2);
+    adapter.cleanup();
+    preprocessor.cleanup();
+    assert.equal(Renderer.callbacks.size, 0);
+  }
+});
+
+test("late GPU completions cannot discard streamed transforms or restore flags on reused rows", () => {
+  EntityManager.setup([TransformFragment, StaticMeshFragment, VisibilityFragment]);
+  const processor = new TransformProcessor();
+  const preprocessor = new EntityPreprocessor();
+  processor.init();
+  preprocessor.init();
+  const old = GLTFSceneLoader.load_scene("old", [1, 2, 3]);
+  glTFLoader.loads.shift()({ scenes: [{ nodes: [] }] });
+  EntityManager.set_entity_flags(old, EntityFlags.ALIVE | EntityFlags.INTERACTIVE);
+  processor.post_update(0);
+  EntityManager.get_fragment(old, TransformFragment).position = [41, 42, 43];
+  EntityManager.flush_gpu_buffers();
+  assert.ok(EntityManager.get_entity_flags(old) & EntityFlags.TRANSFORM_DIRTY);
+  processor.post_update(0);
+  assert.equal(EntityManager.get_fragment(old, TransformFragment).world_position[0], 41);
+  const old_chunk = old.segments[0].chunk;
+  const old_slot = old.segments[0].slot;
+  delete_entity(old);
+  EntityManager.process_pending_deletes();
+  const root = GLTFSceneLoader.load_scene("replacement", [21, 22, 23]);
+  assert.equal(root.segments[0].chunk, old_chunk);
+  assert.equal(root.segments[0].slot, old_slot);
+  glTFLoader.loads.shift()({
+    scenes: [{ nodes: Array.from({ length: 2200 }, () => ({ translation: [7, 8, 9] })) }],
+  });
+  preprocessor.on_post_render();
+  assert.equal(old_chunk.dirty, true);
+  ComputeTaskQueue.tasks.length = 0;
+  processor.post_update(0);
+  const positions = EntityManager.get_fragment_gpu_buffer(TransformFragment, "position").buffer;
+  const writes = positions.writes;
+  const root_upload = writes.findLast((write) => write.offset === old_chunk.chunk_index * 256 * 16);
+  assert.deepEqual(
+    Array.from(root_upload.data.subarray(old_slot * 4, old_slot * 4 + 3)),
+    [21, 22, 23]
+  );
+  assert.equal(FragmentGpuBuffer.entity_flags_buffer.cpu_readback, false);
+  assert.equal(EntityManager.get_entity_flags(root) & EntityFlags.INTERACTIVE, 0);
+  const child_task = ComputeTaskQueue.tasks.find((task) => task.name === "transform_processing1");
+  assert.equal(child_task.count, 9);
+  assert.equal(child_task.inputs[0], positions);
+  assert.equal(child_task.inputs[5], SceneGraph.scene_graph_buffer);
+  assert.equal(child_task.inputs[6], SceneGraph.scene_graph_uniforms[1]);
+  const upload_count = writes.length;
+  EntityManager.flush_gpu_buffers();
+  assert.equal(writes.length, upload_count);
+  EntityManager.get_fragment(root, TransformFragment).position = [31, 32, 33];
+  preprocessor.on_post_render();
+  EntityManager.flush_gpu_buffers();
+  assert.equal(writes.length, upload_count + 1);
+  assert.equal(writes.at(-1).data[old_slot * 4], 31);
+  delete_entity(root);
+  processor.cleanup();
+  preprocessor.cleanup();
 });
