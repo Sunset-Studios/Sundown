@@ -1,4 +1,5 @@
 #include "common.wgsl"
+#include "reflections/ssr_common.wgsl"
 #if BVH_REFLECTIONS
 #include "gi/surface_cache_common.wgsl"
 #include "visibility/visibility_position_correction.wgsl"
@@ -18,8 +19,8 @@
 @group(1) @binding(7) var motion_texture: texture_2d<f32>;
 #endif
 
-// Number of ray directions per pixel; we cycle through these each frame for stable temporal convergence.
-const SSR_NUM_RAY_SAMPLES = 32u;
+// R2 steps decorrelate GGX directions from the four receiver phases without Halton loops.
+const SSR_R2_STEP = vec2<f32>(0.754877666, 0.569840296);
 // Retries for ray direction when the sampled direction goes below the surface. Lower = faster, 4 is a good balance.
 const SSR_RAY_DIR_RETRIES = 4u;
 // Maximum number of steps to trace the ray.
@@ -31,15 +32,6 @@ fn clip_to_projected_sample(clip: vec4<f32>) -> vec3<f32> {
         ndc.x * 0.5 + 0.5,
         -ndc.y * 0.5 + 0.5,
         ndc.z
-    );
-}
-
-fn trace_to_full_coord(trace_coord: vec2<u32>, full_resolution: vec2<u32>, trace_resolution: vec2<u32>) -> vec2<i32> {
-    let trace_uv = (vec2<f32>(trace_coord) + 0.5) / vec2<f32>(trace_resolution);
-    let full_pixel = vec2<i32>(floor(trace_uv * vec2<f32>(full_resolution)));
-    return vec2<i32>(
-        clamp(full_pixel.x, 0, i32(full_resolution.x) - 1),
-        clamp(full_pixel.y, 0, i32(full_resolution.y) - 1)
     );
 }
 
@@ -62,7 +54,7 @@ fn trace_hiz(
     let clip_step = view_projection * vec4<f32>(ray_dir, 0.0);
 
     var hit_uv = vec2<f32>(-1.0, -1.0);
-    var hit_mask = 0.0;
+    var hit_distance = 0.0;
     var mip_level: i32 = 0;
 
     for (var i = 0u; i < SSR_MAX_STEPS; i++) {
@@ -97,13 +89,13 @@ fn trace_hiz(
                 }
 #endif
                 hit_uv = projected.xy;
-                hit_mask = 1.0;
+                hit_distance = step_t;
                 break;
             }
         }
     }
 
-    return vec3<f32>(hit_uv, hit_mask);
+    return vec3<f32>(hit_uv, hit_distance);
 }
 
 #if BVH_REFLECTIONS
@@ -129,22 +121,14 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 #endif
     let trace_coord = vec2<i32>(i32(gid.x), i32(gid.y));
-    let full_coord = trace_to_full_coord(gid.xy, full_resolution, trace_resolution);
+    let full_coord = ssr_receiver(gid, trace_resolution, full_resolution);
     let full_uv = (vec2<f32>(full_coord) + 0.5) / vec2<f32>(full_resolution);
 
     let normal_data = textureLoad(gbuffer_normal, full_coord, 0).xyz;
-    if (length(normal_data) < 1e-5) {
-        textureStore(out_raycast_hit, trace_coord, vec4<f32>(0.0));
-        return;
-    }
-
     let smra = textureLoad(gbuffer_smra, full_coord, 0);
     let roughness = clamp(smra.g, 0.0, 1.0);
-    let metallic = smra.b;
-    let reflectance = smra.r;
-    let reflection_strength = (1.0 - roughness) * max(reflectance, metallic);
-
-    if (reflection_strength <= 0.001 || roughness >= 0.7) {
+    let reflection_strength = ssr_strength(smra, normal_data);
+    if reflection_strength == 0.0 {
         textureStore(out_raycast_hit, trace_coord, vec4<f32>(0.0));
         return;
     }
@@ -161,26 +145,21 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let normal = safe_normalize(normal_data);
     let view_dir = safe_normalize(view_buffer[view_index].view_position.xyz - position);
 
-    // Low-discrepancy jitter: same (pixel, frame) always gets the same ray; we cycle over SSR_NUM_RAY_SAMPLES.
     let pixel_id = gid.x + gid.y * trace_resolution.x;
-    let sample_phase = hash(pixel_id) % SSR_NUM_RAY_SAMPLES;
-    let sample_idx = (u32(frame_info.frame_index) + sample_phase) % SSR_NUM_RAY_SAMPLES;
+    let scramble = vec2<f32>(rand_float(hash(pixel_id)), rand_float(hash(pixel_id ^ 0x9E3779B9u)));
+    let sequence = scramble + f32(u32(frame_info.frame_index) & 4095u) * SSR_R2_STEP;
 
     var ray_dir = normal.xyz;
     var xi = vec2<f32>(0.0);
-    var pdf = 0.0;
     for (var retry = 0u; retry < SSR_RAY_DIR_RETRIES; retry++) {
-        let sample_idx_retry = (sample_idx + retry) % SSR_NUM_RAY_SAMPLES;
-        xi = rand_halton_2d(pixel_id, sample_idx_retry);
-        xi.y = mix(xi.y, 0.0, 0.7);
+        xi = fract(sequence + f32(retry) * SSR_R2_STEP);
         let h = sample_ggx(normal, max(roughness, 0.001), xi.x, xi.y);
         ray_dir = safe_normalize(reflect(-view_dir, h));
         if (dot(normal, ray_dir) > 0.0) {
-            pdf = ggx_pdf(normal, view_dir, ray_dir, max(roughness, 0.001));
             break;
         }
     }
-    if pdf <= 0.0 {
+    if dot(normal, ray_dir) <= 0.0 {
         textureStore(out_raycast_hit, trace_coord, vec4<f32>(0.0));
         return;
     }
@@ -202,12 +181,12 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
         let light_sample = uint_to_normalized_float(seed);
         ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(ray_dir), bitcast<u32>(light_sample));
         ray_work[source] = RTGITraceWork(
-            vec4<u32>(bitcast<vec3<u32>>(origin), bitcast<u32>(reflection_strength)),
+            vec4<u32>(bitcast<vec3<u32>>(origin), 0u),
             0u, 0u, local_index, seed
         );
     }
 #endif
-    let out_hit = vec4<f32>(trace.xy, pdf, trace.z * reflection_strength);
+    let out_hit = vec4<f32>(trace.xy, 0.0, trace.z);
 
     textureStore(out_raycast_hit, trace_coord, out_hit);
 }

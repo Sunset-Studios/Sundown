@@ -128,7 +128,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let index = batch.start + local_index;
         let width = textureDimensions(ray_output).x;
         let pixel = vec2<u32>(index % width, index / width);
-        textureStore(ray_output, pixel, vec4<f32>(radiance, -bitcast<f32>(source.a.w)));
+        let travel = select(clamp(bitcast<f32>(traced.b.w), 0.0001, 65504.0), 65504.0, traced.a.x == INVALID_IDX);
+        textureStore(ray_output, pixel, vec4<f32>(radiance, -travel));
         return;
     }
     var hit_distance = -1.0;

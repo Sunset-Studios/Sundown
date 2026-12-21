@@ -103,14 +103,23 @@ fn taa_shared_coverage(coord: vec2<i32>, jitter: vec2<f32>, resolution: vec2<u32
     return false;
 }
 
-fn fxaa_current(uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
+// Filter matched jitter phases along the same edge. Moving views use current lighting only.
+fn taa_sample_pair(uv: vec2<f32>, delta: vec2<f32>, feedback: f32) -> vec3<f32> {
+    let current = sample_current_rgb(uv);
+    if feedback >= 1.0 {
+        return current;
+    }
+    let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + delta, 0.0);
+    return mix(previous.rgb, current, feedback);
+}
+
+fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: vec2<f32>, feedback: f32) -> vec3<f32> {
     let inv_resolution = 1.0 / vec2<f32>(f32(resolution.x), f32(resolution.y));
 
-    let rgb_m = sample_current_rgb(uv);
-    let rgb_nw = sample_current_rgb(uv + vec2<f32>(-1.0, -1.0) * inv_resolution);
-    let rgb_ne = sample_current_rgb(uv + vec2<f32>(1.0, -1.0) * inv_resolution);
-    let rgb_sw = sample_current_rgb(uv + vec2<f32>(-1.0, 1.0) * inv_resolution);
-    let rgb_se = sample_current_rgb(uv + vec2<f32>(1.0, 1.0) * inv_resolution);
+    let rgb_nw = taa_sample_pair(uv + vec2<f32>(-1.0, -1.0) * inv_resolution, delta, feedback);
+    let rgb_ne = taa_sample_pair(uv + vec2<f32>(1.0, -1.0) * inv_resolution, delta, feedback);
+    let rgb_sw = taa_sample_pair(uv + vec2<f32>(-1.0, 1.0) * inv_resolution, delta, feedback);
+    let rgb_se = taa_sample_pair(uv + vec2<f32>(1.0, 1.0) * inv_resolution, delta, feedback);
 
     let luma_m = luminance(rgb_m);
     let luma_nw = luminance(rgb_nw);
@@ -141,8 +150,8 @@ fn fxaa_current(uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
         vec2<f32>(FXAA_SPAN_MAX)
     ) * inv_resolution;
 
-    let rgb_a = 0.5 * (sample_current_rgb(uv + dir * (1.0 / 3.0 - 0.5)) + sample_current_rgb(uv + dir * (2.0 / 3.0 - 0.5)));
-    let rgb_b = 0.5 * rgb_a + 0.25 * (sample_current_rgb(uv + dir * -0.5) + sample_current_rgb(uv + dir * 0.5));
+    let rgb_a = 0.5 * (taa_sample_pair(uv + dir * (1.0 / 3.0 - 0.5), delta, feedback) + taa_sample_pair(uv + dir * (2.0 / 3.0 - 0.5), delta, feedback));
+    let rgb_b = 0.5 * rgb_a + 0.25 * (taa_sample_pair(uv + dir * -0.5, delta, feedback) + taa_sample_pair(uv + dir * 0.5, delta, feedback));
     let luma_b = luminance(rgb_b);
 
     return select(rgb_b, rgb_a, luma_b < luma_min || luma_b > luma_max);
@@ -179,11 +188,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let still = length(velocity * vec2<f32>(resolution)) < 0.025 || depth >= 1.0;
     if params.feedback_history_valid.y > 0.5 && still && taa_static_view(view_index) && taa_shared_coverage(coord, current_jitter_uv, resolution) {
         let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + previous_jitter_uv, 0.0);
-        let pair = mix(previous.rgb, current_raw.rgb, base_feedback);
+        let center = mix(previous.rgb, current_raw.rgb, base_feedback);
+        let filtered = fxaa_resolve(center, current_sample_uv, resolution, previous_jitter_uv - current_jitter_uv, base_feedback);
+        let peak = max(center, filtered);
+        let pair = mix(filtered, center, smoothstep(1.0, 3.0, max(peak.x, max(peak.y, peak.z))));
         textureStore(output_tex, coord, vec4<f32>(pair, current_raw.a));
         return;
     }
-    let spatial = fxaa_current(current_sample_uv, resolution);
+    let spatial = fxaa_resolve(current_raw.rgb, current_sample_uv, resolution, vec2<f32>(0.0), 1.0);
     let peak = max(max(spatial, current_raw.rgb), vec3<f32>(0.0));
     let hdr_edge = smoothstep(1.0, 3.0, max(peak.x, max(peak.y, peak.z)));
     let current = vec4<f32>(mix(spatial, current_raw.rgb, hdr_edge), current_raw.a);

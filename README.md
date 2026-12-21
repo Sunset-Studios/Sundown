@@ -105,7 +105,8 @@ and report details.
 - **Reflections:** With `renderer.reflections.enabled=true`, screen-space
   reflections run first. RTGI fills misses with BVH-traced hits, including
   offscreen geometry. Rays that miss both sample the skybox or analytic sky.
-  All three sources share a spatial and temporal denoiser.
+  All three sources share a denoiser that uses ray distance and estimated
+  surface curvature to correct camera parallax and shortens history on moving surfaces.
   Use `gi_reflections` to inspect the combined result.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
   archetype/chunk ECS, context-based input, immediate-mode screen-space and

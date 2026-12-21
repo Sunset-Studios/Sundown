@@ -106,7 +106,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     if path_state[pixel_index].state_u32.z == 1u {
         let shadow_contrib = safe_clamp_vec3_max(path_state[pixel_index].shadow_radiance.rgb, MAX_NEE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance           += vec4<f32>(shadow_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance               += vec4<f32>(shadow_contrib, 0.0);
         path_state[pixel_index].shadow_radiance = vec4<f32>(0.0);
         path_state[pixel_index].state_u32.z = 0u;
     }
@@ -130,8 +130,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         
         // Add sky contribution weighted by path throughput
-        let sky_contrib = safe_clamp_vec3_max(sky_radiance, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance           += vec4<f32>(sky_contrib, 0.0);
+        let sky_contrib = safe_clamp_vec3_max(sky_radiance * path_state[pixel_index].path_weight.xyz, MAX_RADIANCE_LUMINANCE);
+        path_state[pixel_index].accumulated_radiance               += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -256,7 +256,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 emissive_contribution = demodulate(emissive_contribution, primary_albedo);
             }
 
-            path_state[pixel_index].accumulated_radiance           += vec4<f32>(
+            path_state[pixel_index].accumulated_radiance               += vec4<f32>(
                 safe_clamp_vec3(emissive_contribution),
                 0.0
             );

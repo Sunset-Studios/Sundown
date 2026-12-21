@@ -25,8 +25,8 @@ fn surface_cache_lookup_cell(position: vec3<f32>, packed_normal: u32, hit_distan
         let refreshed = (cells[index].lease & SURFACE_CACHE_FRAME_MASK) == params.frame;
         let elapsed = surface_cache_elapsed(sample_frame, index);
         let radiance = surface_cache_resolve(cells[index].filtered, cells[index].irradiance, elapsed);
-        let confidence = min(cells[index].irradiance.w * 0.125, 1.0);
-        return vec4<f32>(radiance * support, select(-confidence, confidence, refreshed));
+        let confidence = min(cells[index].irradiance.w * 0.125, 1.0) * support;
+        return vec4<f32>(radiance, select(-confidence, confidence, refreshed));
     }
     return vec4<f32>(0.0);
 }
@@ -52,12 +52,12 @@ fn surface_cache_lookup_level(position: vec3<f32>, packed_normal: u32, hit_dista
         let weight = select(1.0 - f, f, corner != vec2<u32>(0u));
         let offset = vec2<f32>(corner) - f;
         var neighbor = grid;
-        neighbor[u]   += offset.x;
-        neighbor[v]   += offset.y;
-        neighbor[axis]   -= (offset.x * n[u] + offset.y * n[v]) / n[axis];
+        neighbor[u]     += offset.x;
+        neighbor[v]     += offset.y;
+        neighbor[axis]     -= (offset.x * n[u] + offset.y * n[v]) / n[axis];
         let tap_key = vec4<i32>(vec3<i32>(floor(neighbor)), key.w);
         let tap = surface_cache_lookup_cell(position, packed_normal, hit_distance, sample_frame, width, tap_key);
-        sum   += vec4<f32>(tap.rgb, 1.0) * (weight.x * weight.y * abs(tap.w));
+        sum     += vec4<f32>(tap.rgb, 1.0) * (weight.x * weight.y * abs(tap.w));
     }
     return vec4<f32>(sum.rgb / max(sum.w, 1e-8), sum.w);
 }

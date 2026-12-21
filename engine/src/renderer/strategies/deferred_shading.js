@@ -848,6 +848,7 @@ export class DeferredShadingStrategy {
           prev_depth_image,
           main_motion_emissive_image,
           main_smra_image,
+          main_albedo_image,
           prev_lighting,
           main_hzb_image,
           this.force_recreate,
