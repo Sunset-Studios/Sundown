@@ -17,6 +17,8 @@ const WORKGROUP_SIZE = 128;
 export const RTGI_PIXEL_BATCH_SIZE = 262144;
 // One eight-slot bucket per ray record in the shared buffer's reserved tail.
 const EMITTER_BUCKETS = 8192;
+// One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
+const EMITTER_RECORDS = EMITTER_BUCKETS + 2;
 
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl" } } };
@@ -203,7 +205,7 @@ export class SurfaceRadianceCache {
     this.upload = (graph, _frame_data, encoder) => {
       graph.get_physical_buffer(this.params).write_raw(this.params_data);
       const work = graph.get_physical_buffer(this.ray_work).buffer;
-      encoder.clearBuffer(work, work.size - EMITTER_BUCKETS * RAY_WORDS * 4);
+      encoder.clearBuffer(work, work.size - EMITTER_RECORDS * RAY_WORDS * 4);
     };
     this.update_batch = new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
     this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
@@ -232,7 +234,7 @@ export class SurfaceRadianceCache {
     );
     // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
     const work_size =
-      Math.max(ray_capacity + EMITTER_BUCKETS, Math.ceil(pixel_count / RAY_WORDS)) * RAY_WORDS;
+      Math.max(ray_capacity + EMITTER_RECORDS, Math.ceil(pixel_count / RAY_WORDS)) * RAY_WORDS;
     this.work_config.force = work_size > this.work_config.size;
     this.work_config.size = Math.max(work_size, this.work_config.size);
     this.ray_work = graph.create_buffer(this.work_config);

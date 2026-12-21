@@ -16,6 +16,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let light = emitters.lights[index];
     let width = rtgi_emitter_width(light.normal_area.w);
     let cell = vec3<i32>(floor(light.position_radius.xyz / width));
+    let grid = u32(width == RTGI_LARGE_EMITTER_CELL_SIZE);
+    let bounds = arrayLength(&reservoirs) - (RTGI_EMITTER_BUCKETS + RTGI_EMITTER_GRIDS - grid) * RTGI_EMITTER_SLOTS;
+    let ordered = bitcast<vec3<u32>>(cell) ^ vec3<u32>(RTGI_CELL_SIGN);
+    for (var axis = 0u; axis < 3u; axis++) {
+        atomicMax(&reservoirs[bounds + axis], ~ordered[axis]);
+        atomicMax(&reservoirs[bounds + 4u + axis], ordered[axis]);
+    }
     let bucket = rtgi_emitter_bucket(cell, width);
     let seed = hash(light.triangle.x ^ hash(light.triangle.y ^ hash(light.triangle.z ^ hash(light.triangle.w))));
     let power = clamp(128.0 + 8.0 * log2(light.radiance_weight.w), 1.0, 255.0);

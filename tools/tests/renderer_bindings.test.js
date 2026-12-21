@@ -410,7 +410,7 @@ test("RTGI deposits distant light exactly once when any parent pool is full", ()
     @compute @workgroup_size(1) fn check_deposit() {
       for (var level = 0u; level < 4u; level++) {
         last_level = level;
-        src_deposit_lod(vec3<f32>(0.0), vec2<f32>(0.0), vec3<u32>(7u, 11u, 13u),
+        src_deposit_lod(vec3<f32>(0.0), 0u, vec3<u32>(7u, 11u, 13u),
           65504.0, 0u, vec3<u32>(0u), vec3<f32>(0.0, 1.0, 0.0));
       }
     }
@@ -428,6 +428,12 @@ test("RTGI deposits distant light exactly once when any parent pool is full", ()
   });
   assert.deepEqual([...slots[0].slice(0, 4)], [7, 11, 13, 2048]);
   assert.deepEqual([...slots[3].slice(0, 4)], [14, 22, 26, 2]);
+
+  const black = source.replace("7u, 11u, 13u", "0u");
+  new WgslExec(new WgslParser().parse(black)).dispatchWorkgroups("check_deposit", 1, {
+    1: { 6: slots[0], 7: slots[1], 8: slots[2], 9: slots[3] },
+  });
+  assert.deepEqual([...slots[3].slice(0, 4)], [14, 22, 26, 3]);
 });
 
 test("RTGI cache spacing blends continuously and saturates at the last shell", () => {
@@ -747,6 +753,10 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     }
   `;
   const work = new Uint32Array((buckets + 2) * words);
+  // Both grids contain only cell (0, 0, 0), with inverted sign-biased minima.
+  work.fill(0x7fffffff, 0, 3);
+  work.fill(0x80000000, 4, 7);
+  work.copyWithin(words, 0, words);
   work[2 * words] = 1;
   work[3 * words - 1] = 2;
   const result = new Float32Array(7);

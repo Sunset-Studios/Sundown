@@ -40,9 +40,10 @@ fn src_quantize_radiance(rgb: vec3<f32>) -> vec3<u32> {
     return vec3<u32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(SRC_MAX_RADIANCE)) * SRC_RADIANCE_SCALE);
 }
 
+// Each coarser Morton bin drops one pair of bits from the same C3 index.
 // Only record transmittance when the next interval exists. On a sparse
 // allocation miss the current bin owns the remainder of the ray instead.
-fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit_dist: f32, lod: u32, guided: vec3<u32>, normal: vec3<f32>) {
+fn src_deposit_lod(position: vec3<f32>, direction_bin: u32, q_rgb: vec3<u32>, hit_dist: f32, lod: u32, guided: vec3<u32>, normal: vec3<f32>) {
     let ds0 = src_spacing(0u, lod);
     let t0 = SRC_T0_RATIO * ds0;
     let t1 = 4.0 * t0;
@@ -60,17 +61,18 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     if hit_dist > t0 {
         p1 = src_lookup_local(1u, g1, key);
     }
+    let has_radiance = any(q_rgb != vec3<u32>(0u));
     let extra = SRC_GUIDED_OFFSET + p0;
     if atomicAdd(&cascade_0[extra].beta_count, 1u) < SRC_MAX_SLOT_SAMPLES && any(guided != vec3<u32>(0u)) {
         atomicAdd(&cascade_0[extra].r, guided.x);
         atomicAdd(&cascade_0[extra].g, guided.y);
         atomicAdd(&cascade_0[extra].b, guided.z);
     }
-    let s0 = p0 * 16u + src_dir_index(oct_uv, 0u);
+    let s0 = p0 * 16u + (direction_bin >> 6u);
     let increment0 = select(1u, 0x00010001u, p1 != INVALID_IDX);
     let count0 = atomicAdd(&cascade_0[s0].beta_count, increment0) & 0xffffu;
     if count0 < SRC_MAX_SLOT_SAMPLES {
-        if p1 == INVALID_IDX {
+        if p1 == INVALID_IDX && has_radiance {
             atomicAdd(&cascade_0[s0].r, q_rgb.x);
             atomicAdd(&cascade_0[s0].g, q_rgb.y);
             atomicAdd(&cascade_0[s0].b, q_rgb.z);
@@ -87,11 +89,11 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     if hit_dist > t1 {
         p2 = src_lookup_local(2u, g2, key);
     }
-    let s1 = p1 * 64u + src_dir_index(oct_uv, 1u);
+    let s1 = p1 * 64u + (direction_bin >> 4u);
     let increment1 = select(1u, 0x00010001u, p2 != INVALID_IDX);
     let count1 = atomicAdd(&cascade_1[s1].beta_count, increment1) & 0xffffu;
     if count1 < SRC_MAX_SLOT_SAMPLES {
-        if p2 == INVALID_IDX {
+        if p2 == INVALID_IDX && has_radiance {
             atomicAdd(&cascade_1[s1].r, q_rgb.x);
             atomicAdd(&cascade_1[s1].g, q_rgb.y);
             atomicAdd(&cascade_1[s1].b, q_rgb.z);
@@ -108,11 +110,11 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
     if hit_dist > t2 {
         p3 = src_lookup_local(3u, g3, key);
     }
-    let s2 = p2 * 256u + src_dir_index(oct_uv, 2u);
+    let s2 = p2 * 256u + (direction_bin >> 2u);
     let increment2 = select(1u, 0x00010001u, p3 != INVALID_IDX);
     let count2 = atomicAdd(&cascade_2[s2].beta_count, increment2) & 0xffffu;
     if count2 < SRC_MAX_SLOT_SAMPLES {
-        if p3 == INVALID_IDX {
+        if p3 == INVALID_IDX && has_radiance {
             atomicAdd(&cascade_2[s2].r, q_rgb.x);
             atomicAdd(&cascade_2[s2].g, q_rgb.y);
             atomicAdd(&cascade_2[s2].b, q_rgb.z);
@@ -124,14 +126,14 @@ fn src_deposit_lod(position: vec3<f32>, oct_uv: vec2<f32>, q_rgb: vec3<u32>, hit
         return;
     }
 
-    let s3 = p3 * 1024u + src_dir_index(oct_uv, 3u);
+    let s3 = p3 * 1024u + direction_bin;
     let count3 = atomicAdd(&cascade_3[s3].beta_count, 1u) & 0xffffu;
-    if count3 < SRC_MAX_SLOT_SAMPLES {
+    if count3 >= SRC_MAX_SLOT_SAMPLES {
+        atomicSub(&cascade_3[s3].beta_count, 1u);
+    } else if has_radiance {
         atomicAdd(&cascade_3[s3].r, q_rgb.x);
         atomicAdd(&cascade_3[s3].g, q_rgb.y);
         atomicAdd(&cascade_3[s3].b, q_rgb.z);
-    } else {
-        atomicSub(&cascade_3[s3].beta_count, 1u);
     }
 }
 
@@ -167,7 +169,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ds0 = src_spacing(0u, lod.base);
     let stable_pos = src_unjittered_position(pixel, size, position, receiver.normal, ds0);
     let direction = src_world_ray_dir(stable_pos, receiver.normal, ds0);
-    let oct_uv = encode_octahedral_normalized(direction);
+    let direction_bin = src_dir_index(encode_octahedral_normalized(direction), 3u);
     let q_rgb = src_quantize_radiance(ray.rgb);
     let complement = vec2<i32>(pixel.x ^ 1, pixel.y);
     var guided = vec3<u32>(0u);
@@ -176,8 +178,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let cosine = max(dot(direction, receiver.normal), 0.0);
     receiver_samples[index] = surface_cache_encode(ray.rgb * (2.0 * cosine) + vec3<f32>(guided) * SRC_RADIANCE_INV_SCALE);
-    src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base, guided, receiver.normal);
+    src_deposit_lod(stable_pos, direction_bin, q_rgb, ray.w, lod.base, guided, receiver.normal);
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
-        src_deposit_lod(stable_pos, oct_uv, q_rgb, ray.w, lod.base + 1u, guided, receiver.normal);
+        src_deposit_lod(stable_pos, direction_bin, q_rgb, ray.w, lod.base + 1u, guided, receiver.normal);
     }
 }
