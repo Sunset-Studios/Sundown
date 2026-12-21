@@ -3,6 +3,11 @@ const RTGI_LARGE_EMITTER_CELL_SIZE = 32.0;
 const RTGI_EMITTER_SLOTS = 8u;
 const RTGI_EMITTER_BUCKETS = 8192u;
 
+// Two records immediately before the buckets. Bias signed coordinates into
+// unsigned order and invert minima so a zero clear makes both extrema empty.
+const RTGI_EMITTER_GRIDS = 2u;
+const RTGI_CELL_SIGN = 0x80000000u;
+
 fn rtgi_emitter_width(area: f32) -> f32 {
     return select(RTGI_EMITTER_CELL_SIZE, RTGI_LARGE_EMITTER_CELL_SIZE, area >= 3.0);
 }

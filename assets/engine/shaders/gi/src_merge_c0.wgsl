@@ -11,9 +11,9 @@
 
 var<workgroup> shared_neighbor: array<u32, SRC_PARENT_TAPS>;
 var<workgroup> shared_weight: array<f32, SRC_PARENT_TAPS>;
+// Store resolved counts in alpha until gap filling so the hemisphere reduction can include zero bins without branching.
 var<workgroup> shared_i0: array<vec4<f32>, 16>;
 var<workgroup> shared_dirs: array<vec4<f32>, 16>;
-var<workgroup> shared_counts: array<f32, 16>;
 var<workgroup> shared_oct: array<vec4<f32>, 36>;
 var<workgroup> shared_hemisphere: vec4<f32>;
 var<workgroup> shared_peak_limit: f32;
@@ -121,11 +121,10 @@ fn cs(
                 }
             }
             if resolved {
-                val = vec4<f32>(merged, 1.0);
+                val = vec4<f32>(merged, f32(count));
             }
         }
         shared_i0[lane] = val;
-        shared_counts[lane] = f32(count);
     }
     workgroupBarrier();
 
@@ -138,15 +137,13 @@ fn cs(
         var brightest = 0.0;
         var second = 0.0;
         for (var d = 0u; d < 16u; d++) {
-            if shared_i0[d].w > 0.0 {
-                let c = max(shared_counts[d], 1.0);
-                avg_dir = avg_dir + shared_dirs[d].xyz * c;
-                total_rays = total_rays + c;
-                let rgb = shared_i0[d].rgb;
-                let peak = max(rgb.x, max(rgb.y, rgb.z));
-                second = max(second, min(brightest, peak));
-                brightest = max(brightest, peak);
-            }
+            let c = shared_i0[d].w;
+            avg_dir = avg_dir + shared_dirs[d].xyz * c;
+            total_rays = total_rays + c;
+            let rgb = shared_i0[d].rgb;
+            let peak = max(rgb.x, max(rgb.y, rgb.z));
+            second = max(second, min(brightest, peak));
+            brightest = max(brightest, peak);
         }
         shared_hemisphere = vec4<f32>(safe_normalize(avg_dir), total_rays);
         shared_peak_limit = 2.0 + 3.0 * second;
@@ -160,7 +157,7 @@ fn cs(
     }
     if lane < 16u {
         let s = shared_i0[lane];
-        shared_i0[lane] = vec4<f32>(src_limit_direction(s.rgb, shared_counts[lane], shared_peak_limit), s.w);
+        shared_i0[lane] = vec4<f32>(src_limit_direction(s.rgb, f32(count), shared_peak_limit), min(s.w, 1.0));
     }
     workgroupBarrier();
 
@@ -174,12 +171,10 @@ fn cs(
         var w_sum = 0.0;
         for (var d = 0u; d < 16u; d++) {
             let s = shared_i0[d];
-            if s.w > 0.0 {
-                let d_info = shared_dirs[d];
-                let ndotl = max(dot(n_oct, d_info.xyz), 0.0) * d_info.w * s.w;
-                sum = sum + s.rgb * ndotl;
-                w_sum = w_sum + ndotl;
-            }
+            let d_info = shared_dirs[d];
+            let ndotl = max(dot(n_oct, d_info.xyz), 0.0) * d_info.w * s.w;
+            sum = sum + s.rgb * ndotl;
+            w_sum = w_sum + ndotl;
         }
         var irr = vec4<f32>(0.0);
         if w_sum > 1e-4 && confidence > 0.0 {
