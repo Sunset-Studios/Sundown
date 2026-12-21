@@ -173,16 +173,17 @@ export class LightViewProcessor extends SimulationLayer {
               light_dir,
               light_view.far
             );
-          light_view.projection_matrix = light_proj_mat;
-          light_view.view_matrix = light_view_mat;
-
-          // If the light rotation has changed, mark the light as dirty so we can re-render all tiles
-          let prev_light_rotation = light_view.view_rotation;
-          if (!quat.equals(prev_light_rotation, rotation)) {
-            lights.shadows_dirty[slot] = 1;
-            chunk.mark_dirty();
+          const previous_view = light_view.view_matrix;
+          for (let component = 0; component < 12; component++) {
+            if (previous_view[component] !== light_view_mat[component]) {
+              lights.shadows_dirty[slot] = 1;
+              chunk.mark_dirty();
+              break;
+            }
           }
 
+          light_view.projection_matrix = light_proj_mat;
+          light_view.view_matrix = light_view_mat;
           light_view.view_rotation = rotation;
           light_view.view_position = light_position;
         } else {

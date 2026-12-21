@@ -400,14 +400,18 @@ fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOut
         (entity_transform.transpose_inverse_model_matrix * vec4<f32>(bitangent_os, 0.0)).xyz
     );
 
-    // Visibility rasterization is deliberately two-sided. Orient the full
-    // shading frame toward the visible side so deferred lighting and
-    // screen-space probes do not trace the backface hemisphere into geometry.
-    // BVH hit shaders already apply the equivalent ray-facing correction.
-    let view_direction_ws = safe_normalize(
-        view_buffer[view_index].view_position.xyz - world_position.xyz
+    // Use the triangle, not a varying smooth normal, to choose the visible hemisphere.
+    let view_direction_ws = select(
+        view_buffer[view_index].view_position.xyz - world_position.xyz,
+        -view_buffer[view_index].view_direction.xyz,
+        abs(view_buffer[view_index].projection_matrix[3][3]) >= 0.5
     );
-    let visible_backface = dot(normal_ws, view_direction_ws) < 0.0;
+    let face = cross(
+        world_position1.xyz - world_position0.xyz,
+        world_position2.xyz - world_position0.xyz
+    );
+    let visible_face = select(face, -face, dot(face, view_direction_ws) < 0.0);
+    let visible_backface = dot(normal_ws, visible_face) < 0.0;
     normal_ws = select(normal_ws, -normal_ws, visible_backface);
     tangent_ws = select(tangent_ws, -tangent_ws, visible_backface);
     bitangent_ws = select(bitangent_ws, -bitangent_ws, visible_backface);
@@ -442,6 +446,14 @@ fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOut
     output.motion_emissive = vec4<f32>(motion, 0.0, 0.0);
 
     output = resolve_fragment(material_input, &output);
+
+    let shading_normal = output.normal.xyz;
+    let facing = dot(shading_normal, view_direction_ws);
+    if dot(shading_normal, visible_face) <= 0.0 || facing <= 0.0 {
+        if dot(visible_face, visible_face) > 0.0 {
+            output.normal = vec4<f32>(normalize(visible_face), output.normal.w);
+        }
+    }
 
 #if TRANSPARENT
     let alpha = clamp(output.albedo.a, 0.0, 1.0);

@@ -6,6 +6,8 @@ import { SharedViewBuffer } from "../../core/shared_data.js";
 import { Renderer } from "../renderer.js";
 import { RenderPassFlags, DebugDrawType } from "../renderer_types.js";
 import { draw_quad } from "../draw_helpers.js";
+import { Material } from "../material.js";
+import { RenderTaskQueue, text_template_name } from "../task_queues/render_task_queue.js";
 import { ShadowCuller } from "../cull/shadow_culler.js";
 import {
   rgba8unorm_format,
@@ -71,7 +73,7 @@ const light_shadow_idx_buf_config = {
   usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
 };
 
-const light_idx_buf_config = {
+const light_dirty_buf_config = {
   name: "shadow_light_dirty_buf",
   size: 0, // filled at runtime
   usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -216,15 +218,6 @@ const clear_tile_flags_shader_setup = {
   },
 };
 
-const dirty_visible_light_tiles_shader_setup = {
-  pipeline_shaders: {
-    compute: {
-      path: "shadow/as_vsm/dirty_visible_light_tiles.wgsl",
-      defines: { SHADOWS_ENABLED: true },
-    },
-  },
-};
-
 const render_shader_setup = {
   pipeline_shaders: {
     vertex: { path: "shadow/as_vsm/tile_render.vert.wgsl", defines: { SHADOWS_ENABLED: true } },
@@ -239,6 +232,20 @@ const render_shader_setup = {
   // covers the one-texel 3x3 PCF footprint without a world-space normal offset.
   depth_bias: -2,
   depth_slope_scale: -2.0,
+};
+
+const text_render_shader_setup = {
+  ...render_shader_setup,
+  pipeline_shaders: {
+    vertex: {
+      path: "shadow/as_vsm/tile_render.vert.wgsl",
+      defines: { SHADOWS_ENABLED: true, TEXT_SHADOWS: true },
+    },
+    fragment: {
+      path: "shadow/as_vsm/tile_render.vert.wgsl",
+      defines: { SHADOWS_ENABLED: true, TEXT_SHADOWS: true },
+    },
+  },
 };
 
 const resolve_depth_to_atlas_shader_setup = {
@@ -319,7 +326,10 @@ export class AdaptiveSparseVirtualShadowMaps {
 
     this.active_view_indices = [];
     this.active_shadow_indices = [];
-    this.active_light_indices = [];
+    this.light_dirty = null;
+    this.cached_meshlet_count = -1;
+    this.cached_draw_count = -1;
+    this.collect_shadow_lights = this.collect_shadow_lights.bind(this);
 
     this.lights_query = EntityManager.create_query([LightFragment]);
 
@@ -332,6 +342,7 @@ export class AdaptiveSparseVirtualShadowMaps {
         meshlet_instances: 0,
         meshlet_buffer: 0,
         meshlet_count: 0,
+        light_count: 0,
         vsm_settings: 0,
         light_view_buffer: 0,
         light_shadow_idx_buffer: 0,
@@ -347,13 +358,31 @@ export class AdaptiveSparseVirtualShadowMaps {
     AdaptiveSparseVirtualShadowMaps.all_instances.push(this);
   }
 
+  collect_shadow_lights(chunk, flags, counts) {
+    const lights = chunk.get_fragment_view(LightFragment);
+    for (let i = 0; i < DEFAULT_CHUNK_CAPACITY; i += counts[i] || 1) {
+      if (!(flags[i] & EntityFlags.ALIVE) || !lights.shadow_casting[i] || !lights.active[i]) {
+        continue;
+      }
+
+      const index = lights.shadow_index[i];
+      const view = lights.view_index[i];
+      if (index < 0 || index >= this.cached_light_count || view < 0) continue;
+      if (this.active_view_indices[index] !== view) {
+        this.active_view_indices[index] = view;
+        this.mapping_changed = true;
+      }
+      this.active_shadow_indices[index] = index;
+      this.light_dirty[index] = Number(this.geometry_changed || lights.shadows_dirty[i] > 0);
+    }
+  }
+
   add_passes(
     render_graph,
     {
       depth_texture,
       entity_flags,
       aabb_bounds,
-      lights,
       dense_lights_buffer,
       transforms_buffer,
       object_instances,
@@ -373,74 +402,33 @@ export class AdaptiveSparseVirtualShadowMaps {
   ) {
     const max_light_count = LightFragment.total_shadow_casting_lights;
 
-    // Insert caching check for the number of lights
-    if (this.cached_light_count === null || this.cached_light_count !== max_light_count) {
+    const adjusted_light_count = Math.max(max_light_count, 1);
+    if (this.cached_light_count !== max_light_count) {
       this.cached_light_count = max_light_count;
-      force_recreate |= true;
+      force_recreate = true;
+      this.light_dirty = new Uint32Array(adjusted_light_count);
+      this.active_view_indices.length = max_light_count;
+      this.active_shadow_indices.length = max_light_count;
     }
 
-    const adjusted_light_count = Math.max(this.cached_light_count, 1);
+    this.mapping_changed = false;
+    this.geometry_changed =
+      this.cached_meshlet_count !== meshlet_draw_count || this.cached_draw_count !== draw_count;
+    this.cached_meshlet_count = meshlet_draw_count;
+    this.cached_draw_count = draw_count;
+    this.lights_query.for_each_chunk(this.collect_shadow_lights);
+    force_recreate ||= this.mapping_changed;
+    const all_lights_dirty = this.light_dirty.every(Boolean);
 
-    // ────────────────────────────────────────────────────────────────
-    // Build per-light view & shadow index buffers (active, shadow-casting only)
-    // ────────────────────────────────────────────────────────────────
-    let lights_dirtied = false;
     if (force_recreate) {
-      this.active_view_indices.length = 0;
-      this.active_shadow_indices.length = 0;
-      this.active_light_indices.length = 0;
-
-      this.lights_query.for_each_chunk((chunk, flags) => {
-        const lights = chunk.get_fragment_view(LightFragment);
-        for (let i = 0; i < DEFAULT_CHUNK_CAPACITY; ++i) {
-          const flag = flags[i];
-          if (
-            (flag & EntityFlags.ALIVE) === 0 ||
-            lights.shadow_casting[i] === 0 ||
-            lights.active[i] === 0
-          ) {
-            continue;
-          }
-
-          const v_idx = lights.view_index[i];
-          const s_idx = lights.shadow_index[i];
-          const dirty = lights.shadows_dirty[i];
-          if (v_idx >= 0 && s_idx >= 0) {
-            this.active_view_indices.push(v_idx);
-            this.active_shadow_indices.push(s_idx);
-            this.active_light_indices.push(i);
-          }
-
-          lights_dirtied |= dirty > 0;
-        }
-      });
-
-      if (this.active_view_indices.length > 0) {
-        light_view_buf_config.raw_data = new Uint32Array(this.active_view_indices);
-        light_shadow_idx_buf_config.raw_data = new Uint32Array(this.active_shadow_indices);
-        light_idx_buf_config.raw_data = new Uint32Array(this.active_light_indices);
-      } else {
-        light_view_buf_config.raw_data = new Uint32Array([0xffffffff]);
-        light_shadow_idx_buf_config.raw_data = new Uint32Array([0xffffffff]);
-        light_idx_buf_config.raw_data = new Uint32Array([0x00000000]);
-      }
-    } else {
-      this.lights_query.for_each_chunk((chunk, flags) => {
-        const lights = chunk.get_fragment_view(LightFragment);
-        for (let i = 0; i < DEFAULT_CHUNK_CAPACITY; ++i) {
-          const flag = flags[i];
-          if (
-            (flag & EntityFlags.ALIVE) === 0 ||
-            lights.shadow_casting[i] === 0 ||
-            lights.active[i] === 0
-          ) {
-            continue;
-          }
-
-          lights_dirtied |= lights.shadows_dirty[i] > 0;
-        }
-      });
+      light_view_buf_config.raw_data = new Uint32Array(
+        max_light_count ? this.active_view_indices : [0xffffffff]
+      );
+      light_shadow_idx_buf_config.raw_data = new Uint32Array(
+        max_light_count ? this.active_shadow_indices : [0xffffffff]
+      );
     }
+    light_dirty_buf_config.size = adjusted_light_count;
 
     // Create / resize per-light view buffer
     light_view_buf_config.force = force_recreate;
@@ -451,8 +439,8 @@ export class AdaptiveSparseVirtualShadowMaps {
     this.light_shadow_idx_buf = render_graph.create_buffer(light_shadow_idx_buf_config);
 
     // Create / resize per-light shadows dirty buffer
-    light_idx_buf_config.force = force_recreate;
-    this.light_idx_buf = render_graph.create_buffer(light_idx_buf_config);
+    light_dirty_buf_config.force = force_recreate;
+    this.light_dirty_buf = render_graph.create_buffer(light_dirty_buf_config);
 
     // Create / resize settings buffer
     settings_buf_config.force = force_recreate;
@@ -559,7 +547,7 @@ export class AdaptiveSparseVirtualShadowMaps {
     // VSM Setup Pass
     // ────────────────────────────────────────────────────────────────
     render_graph.add_pass("as_vsm_init", RenderPassFlags.GraphLocal, {}, (graph, frame_data) => {
-      // Clear settings buffer
+      graph.get_physical_buffer(this.light_dirty_buf).write_raw(this.light_dirty);
       const settings = graph.get_physical_buffer(this.settings_buf);
       settings.write_raw(
         new Float32Array([
@@ -661,7 +649,7 @@ export class AdaptiveSparseVirtualShadowMaps {
           this.light_view_buf,
           this.settings_buf,
           this.bitmask_buf,
-          dense_lights_buffer,
+          this.light_dirty_buf,
           this.eviction_counter_buf,
           this.page_offset,
         ],
@@ -674,35 +662,6 @@ export class AdaptiveSparseVirtualShadowMaps {
       }
     );
 
-    // ────────────────────────────────────────────────────────────────
-    // Requested shadows dirty update pass (for each light)
-    // ────────────────────────────────────────────────────────────────
-    if (lights_dirtied) {
-      render_graph.add_pass(
-        "as_vsm_dirty_visible_light_tiles",
-        RenderPassFlags.Compute,
-        {
-          inputs: [
-            this.settings_buf,
-            this.bitmask_buf,
-            this.page_table,
-            this.page_offset,
-            this.light_idx_buf,
-            lights,
-          ],
-          outputs: [this.page_table, this.page_offset],
-          shader_setup: dirty_visible_light_tiles_shader_setup,
-        },
-        (graph, frame_data) => {
-          const pass = graph.get_physical_pass(frame_data.current_pass);
-          const pt_image = graph.get_physical_image(this.page_table);
-          const x_groups = Math.ceil(pt_image.config.width / 8);
-          const y_groups = Math.ceil(pt_image.config.height / 8);
-          const z_groups = Math.ceil(pt_image.config.depth / 4);
-          pass.dispatch(x_groups, y_groups, z_groups);
-        }
-      );
-    }
     // ────────────────────────────────────────────────────────────────
     // Shadow Culling Pass
     // ────────────────────────────────────────────────────────────────
@@ -717,6 +676,7 @@ export class AdaptiveSparseVirtualShadowMaps {
       this.shadow_culler.additional_data.meshlet_instances = meshlet_instances;
       this.shadow_culler.additional_data.meshlet_buffer = meshlet_buffer;
       this.shadow_culler.additional_data.meshlet_count = meshlet_draw_count;
+      this.shadow_culler.additional_data.light_count = this.cached_light_count;
       this.shadow_culler.additional_data.vsm_settings = this.settings_buf;
       this.shadow_culler.additional_data.page_table = this.page_table;
       this.shadow_culler.additional_data.page_offset = this.page_offset;
@@ -749,7 +709,7 @@ export class AdaptiveSparseVirtualShadowMaps {
 
       this.shadow_culler.init_views(render_graph, draw_count);
       this.shadow_culler.init_visibility(render_graph, draw_count);
-      this.shadow_culler.submit_cull(render_graph, draw_count, lights_dirtied);
+      this.shadow_culler.submit_cull(render_graph, draw_count, all_lights_dirty);
     }
 
     render_graph.add_pass(
@@ -780,6 +740,24 @@ export class AdaptiveSparseVirtualShadowMaps {
     // Raster shadow casters for each requested tile
     // ────────────────────────────────────────────────────────────────
 
+    let glyph_indices, glyph_data, font_page, ui_data;
+    const buckets = RenderTaskQueue.get_visibility_all_buckets();
+    for (let i = 0; i < buckets.length; ++i) {
+      if (buckets[i].template_name !== text_template_name) continue;
+      const material = Material.get(buckets[i].representative_material_id);
+      glyph_indices = render_graph.register_buffer(
+        material.storage_data.get("ui_text_glyphs").config.name
+      );
+      glyph_data = render_graph.register_buffer(
+        material.storage_data.get("font_glyph_data").config.name
+      );
+      font_page = render_graph.register_image(
+        material.texture_data.get("font_page_texture").config.name
+      );
+      ui_data = render_graph.register_buffer(material.storage_data.get("ui_data").config.name);
+      break;
+    }
+
     for (let light_idx = 0; light_idx < adjusted_light_count; light_idx++) {
       const view_index = this.active_view_indices[light_idx];
       const view_data = SharedViewBuffer.get_view_data(view_index);
@@ -799,24 +777,24 @@ export class AdaptiveSparseVirtualShadowMaps {
 
         const light_uniform = light_uniforms[light_idx * this.max_lods + c];
 
+        const inputs = [
+          transforms_buffer,
+          dirty_meshlet_list,
+          meshlet_buffer,
+          meshlet_vertex_buffer,
+          meshlet_triangle_buffer,
+          this.settings_buf,
+          light_uniform,
+        ];
+        if (font_page !== undefined) inputs.push(glyph_indices, glyph_data, font_page, ui_data);
+
         render_graph.add_pass(
-          `as_vsm_render_light_${light_idx}_c${c}`,
+          `as_vsm_render_${font_page === undefined ? "opaque" : "text"}_light_${light_idx}_c${c}`,
           RenderPassFlags.Graphics,
           {
-            inputs: [
-              transforms_buffer,
-              object_instances,
-              dirty_meshlet_list,
-              meshlet_buffer,
-              meshlet_vertex_buffer,
-              meshlet_triangle_buffer,
-              this.settings_buf,
-              light_uniform,
-              entity_index_lookup,
-              this.page_table,
-            ],
+            inputs,
             outputs: [this.dummy_depth_image],
-            shader_setup: render_shader_setup,
+            shader_setup: font_page === undefined ? render_shader_setup : text_render_shader_setup,
           },
           (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);

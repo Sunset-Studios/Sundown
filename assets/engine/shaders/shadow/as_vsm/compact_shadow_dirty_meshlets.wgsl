@@ -69,7 +69,7 @@ fn meshlet_overlaps_dirty_page(
         max_sample_clip = max(max_sample_clip, sample_clip);
     }
 
-    if (min_render_clip.x > 1.0 || min_render_clip.y > 1.0 || max_render_clip.x < -1.0 || max_render_clip.y < -1.0) {
+    if min_render_clip.x > 1.0 || min_render_clip.y > 1.0 || max_render_clip.x < -1.0 || max_render_clip.y < -1.0 {
         return false;
     }
 
@@ -84,7 +84,7 @@ fn meshlet_overlaps_dirty_page(
     let span_y = max_tile_y - min_tile_y + 1;
     let tile_count = i32(vsm_settings.virtual_tiles_per_row);
 
-    if (span_x <= 0 || span_y <= 0 || tile_count <= 0) {
+    if span_x <= 0 || span_y <= 0 || tile_count <= 0 {
         return false;
     }
 
@@ -95,7 +95,7 @@ fn meshlet_overlaps_dirty_page(
         let wrapped_ty = (((min_tile_y + ty) % tile_count) + tile_count) % tile_count;
         for (var tx = 0; tx < wrapped_span_x; tx = tx + 1) {
             let wrapped_tx = (((min_tile_x + tx) % tile_count) + tile_count) % tile_count;
-            if (tile_is_dirty_and_resident(vec2<u32>(u32(wrapped_tx), u32(wrapped_ty)), slice_index)) {
+            if tile_is_dirty_and_resident(vec2<u32>(u32(wrapped_tx), u32(wrapped_ty)), slice_index) {
                 return true;
             }
         }
@@ -109,24 +109,24 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 #if SHADOWS_ENABLED
     let visible_index = gid.x;
     let visible_count = in_draw_command[0].instance_count;
-    if (visible_index >= visible_count || visible_index >= arrayLength(&in_visible_meshlets)) {
+    if visible_index >= visible_count || visible_index >= arrayLength(&in_visible_meshlets) {
         return;
     }
 
     let visible_entry = in_visible_meshlets[visible_index];
     let object_instance_index = meshlet_object_index(visible_entry);
     let global_meshlet_index = meshlet_index(visible_entry);
-    if (object_instance_index >= arrayLength(&object_instances) || global_meshlet_index >= arrayLength(&meshlets)) {
+    if object_instance_index >= arrayLength(&object_instances) || global_meshlet_index >= arrayLength(&meshlets) {
         return;
     }
 
     let entity_row = get_entity_row(object_instances[object_instance_index].row);
-    if (entity_row >= arrayLength(&entity_index_lookup)) {
+    if entity_row >= arrayLength(&entity_index_lookup) {
         return;
     }
 
     let entity_resolved = entity_index_lookup[entity_row];
-    if (entity_resolved == INVALID_IDX || entity_resolved >= arrayLength(&entity_transforms)) {
+    if entity_resolved == INVALID_IDX || entity_resolved >= arrayLength(&entity_transforms) {
         return;
     }
 
@@ -135,11 +135,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let meshlet = meshlets[global_meshlet_index];
     let transform = entity_transforms[entity_resolved].transform;
 
-    if (!meshlet_overlaps_dirty_page(meshlet, transform, params.clipmap_index, slice_index, &view)) {
+    if !meshlet_overlaps_dirty_page(meshlet, transform, params.clipmap_index, slice_index, &view) {
         return;
     }
 
     let append_index = atomicAdd(&out_draw_command[0].instance_count, 1u);
-    out_visible_meshlets[append_index] = visible_entry;
+    out_visible_meshlets[append_index] = vec4<u32>(
+        visible_entry.xy, entity_resolved, object_instances[object_instance_index].flags
+    );
 #endif
 }

@@ -44,7 +44,7 @@ const meshlet_draw_args_reset_data = new Uint32Array([124 * 3, 0, 0, 0]);
 
 function should_force_buffer_resize(buffer_name, required_size, force_recreate) {
   const existing_buffer = ResourceCache.get().fetch(CacheTypes.BUFFER, Name.from(buffer_name));
-  return force_recreate || ((existing_buffer?.config?.size ?? 0) < required_size);
+  return force_recreate || (existing_buffer?.config?.size ?? 0) < required_size;
 }
 
 export class ShadowCuller extends InstanceCuller {
@@ -74,7 +74,14 @@ export class ShadowCuller extends InstanceCuller {
     this.registered_light_indices.reset();
   }
 
-  register_view(render_graph, draw_count, view_index, clipmap_index = 0, light_index = 0, force = false) {
+  register_view(
+    render_graph,
+    draw_count,
+    view_index,
+    clipmap_index = 0,
+    light_index = 0,
+    force = false
+  ) {
     this.registered_views.push(view_index);
     this.registered_clipmaps.push(clipmap_index);
     this.registered_light_indices.set(view_index, clipmap_index, light_index);
@@ -85,7 +92,7 @@ export class ShadowCuller extends InstanceCuller {
 
     const draw_cull_data = render_graph.create_buffer({
       name: `shadow_draw_cull_data_view_${view_index}_clipmap_${clipmap_index}`,
-      raw_data: new Uint32Array([Math.max(draw_count, 1), view_index, clipmap_index]),
+      raw_data: new Uint32Array([Math.max(draw_count, 1), view_index, clipmap_index, light_index]),
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       force,
     });
@@ -101,10 +108,8 @@ export class ShadowCuller extends InstanceCuller {
 
     const raw_meshlet_list_name = `shadow_meshlet_list_view_${view_index}_clipmap_${clipmap_index}`;
     const raw_draw_args_name = `shadow_meshlet_draw_args_view_${view_index}_clipmap_${clipmap_index}`;
-    const dirty_meshlet_list_name =
-      `shadow_dirty_meshlet_list_view_${view_index}_clipmap_${clipmap_index}`;
-    const dirty_draw_args_name =
-      `shadow_dirty_meshlet_draw_args_view_${view_index}_clipmap_${clipmap_index}`;
+    const dirty_meshlet_list_name = `shadow_dirty_meshlet_list_view_${view_index}_clipmap_${clipmap_index}`;
+    const dirty_draw_args_name = `shadow_dirty_meshlet_draw_args_view_${view_index}_clipmap_${clipmap_index}`;
 
     this.shadow_meshlet_lists.set(
       view_index,
@@ -113,11 +118,7 @@ export class ShadowCuller extends InstanceCuller {
         name: raw_meshlet_list_name,
         raw_data: new Uint32Array(meshlet_list_capacity * 4),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        force: should_force_buffer_resize(
-          raw_meshlet_list_name,
-          required_meshlet_list_size,
-          force
-        ),
+        force: should_force_buffer_resize(raw_meshlet_list_name, required_meshlet_list_size, force),
       })
     );
     this.shadow_meshlet_draw_args.set(
@@ -173,13 +174,22 @@ export class ShadowCuller extends InstanceCuller {
           const cull_data_buffer = this.cull_data_buffers.get(view_index, clipmap_index);
           const cull_data_buffer_phys = graph.get_physical_buffer(cull_data_buffer);
           if (cull_data_buffer_phys) {
-            cull_data_buffer_phys.write(new Uint32Array([adjusted_draw_count, view_index, clipmap_index]));
+            cull_data_buffer_phys.write(
+              new Uint32Array([adjusted_draw_count, view_index, clipmap_index, light_index])
+            );
           }
 
-          const shadow_meshlet_param_buffer = this.shadow_meshlet_param_buffers.get(view_index, clipmap_index);
-          const shadow_meshlet_param_buffer_phys = graph.get_physical_buffer(shadow_meshlet_param_buffer);
+          const shadow_meshlet_param_buffer = this.shadow_meshlet_param_buffers.get(
+            view_index,
+            clipmap_index
+          );
+          const shadow_meshlet_param_buffer_phys = graph.get_physical_buffer(
+            shadow_meshlet_param_buffer
+          );
           if (shadow_meshlet_param_buffer_phys) {
-            shadow_meshlet_param_buffer_phys.write(new Uint32Array([view_index, clipmap_index, light_index, meshlet_count]));
+            shadow_meshlet_param_buffer_phys.write(
+              new Uint32Array([view_index, clipmap_index, light_index, meshlet_count])
+            );
           }
         }
       }
@@ -254,7 +264,7 @@ export class ShadowCuller extends InstanceCuller {
         const pt_image = graph.get_physical_image(this.additional_data.page_table);
         const x_groups = Math.ceil(pt_image.config.width / 8);
         const y_groups = Math.ceil(pt_image.config.height / 8);
-        const z_groups = Math.ceil(pt_image.config.depth / 4);
+        const z_groups = this.additional_data.light_count;
         pass.dispatch(x_groups, y_groups, z_groups);
       }
     );
@@ -284,7 +294,9 @@ export class ShadowCuller extends InstanceCuller {
           if (shadow_meshlet_draw_args_phys) {
             shadow_meshlet_draw_args_phys.write(meshlet_draw_args_reset_data);
           }
-          const dirty_shadow_meshlet_draw_args_phys = graph.get_physical_buffer(dirty_shadow_meshlet_draw_args);
+          const dirty_shadow_meshlet_draw_args_phys = graph.get_physical_buffer(
+            dirty_shadow_meshlet_draw_args
+          );
           if (dirty_shadow_meshlet_draw_args_phys) {
             dirty_shadow_meshlet_draw_args_phys.write(meshlet_draw_args_reset_data);
           }

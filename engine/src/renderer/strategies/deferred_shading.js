@@ -849,7 +849,8 @@ export class DeferredShadingStrategy {
           main_smra_image,
           prev_lighting,
           main_hzb_image,
-          this.force_recreate
+          this.force_recreate,
+          draw_count > 0 && gi_enabled && gi_strategy_type === GIStrategyType.RTGI ? this.gi : null
         );
       }
 

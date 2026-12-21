@@ -101,3 +101,40 @@ test("explicit upload and pixel limits still apply and oversized mips make progr
   assert.equal(drain({ pixels_per_frame: 4 * 1024 * 1024 }, true), 22);
   assert.equal(drain({ pixels_per_frame: 1 }, true, 1), 11);
 });
+
+test("deferred texture pool growth preserves uploads into previously unused layers", () => {
+  const commands = [];
+  const renderer = {
+    device: { limits: { maxTextureArrayLayers: 256 } },
+    enqueue_pre_commands: (_, callback) => commands.push(callback),
+    execution_queue: { push_execution() {} },
+    mark_bind_groups_dirty() {},
+  };
+  const { TextureArrayPool } = load_module("renderer/texture_pool.js", "TextureArrayPool", {
+    Renderer: { get: () => renderer },
+    Texture: {
+      create(config) {
+        return {
+          layers: new Uint32Array(config.depth),
+          rename() {},
+          copy_texture(_, source, count) {
+            this.layers.set(source.layers.subarray(0, count));
+          },
+        };
+      },
+    },
+    GPUTextureUsage: {},
+    global_dispatcher: { dispatch() {} },
+    Name: { from: (name) => name },
+    MAX_BUFFERED_FRAMES: 3,
+  });
+  const pool = new TextureArrayPool({ pool_key: "albedo" });
+  pool.texture.layers[pool.allocate()] = 1;
+  pool.ensure_capacity(16);
+  pool.texture.layers[pool.allocate()] = 2;
+  pool.ensure_capacity(32);
+  pool.texture.layers[pool.allocate()] = 3;
+
+  for (const command of commands) command();
+  assert.deepEqual([...pool.texture.layers.subarray(0, 3)], [1, 2, 3]);
+});

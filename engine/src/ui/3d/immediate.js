@@ -620,6 +620,14 @@ function push_quad(
     [0, 0, 0, 0]
   );
   const border_color = color_to_vec4(config.border_color, border.color);
+  if (
+    fill_color[3] <= 0 &&
+    (border.width <= 0 || border_color[3] <= 0) &&
+    !config.material_id &&
+    !config.material_template
+  ) {
+    return -1;
+  }
 
   const world = local_rect_to_world(root, x, y, width, height, depth);
   return push_command(
