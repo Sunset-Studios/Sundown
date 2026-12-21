@@ -134,8 +134,8 @@ fn surface_cache_matches(delta: vec3<f32>, packed_normal: u32, cell_packed_norma
     return dot(normal, cell_normal) >= 0.95 && gap <= min(cell_size * 0.01, 0.0075);
 }
 
-// A short ray cannot establish visibility to an anchor farther away than its
-// hit. Long rays and the debug view use the whole geometrically compatible cell.
+// Prefer nearby anchors for short rays without discarding the only compatible
+// estimate. Long rays and the debug view use the whole geometrically compatible cell.
 fn surface_cache_support(delta: vec3<f32>, distance: f32, width: f32) -> f32 {
     if distance >= width {
         return 1.0;
@@ -143,7 +143,7 @@ fn surface_cache_support(delta: vec3<f32>, distance: f32, width: f32) -> f32 {
     let extent = abs(delta);
     let span = max(max(extent.x, extent.y), extent.z);
     let reach = max(distance, RTGI_RAY_BIAS);
-    let local = 1.0 - smoothstep(reach * 0.5, reach, span);
+    let local = reach / max(reach, span);
     return mix(local, 1.0, smoothstep(width * 0.5, width, distance));
 }
 
