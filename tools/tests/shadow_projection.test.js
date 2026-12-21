@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { WgslExec, WgslParser } from "wgsl_reflect/wgsl_reflect.module.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mat4, vec3 } from "gl-matrix";
@@ -30,5 +32,49 @@ test("directional shadow rotation stays fixed and translation tracks whole texel
       }
       assert.ok(projected_center[2] > 0 && projected_center[2] < 1);
     }
+  }
+});
+
+test("cached shadow tiles refresh only when snapped movement changes their world texels", () => {
+  const shader = readFileSync(
+    new URL("../../assets/engine/shaders/shadow/as_vsm/evict_unused_pages.wgsl", import.meta.url),
+    "utf8"
+  );
+  const helper = shader.slice(shader.indexOf("fn vsm_tile_wrapped"), shader.indexOf("@compute"));
+  const source = `
+    ${helper}
+    @group(0) @binding(0) var<storage, read> translations: array<vec4<f32>>;
+    @group(0) @binding(1) var<storage, read_write> results: array<u32>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+        let offset = translations[id.x];
+        let first = vec2<f32>(f32(id.y), f32(id.z)) * 128.0;
+        let wrapped = vsm_tile_wrapped(first, 128.0, 4096.0, offset.xy, offset.zw);
+        results[id.x * 1024u + id.y * 32u + id.z] = select(0u, 1u, wrapped);
+    }`;
+  const cases = [
+    [0, 0, 1, -1],
+    [37, -42, 37, -42],
+    [129, -150, 127, -149],
+    [1, -2, 4097, -2],
+  ];
+  const results = new Uint32Array(cases.length * 1024);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", [cases.length, 32, 32], {
+    0: { 0: new Float32Array(cases.flat()), 1: results },
+  });
+  function crosses(tile, before, after) {
+    for (let p = tile * 128; p < (tile + 1) * 128; p++) {
+      if (Math.floor((p + before) / 4096) !== Math.floor((p + after) / 4096)) return true;
+    }
+    return false;
+  }
+  for (const [i, [x0, y0, x1, y1]] of cases.entries()) {
+    for (let x = 0; x < 32; x++)
+      for (let y = 0; y < 32; y++) {
+        assert.equal(
+          results[i * 1024 + x * 32 + y],
+          Number(crosses(x, x0, x1) || crosses(y, y0, y1)),
+          `movement ${i} tile ${x},${y}`
+        );
+      }
   }
 });

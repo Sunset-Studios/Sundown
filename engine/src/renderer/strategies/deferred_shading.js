@@ -786,6 +786,7 @@ export class DeferredShadingStrategy {
       if (shadows_enabled) {
         this.as_vsm.add_passes(render_graph, {
           depth_texture: main_depth_image,
+          motion_emissive_texture: main_motion_emissive_image,
           entity_flags: entity_flags,
           aabb_bounds: aabb_bounds,
           lights: lights,
@@ -883,6 +884,8 @@ export class DeferredShadingStrategy {
         shadow_page_table: this.as_vsm.page_table,
         shadow_page_offset: this.as_vsm.page_offset,
         shadow_settings: this.as_vsm.settings_buf,
+        visibility_entity_image,
+        visibility_surface_image,
         ao_enabled,
         ao_texture: this.ao.ao_texture,
         bent_normal_texture: this.ao.bent_normal_texture,

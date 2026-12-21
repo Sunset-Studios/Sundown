@@ -90,14 +90,6 @@ export class ShadowCuller extends InstanceCuller {
     const meshlet_list_capacity = Math.max(meshlet_count, 1);
     const required_meshlet_list_size = meshlet_list_capacity * 4 * Uint32Array.BYTES_PER_ELEMENT;
 
-    const draw_cull_data = render_graph.create_buffer({
-      name: `shadow_draw_cull_data_view_${view_index}_clipmap_${clipmap_index}`,
-      raw_data: new Uint32Array([Math.max(draw_count, 1), view_index, clipmap_index, light_index]),
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      force,
-    });
-    this.cull_data_buffers.set(view_index, clipmap_index, draw_cull_data);
-
     const meshlet_params = render_graph.create_buffer({
       name: `shadow_meshlet_params_view_${view_index}_clipmap_${clipmap_index}`,
       raw_data: new Uint32Array([view_index, clipmap_index, light_index, meshlet_count]),
@@ -158,7 +150,6 @@ export class ShadowCuller extends InstanceCuller {
   }
 
   init_views(render_graph, draw_count) {
-    const adjusted_draw_count = Math.max(draw_count, 1);
     const meshlet_count = Math.max(this.additional_data.meshlet_count ?? 0, 1);
 
     render_graph.add_pass(
@@ -170,14 +161,6 @@ export class ShadowCuller extends InstanceCuller {
           const view_index = this.registered_views.get(i);
           const clipmap_index = this.registered_clipmaps.get(i);
           const light_index = this.registered_light_indices.get(view_index, clipmap_index) ?? 0;
-
-          const cull_data_buffer = this.cull_data_buffers.get(view_index, clipmap_index);
-          const cull_data_buffer_phys = graph.get_physical_buffer(cull_data_buffer);
-          if (cull_data_buffer_phys) {
-            cull_data_buffer_phys.write(
-              new Uint32Array([adjusted_draw_count, view_index, clipmap_index, light_index])
-            );
-          }
 
           const shadow_meshlet_param_buffer = this.shadow_meshlet_param_buffers.get(
             view_index,
@@ -206,20 +189,10 @@ export class ShadowCuller extends InstanceCuller {
   dispatch_culling(render_graph, draw_count, lights_dirtied) {
     const meshlet_count = Math.max(this.additional_data.meshlet_count ?? 0, 0);
 
-    if (!lights_dirtied) {
+    if (!lights_dirtied && meshlet_count > 0) {
       for (let i = 0; i < this.registered_views.length; ++i) {
         const view_index = this.registered_views.get(i);
         const clipmap_index = this.registered_clipmaps.get(i);
-        const visible_buf_no_occlusion = this.prev_culler.get_visibility_buffer(
-          view_index,
-          clipmap_index
-        );
-        // A view that the previous culler did not render this frame has no
-        // visibility buffer to classify.
-        if (visible_buf_no_occlusion === undefined) continue;
-
-        const draw_cull_data = this.cull_data_buffers.get(view_index, clipmap_index);
-
         render_graph.add_pass(
           `dirty_movable_entities_${view_index}_clipmap_${clipmap_index}`,
           RenderPassFlags.Compute,
@@ -227,21 +200,26 @@ export class ShadowCuller extends InstanceCuller {
             shader_setup: compute_dirty_movable_entities_shader_setup,
             inputs: [
               this.additional_data.entity_transforms,
-              visible_buf_no_occlusion,
+              this.additional_data.meshlet_instances,
               this.additional_data.object_instances,
-              draw_cull_data,
+              this.shadow_meshlet_param_buffers.get(view_index, clipmap_index),
               this.additional_data.vsm_settings,
               this.additional_data.entity_flags,
               this.additional_data.bitmask,
               this.additional_data.entity_index_lookup,
               this.additional_data.page_table,
               this.additional_data.page_offset,
+              this.additional_data.meshlet_buffer,
             ],
-            outputs: [this.additional_data.page_table, this.additional_data.page_offset],
+            outputs: [
+              this.additional_data.page_table,
+              this.additional_data.page_offset,
+              this.additional_data.bitmask,
+            ],
           },
           (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            pass.dispatch(Math.ceil(draw_count / 256), 1, 1);
+            pass.dispatch(Math.ceil(meshlet_count / 256), 1, 1);
           }
         );
       }

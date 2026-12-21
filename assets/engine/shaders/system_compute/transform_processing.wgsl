@@ -33,7 +33,7 @@ struct SceneGraphLayerData {
 
 @compute @workgroup_size(256)
 fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    if (global_id.x >= scene_graph_layer_data.count) {
+    if global_id.x >= scene_graph_layer_data.count {
         return;
     }
 
@@ -50,7 +50,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
         scene_graph[entity_id_offset].y != -1
     );
 
-    if (entity_resolved >= arrayLength(&entity_flags)) {
+    if entity_resolved >= arrayLength(&entity_flags) {
         return;
     }
 
@@ -59,16 +59,16 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let scale = entity_scales[entity_resolved];
     let flag = entity_flags[entity_resolved];
 
-    if ((flag & EF_INTERACTIVE) != 0u) {
+    if 0u != (flag & EF_INTERACTIVE) {
         return;
     }
 
     var parent_transform = identity_matrix;
 
-    if (parent_resolved < MAX_UINT) {
+    if parent_resolved < MAX_UINT {
         parent_transform = entity_transforms[parent_resolved].transform;
 
-        if ((flag & EF_IGNORE_PARENT_ROTATION) != 0) {
+        if 0u != (flag & EF_IGNORE_PARENT_ROTATION) {
             // Extract translation from parent transform
             let parent_translation = vec3<f32>(parent_transform[3].xyz);
             let parent_scale = vec3<f32>(parent_transform[0].x, parent_transform[1].y, parent_transform[2].z);
@@ -80,7 +80,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 parent_translation.x, parent_translation.y, parent_translation.z, 1.0
             );
         }
-        if ((flag & EF_IGNORE_PARENT_SCALE) != 0) {
+        if 0u != (flag & EF_IGNORE_PARENT_SCALE) {
             // Create a new parent transform that only has translation and rotation
             parent_transform[0] = parent_transform[0] / max(length(vec3<f32>(parent_transform[0].xyz)), 1e-6);
             parent_transform[1] = parent_transform[1] / max(length(vec3<f32>(parent_transform[1].xyz)), 1e-6);
@@ -128,5 +128,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     entity_transform.transpose_inverse_model_matrix = transpose(inverse4x4(transform));
 
     entity_transforms[entity_resolved] = entity_transform;
-    entity_flags[entity_resolved] = new_flag;
+    let previous = entity_transform.prev_transform;
+    let world_changed = any(previous[0] != transform[0]) || any(previous[1] != transform[1]) || any(previous[2] != transform[2]) || any(previous[3] != transform[3]);
+    entity_flags[entity_resolved] = new_flag | select(0u, EF_MOVED, world_changed);
 }

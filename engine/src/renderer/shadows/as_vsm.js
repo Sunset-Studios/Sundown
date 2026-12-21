@@ -228,10 +228,8 @@ const render_shader_setup = {
     cull_mode: "none",
   },
   depth_stencil_compare_op: "greater",
-  // Reverse-Z: move stored caster depth away from the light. The slope term
-  // covers the one-texel 3x3 PCF footprint without a world-space normal offset.
+  // Receiver-plane PCF handles slope. Only offset reverse-Z rasterization roundoff.
   depth_bias: -2,
-  depth_slope_scale: -2.0,
 };
 
 const text_render_shader_setup = {
@@ -381,6 +379,7 @@ export class AdaptiveSparseVirtualShadowMaps {
     render_graph,
     {
       depth_texture,
+      motion_emissive_texture,
       entity_flags,
       aabb_bounds,
       dense_lights_buffer,
@@ -578,6 +577,7 @@ export class AdaptiveSparseVirtualShadowMaps {
           this.light_shadow_idx_buf,
           dense_lights_buffer,
           this.page_table,
+          motion_emissive_texture,
         ],
         outputs: [this.bitmask_buf, this.page_table],
         shader_setup: feedback_shader_setup,
@@ -620,6 +620,8 @@ export class AdaptiveSparseVirtualShadowMaps {
           this.light_shadow_idx_buf,
           dense_lights_buffer,
           this.eviction_counter_buf,
+          this.page_offset,
+          this.light_view_buf,
         ],
         outputs: [this.page_table, this.eviction_counter_buf],
         shader_setup: evict_unused_tiles_shader_setup,
@@ -835,7 +837,13 @@ export class AdaptiveSparseVirtualShadowMaps {
 
     // Debug AS-VSM views
     if (debug_view !== DebugDrawType.None) {
-      this.add_debug_passes(render_graph, force_recreate, debug_view, depth_texture);
+      this.add_debug_passes(
+        render_graph,
+        force_recreate,
+        debug_view,
+        depth_texture,
+        motion_emissive_texture
+      );
     }
 
     // ────────────────────────────────────────────────────────────────
@@ -942,7 +950,13 @@ export class AdaptiveSparseVirtualShadowMaps {
   }
 
   #debug_dirty_shadow_meshlet_params = [];
-  add_debug_passes(render_graph, force_recreate, debug_view, depth_texture) {
+  add_debug_passes(
+    render_graph,
+    force_recreate,
+    debug_view,
+    depth_texture,
+    motion_emissive_texture
+  ) {
     const renderer = Renderer.get();
     const image_extent = renderer.get_canvas_resolution();
     // Debug AS-VSM views
@@ -1003,6 +1017,9 @@ export class AdaptiveSparseVirtualShadowMaps {
             this.light_view_buf,
             this.shadow_atlas_buf,
             this.page_offset,
+            motion_emissive_texture,
+            this.debug_visibility_entity_image,
+            this.debug_visibility_surface_image,
           ],
           outputs: [this.debug_tile_overlay_image],
           shader_setup: debug_tile_overlay_shader_setup,
@@ -1052,6 +1069,9 @@ export class AdaptiveSparseVirtualShadowMaps {
             this.light_view_buf,
             this.shadow_atlas_buf,
             this.page_offset,
+            motion_emissive_texture,
+            this.debug_visibility_entity_image,
+            this.debug_visibility_surface_image,
           ],
           outputs: [this.debug_dirty_tiles_image],
           shader_setup: debug_dirty_tiles_shader_setup,

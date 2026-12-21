@@ -462,7 +462,8 @@ fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOut
     output.albedo = vec4<f32>(output.albedo.rgb * alpha, alpha) * weight;
 #else
     output.motion_emissive.z = visibility_encode_position_correction(
-        world_position.xyz,
+        world_position0.xyz,
+        face,
         screen_uv,
         material_input.device_depth,
         view_index

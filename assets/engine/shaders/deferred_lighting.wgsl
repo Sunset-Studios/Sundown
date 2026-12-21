@@ -1,5 +1,6 @@
 #include "common.wgsl"
 #include "lighting_common.wgsl"
+#include "visibility/visibility_position_correction.wgsl"
 #include "shadow/shadows_sampling.wgsl"
 
 // ------------------------------------------------------------------------------------
@@ -23,9 +24,11 @@
     @group(1) @binding(11) var page_table: texture_storage_2d_array<r32uint, read>;
     @group(1) @binding(12) var page_offset: texture_storage_2d_array<rgba32float, read>;
     @group(1) @binding(13) var<uniform> vsm_settings: ASVSMSettings;
+    @group(1) @binding(14) var visibility_entity_texture: texture_2d<u32>;
+    @group(1) @binding(15) var visibility_surface_texture: texture_2d<u32>;
     #if AO_ENABLED
-      @group(1) @binding(14) var ao_texture: texture_2d<f32>;
-      @group(1) @binding(15) var bent_normal_texture: texture_2d<f32>;
+      @group(1) @binding(16) var ao_texture: texture_2d<f32>;
+      @group(1) @binding(17) var bent_normal_texture: texture_2d<f32>;
     #endif
   #else
     #if AO_ENABLED
@@ -39,10 +42,12 @@
     @group(1) @binding(8) var page_table: texture_storage_2d_array<r32uint, read>;
     @group(1) @binding(9) var page_offset: texture_storage_2d_array<rgba32float, read>;
     @group(1) @binding(10) var<uniform> vsm_settings: ASVSMSettings;
+    @group(1) @binding(11) var visibility_entity_texture: texture_2d<u32>;
+    @group(1) @binding(12) var visibility_surface_texture: texture_2d<u32>;
 
     #if AO_ENABLED
-      @group(1) @binding(11) var ao_texture: texture_2d<f32>;
-      @group(1) @binding(12) var bent_normal_texture: texture_2d<f32>;
+      @group(1) @binding(13) var ao_texture: texture_2d<f32>;
+      @group(1) @binding(14) var bent_normal_texture: texture_2d<f32>;
     #endif
   #else
     #if AO_ENABLED
@@ -99,7 +104,8 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     var tex_albedo = textureSample(albedo_texture, global_sampler, uv);
     var albedo = tex_albedo.rgb;
 
-    var tex_motion = textureSample(motion_emissive_texture, global_sampler, uv);
+    let pixel = vec2<i32>(v_out.position.xy);
+    let tex_motion = textureLoad(motion_emissive_texture, pixel, 0);
     var emissive = tex_motion.w;
 
     var tex_normal = textureSample(normal_texture, global_sampler, uv);
@@ -122,9 +128,12 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
 #endif
 
     let view_index = u32(frame_info.view_index);
-    let full_resolution = vec2<u32>(u32(frame_info.resolution.x), u32(frame_info.resolution.y));
-    let depth = textureLoad(depth_texture, uv_to_coord(uv, full_resolution), 0).r;
-    var position = reconstruct_world_position(uv, depth, view_index);
+    let depth = textureLoad(depth_texture, pixel, 0).r;
+    let screen_uv = coord_to_uv(pixel, textureDimensions(depth_texture));
+    let position = visibility_reconstruct_corrected_position(screen_uv, depth, tex_motion.z, view_index);
+#if SHADOWS_ENABLED
+    let receiver_plane = vsm_receiver_plane(position, pixel, view_index);
+#endif
     var position4 = vec4<f32>(position, 1.0);
     var view_dir = normalize(view_buffer[view_index].view_position.xyz - position);
 
@@ -140,7 +149,7 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     gi_indirect_specular = textureSample(gi_indirect_specular_texture, global_sampler, uv).rgb;
   #if GI_INCLUDES_AO
     // RTGI alpha counts supported samples. A measured black surface is not a missing estimate.
-    let irradiance = textureLoad(gi_indirect_diffuse_texture, uv_to_coord(uv, full_resolution), 0);
+    let irradiance = textureLoad(gi_indirect_diffuse_texture, pixel, 0);
     gi_indirect_diffuse = select(ambient, irradiance.rgb, irradiance.a > 0.0);
     diffuse_ao = select(ao, material_ao, irradiance.a > 0.0);
   #else
@@ -160,8 +169,7 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
         var shadow_factor = 0.0;
 #if SHADOWS_ENABLED
         if (light.shadow_casting > 0.0 && light.shadow_index >= 0.0 && light.view_index >= 0.0) {
-            let depth = vsm_shadow_depth(position4, light_view_index, light_shadow_index, page_offset, vsm_settings);
-            let filter_res = vsm_sample_shadow(depth, position4, light_view_index, light_shadow_index, page_table, vsm_settings);
+            let filter_res = vsm_sample_shadow(position4, receiver_plane, light_view_index, light_shadow_index, page_table, page_offset, vsm_settings);
             shadow_factor = 1.0 - select(1.0, filter_res.depth, filter_res.valid);
         }
 #endif

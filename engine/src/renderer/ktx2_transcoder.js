@@ -38,6 +38,28 @@ function select_first_mip(width, height, levels, max_dimension) {
   return first_mip;
 }
 
+// ETC1S can quantize the last color mip to a different hue. Box filter its parent
+// in the same UNORM space as the GPU sampler, before uploading the chain.
+function reduce_color_mip(parent, compressed) {
+  const rgba = new Uint8Array(4);
+  const count = parent.width * parent.height;
+  for (let channel = 0; channel < 4; channel++) {
+    let sum = 0;
+    for (let pixel = 0; pixel < count; pixel++) {
+      sum += parent.data[pixel * 4 + channel];
+    }
+    rgba[channel] = Math.round(sum / count);
+  }
+  if (!compressed) return rgba;
+
+  // BC7 mode 5: zero indices select endpoint 0 (7-bit RGB, 8-bit alpha).
+  const block = new Uint8Array(16);
+  const bits = new DataView(block.buffer);
+  bits.setUint32(0, (1 << 5) | ((rgba[0] >> 1) << 8) | ((rgba[1] >> 1) << 22), true);
+  bits.setUint32(4, ((rgba[2] >> 1) << 4) | (rgba[3] << 18), true);
+  return block;
+}
+
 export async function transcode_ktx2(ktx2_bytes, options = {}) {
   const basis = await get_basis_module();
   const transcoder = basis.createKTX2Transcoder();
@@ -85,7 +107,27 @@ export async function transcode_ktx2(ktx2_bytes, options = {}) {
         throw new Error(`Basis Universal failed to transcode KTX2 mip ${source_level}.`);
       }
 
-      const data = result.data.slice();
+      let data;
+      if (
+        options.texture_usage === "color" &&
+        level > 0 &&
+        result.width === 1 &&
+        result.height === 1
+      ) {
+        const parent = options.supports_bc
+          ? transcoder.transcodeImageLevel({
+              format: TranscoderTextureFormat.cTFRGBA32,
+              level: source_level - 1,
+            })
+          : mip_chain[level - 1];
+        if (!parent) {
+          throw new Error(`Basis Universal failed to decode color mip ${source_level - 1}.`);
+        }
+        data = reduce_color_mip(parent, options.supports_bc);
+      } else {
+        data = result.data.slice();
+      }
+
       const blocks_per_row = Math.max(1, Math.ceil(result.width / 4));
       const block_rows = Math.max(1, Math.ceil(result.height / 4));
       mip_chain.push({
