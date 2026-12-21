@@ -20,7 +20,7 @@ fn traverse_tlas_bvh(
 ) {
     bvh_stack_lane = local_idx;
     let ray_count = arrayLength(&rays);
-    if (global_id.x >= ray_count) { return; }
+    if global_id.x >= ray_count { return; }
 
     var ray = rays[global_id.x];
     let tlas_only = ray.inv_direction.w > 0.5;
@@ -28,15 +28,17 @@ fn traverse_tlas_bvh(
     let hit_result = trace_ray_closest_tlas(&ray, tlas_only);
 
     var hit: RayHit;
-    if (hit_result.has_hit != 0u) {
+    if hit_result.has_hit != 0u {
         let prim_store = hit_result.prim_store;
+        // Reserve zero for misses and unread results, including when row zero is live.
+        let encoded_row = f32(prim_store + 1u);
         let entity_resolved = entity_index_lookup[prim_store];
         let instance_transform = compact_transforms[entity_resolved];
 
-        if (tlas_only) {
+        if tlas_only {
             let p_world = ray.origin_and_tmin.xyz + ray.direction_and_tmax.xyz * hit_result.t_hit;
             hit.position_and_t = vec4<f32>(p_world, f32(hit_result.t_hit));
-            hit.normal_and_user_data = vec4<f32>(vec3<f32>(0.0), f32(hit_result.prim_store));
+            hit.normal_and_user_data = vec4<f32>(vec3<f32>(0.0), encoded_row);
         } else {
             var ray_local = build_local_ray_from_instance(
                 &ray,
@@ -71,9 +73,7 @@ fn traverse_tlas_bvh(
             let u_bc = (d11 * d20 - d01 * d21) / denom;
             let w_bc = 1.0 - u_bc - v_bc;
 
-            let n_local = vertex0.normal.xyz * w_bc +
-                vertex1.normal.xyz * u_bc +
-                vertex2.normal.xyz * v_bc;
+            let n_local = vertex0.normal.xyz * w_bc + vertex1.normal.xyz * u_bc + vertex2.normal.xyz * v_bc;
             var world_n = safe_normalize(
                 transform_local_direction_from_instance(instance_transform, n_local)
             );
@@ -82,7 +82,7 @@ fn traverse_tlas_bvh(
             world_n = select(world_n, -world_n, ray_is_backfacing);
 
             hit.position_and_t = vec4<f32>(p_world, f32(hit_result.t_hit));
-            hit.normal_and_user_data = vec4<f32>(world_n, f32(hit_result.prim_store));
+            hit.normal_and_user_data = vec4<f32>(world_n, encoded_row);
         }
     }
 

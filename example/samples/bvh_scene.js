@@ -69,6 +69,7 @@ export class BVHScene extends Scene {
   last_ray_origin = null;
   last_ray_direction = null;
   last_ray = null;
+  last_hit = null;
 
   init(parent_context) {
     super.init(parent_context);
@@ -143,13 +144,12 @@ export class BVHScene extends Scene {
       billboard: false,
     });
 
-    this.handle_input();
-
     // Run a raycast every frame from mouse position
     if (this.entities.length > 0) {
       this.run_raycast();
     }
 
+    this.handle_input();
     this.render_ui();
   }
 
@@ -202,8 +202,8 @@ export class BVHScene extends Scene {
     }
 
     // Add a new entity at the previous hit point
-    if (InputProvider.get_action(InputKey.K_Space) && this.last_ray) {
-      const hit = BVHRaycast.get_hit_result(this.last_ray);
+    if (InputProvider.get_action(InputKey.K_Space) && this.last_hit) {
+      const hit = this.last_hit;
 
       // Create entity at hit point
       const entity = spawn_mesh_entity(
@@ -228,6 +228,7 @@ export class BVHScene extends Scene {
       }
 
       this.selected_entity = null;
+      this.last_hit = null;
     }
   }
 
@@ -275,7 +276,9 @@ export class BVHScene extends Scene {
     const previous_selected_entity = this.selected_entity;
 
     // Highlight the selected entity by writing to the material buffer
-    this.selected_entity = EntityManager.get_entity_from_id(hit.user_data);
+    this.selected_entity =
+      hit.user_data >= 0 ? EntityManager.get_entity_from_row(hit.user_data) : null;
+    this.last_hit = this.selected_entity ? hit : null;
 
     if (previous_selected_entity === this.selected_entity) {
       return;
@@ -310,9 +313,9 @@ export class BVHScene extends Scene {
     UI.panel(stats_panel_config, () => {
       UI.label("Raycast Results:", stats_label_config);
 
-      if (this.last_ray) {
-        const hit = BVHRaycast.get_hit_result(this.last_ray);
-        UI.label(`Hit Entity: ${hit.user_data}`, stats_label_config);
+      if (this.last_hit) {
+        const hit = this.last_hit;
+        UI.label(`Hit Entity: ${this.selected_entity.id}`, stats_label_config);
         UI.label(`Distance: ${hit.distance.toFixed(2)}`, stats_label_config);
 
         const pos_text = `Position: [${hit.position[0].toFixed(2)}, ${hit.position[1].toFixed(2)}, ${hit.position[2].toFixed(2)}]`;
@@ -352,8 +355,8 @@ export class BVHScene extends Scene {
 
       const add_one_button = UI.button("Add Object", button_config);
       if (add_one_button.clicked) {
-        if (this.last_ray) {
-          const hit = BVHRaycast.get_hit_result(this.last_ray);
+        if (this.last_hit) {
+          const hit = this.last_hit;
           const entity = spawn_mesh_entity(
             hit.position,
             quat.fromEuler(quat.create(), 0, 0, 0),
@@ -374,6 +377,7 @@ export class BVHScene extends Scene {
             this.entities.splice(index, 1);
           }
           this.selected_entity = null;
+          this.last_hit = null;
         }
       }
 

@@ -74,14 +74,14 @@ export class Ray {
 
 export class RaycastHit {
   constructor() {
-    this.user_data = 0;
+    this.user_data = -1;
     this.distance = Infinity;
     this.position = [0, 0, 0];
     this.normal = [0, 0, 0];
   }
 
   reset() {
-    this.user_data = 0;
+    this.user_data = -1;
     this.distance = Infinity;
     this.position = [0, 0, 0];
     this.normal = [0, 0, 0];
@@ -173,10 +173,7 @@ export class BVHRaycast {
     // -------------------------------------------------------------------
     const bvh_buffers = BVH.to_gpu_data();
 
-    const bounds_gpu = EntityManager.get_fragment_gpu_buffer(
-      TransformFragment,
-      bounds_name
-    );
+    const bounds_gpu = EntityManager.get_fragment_gpu_buffer(TransformFragment, bounds_name);
 
     const compact_transforms = TransformProcessor.get_compact_transforms_buffer();
 
@@ -199,7 +196,9 @@ export class BVHRaycast {
         entity_index_map_buffer.buffer,
       ],
       [this.hits_buffer],
-      Math.ceil(this.pending_rays.length / 128), 1, 1,
+      Math.ceil(this.pending_rays.length / 128),
+      1,
+      1,
       "traverse_tlas_bvh"
     );
 
@@ -229,7 +228,7 @@ export class BVHRaycast {
     hit.normal[0] = this.last_hit_results[base + 4];
     hit.normal[1] = this.last_hit_results[base + 5];
     hit.normal[2] = this.last_hit_results[base + 6];
-    hit.user_data = this.last_hit_results[base + 7];
+    hit.user_data = this.last_hit_results[base + 7] - 1;
     return hit;
   }
 
