@@ -105,6 +105,7 @@ async function load_ktx2_texture_data(ktx2, original_paths, payload, signal, pos
     const bytes = await fetch_texture_bytes(url, signal);
     signal?.throwIfAborted?.();
     const transcoded = await transcode_ktx2(bytes, {
+      texture_usage: payload.texture_usage,
       supports_bc: payload.supports_bc === true,
       max_dimension: payload.max_texture_dimension,
       no_mips: payload.no_mips,

@@ -1,15 +1,16 @@
 #include "common.wgsl"
+#include "visibility/visibility_common.wgsl"
 #include "shadow/shadows_common.wgsl"
 
 // ------------------------------------------------------------------------------------
 // Data Structures
 // ------------------------------------------------------------------------------------ 
 
-struct DrawCullData {
-    draw_count: u32,
+struct ShadowMeshletCullParams {
     view_index: u32,
     clipmap_index: u32,
     shadow_index: u32,
+    meshlet_count: u32,
 }
 
 // ------------------------------------------------------------------------------------
@@ -17,163 +18,74 @@ struct DrawCullData {
 // ------------------------------------------------------------------------------------ 
 
 @group(1) @binding(0) var<storage, read> entity_transforms: array<EntityTransform>;
-@group(1) @binding(1) var<storage, read> visible_object_instances_no_occlusion: array<i32>;
+@group(1) @binding(1) var<storage, read> meshlet_instances: array<MeshletInstance>;
 @group(1) @binding(2) var<storage, read> object_instances: array<ObjectInstance>;
-@group(1) @binding(3) var<uniform> draw_cull_data: DrawCullData;
+@group(1) @binding(3) var<uniform> params: ShadowMeshletCullParams;
 @group(1) @binding(4) var<uniform> vsm_settings: ASVSMSettings;
 @group(1) @binding(5) var<storage, read> entity_flags: array<u32>;
-@group(1) @binding(6) var<storage, read> bitmask: array<u32>;
+// Last consumer of feedback: claim each visible page once across overlapping meshlets and poses.
+@group(1) @binding(6) var<storage, read_write> bitmask: array<atomic<u32>>;
 @group(1) @binding(7) var<storage, read> entity_index_lookup: array<u32>;
 @group(1) @binding(8) var page_table: texture_storage_2d_array<r32uint, read_write>;
 @group(1) @binding(9) var page_offset: texture_storage_2d_array<rgba32float, write>;
+@group(1) @binding(10) var<storage, read> meshlets: array<MeshletRecord>;
 
 // ------------------------------------------------------------------------------------
 // Helper Functions
 // ------------------------------------------------------------------------------------ 
 
-// Function to mark a tile
-fn mark_tile(tx: u32, ty: u32, slice: u32, clipmap_index: u32, light_shadow_idx: u32, view: ptr<function, View>) {
-    let tile_coords = vec2<u32>(tx, ty);
-    let word_and_mask = vsm_get_virtual_tile_word_and_mask(
-        tile_coords,
-        clipmap_index,
-        light_shadow_idx,
-        vsm_settings
-    );
-    let word = word_and_mask.x;
-    let mask = word_and_mask.y;
-    let is_visible = (bitmask[word] & mask) != 0u;
-    if is_visible {
-        var pte = textureLoad(page_table, tile_coords, slice).r;
-        if !vsm_pte_is_resident(pte) { return; }
-        pte = vsm_pte_mark_dirty_lingering(pte);
-        textureStore(page_table, tile_coords, slice, vec4<u32>(pte));
-        textureStore(page_offset, tile_coords, slice, vec4<f32>(view.view_matrix[3]));
+// Project the local box onto the directional light's two clip axes without enumerating corners.
+fn mark_pose(transform: mat4x4<f32>, center: vec3<f32>, extent: vec3<f32>) {
+    let view_index = params.view_index;
+    let vp = view_buffer[view_index].view_projection_matrix;
+    let lod = params.clipmap_index;
+    let world = transform * vec4<f32>(center, 1.0);
+    let projected = vp * transform;
+    let radius = (abs(projected[0].xy) * extent.x + abs(projected[1].xy) * extent.y + abs(projected[2].xy) * extent.z) / f32(bitmask_pow2(lod));
+    let sample_center = vsm_calculate_sample_clip_value_from_world_pos(world, lod, vp, vsm_settings).xy;
+    let render_center = sample_center + vsm_snapped_translation_for_lod(vp, lod, vsm_settings).xy;
+    if any(abs(render_center) > vec2<f32>(1.0) + radius) {
+        return;
+    }
+
+    let count = i32(vsm_settings.virtual_tiles_per_row);
+    let tile_scale = 0.5 * f32(count);
+    let first = vec2<i32>(floor((sample_center - radius + 1.0) * tile_scale));
+    let last = vec2<i32>(floor((sample_center + radius + 1.0) * tile_scale));
+    let span = min(last - first + 1, vec2<i32>(count));
+    let slice = params.shadow_index * u32(vsm_settings.max_lods) + lod;
+    for (var y = 0; y < span.y; y++) {
+        for (var x = 0; x < span.x; x++) {
+            let tile = vec2<u32>(((first + vec2<i32>(x, y)) % count + count) % count);
+            let bits = vsm_get_virtual_tile_word_and_mask(tile, lod, params.shadow_index, vsm_settings);
+            let claimed = atomicAnd(&bitmask[bits.x], ~bits.y) & bits.y;
+            if claimed == 0u { continue; }
+            let pte = textureLoad(page_table, tile, slice).r;
+            if !vsm_pte_is_resident(pte) { continue; }
+            textureStore(page_table, tile, slice, vec4<u32>(vsm_pte_mark_dirty_lingering(pte)));
+            textureStore(page_offset, tile, slice, view_buffer[view_index].view_matrix[3]);
+        }
     }
 }
 
-// ------------------------------------------------------------------------------------
-// Compute Shader
-// ------------------------------------------------------------------------------------ 
-
 @compute @workgroup_size(256)
-fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 #if SHADOWS_ENABLED
-    let g_id = global_id.x;
-    if g_id >= u32(draw_cull_data.draw_count) {
-        return;
-    }
-    
-    // Early-out for invalid clip-level
-    let clipmap_index = draw_cull_data.clipmap_index;
-    if clipmap_index >= u32(vsm_settings.max_lods) {
-        return;
-    }
+    if gid.x >= params.meshlet_count || params.clipmap_index >= u32(vsm_settings.max_lods) { return; }
+    let instance = meshlet_instances[gid.x];
+    if instance.object_instance_index >= arrayLength(&object_instances) || instance.meshlet_index >= arrayLength(&meshlets) { return; }
+    let row = get_entity_row(object_instances[instance.object_instance_index].row);
+    if row >= arrayLength(&entity_index_lookup) { return; }
+    let entity = entity_index_lookup[row];
+    if entity >= arrayLength(&entity_flags) || (entity_flags[entity] & EF_MOVED) == 0u { return; }
 
-    // Resolve the visible instance
-    let object_instance_index = visible_object_instances_no_occlusion[g_id];
-    if object_instance_index == -1 {
-        return;
-    }
-
-    let light_shadow_idx = draw_cull_data.shadow_index;
-    let object_instance = object_instances[object_instance_index];
-    let entity_index = entity_index_lookup[get_entity_row(object_instance.row)];
-    if entity_index >= arrayLength(&entity_flags) {
-        return;
-    }
-
-    // Setup some view variables
-    var view = view_buffer[draw_cull_data.view_index];
-    let vp_matrix = view.view_projection_matrix;
-    let slice_idx = light_shadow_idx * u32(vsm_settings.max_lods) + clipmap_index;
-    let vtr_i = i32(vsm_settings.virtual_tiles_per_row);
-
-    let light_direction = normalize(view.view_direction.xyz);
-    let vp_clip = vsm_snapped_translation_for_lod(vp_matrix, clipmap_index, vsm_settings);
-
-    // TLAS bounds are compacted by active transform chunk, while entity_index is a
-    // sparse ECS row. The transform buffer preserves that row-addressed layout.
-    let entity_moved = (entity_flags[entity_index] & EF_MOVED) != 0u;
-    let entity_transform = entity_transforms[entity_index];
-
-    // Current world-space translation and oriented basis
-    let transform = entity_transform.transform;
-    let position = transform[3].xyz;
-
-    // Replace projection of corners and min/max computation with world-to-tile mapping
-    if entity_moved {
-        var min_render_clip = vec2<f32>(99999.0);
-        var max_render_clip = vec2<f32>(-99999.0);
-        var min_sample_clip = vec2<f32>(99999.0);
-        var max_sample_clip = vec2<f32>(-99999.0);
-
-        // Project all 8 world-space corners
-        for (var i = 0u; i < 8u; i = i + 1u) {
-            let sx = select(-1.0, 1.0, (i & 1u) != 0u);
-            let sy = select(-1.0, 1.0, (i & 2u) != 0u);
-            let sz = select(-1.0, 1.0, (i & 4u) != 0u);
-
-            let world = position + transform[0].xyz * sx + transform[1].xyz * sy + transform[2].xyz * sz;
-
-            let render_clip = vsm_calculate_render_clip_value_from_world_pos(
-                vec4<f32>(world, 1.0),
-                clipmap_index,
-                vp_matrix,
-                vsm_settings
-            ).xy;
-            let sample_clip = vsm_calculate_sample_clip_value_from_world_pos(
-                vec4<f32>(world, 1.0),
-                clipmap_index,
-                vp_matrix,
-                vsm_settings
-            ).xy;
-
-            min_render_clip = min(min_render_clip, render_clip);
-            max_render_clip = max(max_render_clip, render_clip);
-            min_sample_clip = min(min_sample_clip, sample_clip);
-            max_sample_clip = max(max_sample_clip, sample_clip);
-        }
-
-        // Early out if entirely outside the render clip bounds
-        if min_render_clip.x > 1.0 || min_render_clip.y > 1.0 || max_render_clip.x < -1.0 || max_render_clip.y < -1.0 {
-            return;
-        }
-
-        // Compute unwrapped UV range
-        let min_uv = min_sample_clip * 0.5 + 0.5;
-        let max_uv = max_sample_clip * 0.5 + 0.5;
-
-        let virtual_dim = vsm_settings.virtual_dim;
-        let tile_size = vsm_settings.tile_size;
-
-        // Conservative tile range with padding
-        let min_tile_x = i32(floor(min_uv.x * virtual_dim / tile_size));
-        let max_tile_x = i32(floor(max_uv.x * virtual_dim / tile_size));
-        let min_tile_y = i32(floor(min_uv.y * virtual_dim / tile_size));
-        let max_tile_y = i32(floor(max_uv.y * virtual_dim / tile_size));
-
-        // Compute spans
-        let span_x = max_tile_x - min_tile_x + 1;
-        let span_y = max_tile_y - min_tile_y + 1;
-        let tile_count = vtr_i;
-
-        // If invalid range, skip
-        if span_x <= 0 || span_y <= 0 {
-            return;
-        }
-
-        let wrapped_span_x = min(span_x, tile_count);
-        let wrapped_span_y = min(span_y, tile_count);
-
-        // Loop over the unique wrapped tile range instead of broadening to the whole clipmap.
-        for (var ty = 0; ty < wrapped_span_y; ty = ty + 1) {
-            let wrapped_ty = (((min_tile_y + ty) % tile_count) + tile_count) % tile_count;
-            for (var tx = 0; tx < wrapped_span_x; tx = tx + 1) {
-                let wrapped_tx = (((min_tile_x + tx) % tile_count) + tile_count) % tile_count;
-                mark_tile(u32(wrapped_tx), u32(wrapped_ty), slice_idx, clipmap_index, light_shadow_idx, &view);
-            }
-        }
+    let meshlet = meshlets[instance.meshlet_index];
+    let center = (meshlet.bounds_min.xyz + meshlet.bounds_max.xyz) * 0.5;
+    let extent = (meshlet.bounds_max.xyz - meshlet.bounds_min.xyz) * 0.5;
+    let poses = entity_transforms[entity];
+    mark_pose(poses.transform, center, extent);
+    if poses.prev_transform[3].w != 0.0 {
+        mark_pose(poses.prev_transform, center, extent);
     }
 #endif
 }

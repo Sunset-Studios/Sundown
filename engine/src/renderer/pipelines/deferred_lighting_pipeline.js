@@ -67,6 +67,8 @@ export class DeferredLightingPipeline {
       shadow_page_table,
       shadow_page_offset,
       shadow_settings,
+      visibility_entity_image,
+      visibility_surface_image,
       ao_enabled,
       ao_texture,
       bent_normal_texture,
@@ -103,7 +105,14 @@ export class DeferredLightingPipeline {
       lighting_inputs.push(gi_direct_texture, gi_diffuse_texture, gi_specular_texture);
     }
     if (shadows_enabled) {
-      lighting_inputs.push(shadow_atlas, shadow_page_table, shadow_page_offset, shadow_settings);
+      lighting_inputs.push(
+        shadow_atlas,
+        shadow_page_table,
+        shadow_page_offset,
+        shadow_settings,
+        visibility_entity_image,
+        visibility_surface_image
+      );
     }
     if (ao_enabled) {
       lighting_inputs.push(ao_texture, bent_normal_texture);

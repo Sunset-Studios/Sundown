@@ -138,3 +138,35 @@ test("deferred texture pool growth preserves uploads into previously unused laye
   for (const command of commands) command();
   assert.deepEqual([...pool.texture.layers.subarray(0, 3)], [1, 2, 3]);
 });
+
+test("KTX2 color tails preserve the parent average in RGBA8 and BC7 without changing data maps", async () => {
+  const parent = new Uint8Array([
+    30, 40, 164, 255, 32, 40, 168, 255, 32, 40, 168, 0, 34, 40, 176, 0,
+  ]);
+  const gray = new Uint8Array([33, 33, 33, 255]);
+  const transcoder = {
+    init: () => true,
+    getHeader: () => ({ width: 2, height: 2, levels: 2, faces: 1, layers: 1 }),
+    startTranscoding: () => true,
+    transcodeImageLevel({ level, format }) {
+      const data = format === "bc7" ? new Uint8Array(16) : level === 0 ? parent : gray;
+      return { width: 2 >> level, height: 2 >> level, data };
+    },
+    dispose() {},
+  };
+  const { transcode_ktx2 } = load_module("renderer/ktx2_transcoder.js", "transcode_ktx2", {
+    BasisUniversal: { getInstance: () => ({ createKTX2Transcoder: () => transcoder }) },
+    TranscoderTextureFormat: { cTFBC7_RGBA: "bc7", cTFRGBA32: "rgba8" },
+  });
+  const input = new Uint8Array();
+  const color = await transcode_ktx2(input, { texture_usage: "color" });
+  assert.deepEqual([...color.mip_chain[1].data], [32, 40, 169, 128]);
+  const bc = await transcode_ktx2(input, { texture_usage: "color", supports_bc: true });
+  const block = bc.mip_chain[1].data;
+  assert.equal(block.length, 16);
+  const bits = new DataView(block.buffer).getBigUint64(0, true);
+  assert.equal(bits, 32n | (16n << 8n) | (20n << 22n) | (84n << 36n) | (128n << 50n));
+  assert.ok(block.subarray(8).every((byte) => byte === 0));
+  const data = await transcode_ktx2(input, { texture_usage: "data" });
+  assert.deepEqual(data.mip_chain[1].data, gray);
+});

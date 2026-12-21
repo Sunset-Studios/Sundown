@@ -401,10 +401,11 @@ export class TransformProcessor extends SimulationLayer {
           world_rotations[rotation_offset + 2] = this.#world_rotation[2];
           world_rotations[rotation_offset + 3] = this.#world_rotation[3];
 
+          const world_changed = !mat4.exactEquals(this.#previous_transform, this.#world_transform);
           flags[slot] =
             (flags[slot] |
               EntityFlags.DIRTY |
-              (hierarchy_moved ? EntityFlags.MOVED : 0)) &
+              (hierarchy_moved || world_changed ? EntityFlags.MOVED : 0)) &
             ~EntityFlags.TRANSFORM_DIRTY;
           chunk_was_updated = true;
         }

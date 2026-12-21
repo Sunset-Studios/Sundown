@@ -1,111 +1,111 @@
 #include "shadow/shadows_common.wgsl"
 
-// ------------------------------------------------------------------------------------
-// Shadows
-// ------------------------------------------------------------------------------------
 #if SHADOWS_ENABLED
+// One raster subpixel of XY uncertainty, converted to reverse-Z by the receiver gradient.
+const vsm_raster_subpixel = 1.0 / 256.0;
 
-fn vsm_shadow_depth(
-    world_pos: vec4<f32>,
-    view_idx: u32,
-    shadow_idx: u32,
-    page_offset: texture_storage_2d_array<rgba32float, read>,
-    vsm_settings: ASVSMSettings,
-) -> f32 {
-    let camera_vp = view_buffer[u32(frame_info.view_index)].view_projection_matrix;
-    let light_vp = view_buffer[view_idx].view_projection_matrix;
-    let vtile_info = vsm_world_to_virtual_tile(world_pos, camera_vp, light_vp, vsm_settings);
+// Search the opposite row or column, widening only for narrow triangle tips.
+const vsm_axis_offsets = array<i32, 7>(0, 1, -1, 2, -2, 4, -4);
 
-    let page_index = vtile_info.clipmap_index + shadow_idx * u32(vsm_settings.max_lods);
-    let offset = textureLoad(page_offset, vtile_info.tile_coords, page_index);
-
-    let light_projection = view_buffer[view_idx].projection_matrix;
-
-    var adjusted_light_view = view_buffer[view_idx].view_matrix;
-    adjusted_light_view[3] = offset;
-
-    let new_light_vp = light_projection * adjusted_light_view;
-
-    let light_clip_pos = vsm_calculate_render_clip_value_from_world_pos(
-                                world_pos,
-                                vtile_info.clipmap_index,
-                                new_light_vp,
-                                vsm_settings
-                            );
-    let depth_ndc = light_clip_pos.z / light_clip_pos.w;
-
-    return depth_ndc;
+fn vsm_surface_id(pixel: vec2<i32>) -> vec2<u32> {
+    return vec2<u32>(textureLoad(visibility_entity_texture, pixel, 0).r, textureLoad(visibility_surface_texture, pixel, 0).r);
 }
 
-// Performs a 3×3 PCF (percentage-closer filter) from the shadow atlas for the fragment at
-// world_pos. It uses the same virtual-→physical mapping logic as the regular
-// sample helper and falls back to 1.0 when the page is not resident.
+// At primitive boundaries the other quad lane may belong to a different plane.
+fn vsm_receiver_axis(
+    position: vec3<f32>,
+    axis: vec3<f32>,
+    pixel: vec2<i32>,
+    step: vec2<i32>,
+    surface: vec2<u32>,
+    view_index: u32
+) -> vec3<f32> {
+    let dims = textureDimensions(depth_texture);
+    for (var i = 0; i < 7; i++) {
+        let neighbor = pixel + step + step.yx * vsm_axis_offsets[i];
+        if all(neighbor >= vec2<i32>(0)) && all(neighbor < vec2<i32>(dims)) && all(vsm_surface_id(neighbor) == surface) {
+            let depth = textureLoad(depth_texture, neighbor, 0).r;
+            let uv = coord_to_uv(neighbor, dims);
+            let correction = textureLoad(motion_emissive_texture, neighbor, 0).z;
+            return visibility_reconstruct_corrected_position(uv, depth, correction, view_index) - position;
+        }
+    }
+    return axis;
+}
+
+// Split IDs into exactly representable halves before taking quad differences.
+fn vsm_receiver_plane(position: vec3<f32>, pixel: vec2<i32>, view_index: u32) -> vec3<f32> {
+    let surface = vsm_surface_id(pixel);
+    let halves = vec4<f32>(vec4<u32>(surface & vec2<u32>(65535u), surface >> vec2<u32>(16u)));
+    let edge_x = any(dpdxFine(halves) != vec4<f32>(0.0));
+    let edge_y = any(dpdyFine(halves) != vec4<f32>(0.0));
+    let quad_dx = dpdxFine(position);
+    let quad_dy = dpdyFine(position);
+    var dx = quad_dx;
+    var dy = quad_dy;
+    let opposite = (pixel & vec2<i32>(1)) * 2 - 1;
+    if edge_x {
+        dx = vsm_receiver_axis(position, dx, pixel, vec2<i32>(opposite.x, 0), surface, view_index);
+    }
+    if edge_y {
+        dy = vsm_receiver_axis(position, dy, pixel, vec2<i32>(0, opposite.y), surface, view_index);
+    }
+    let plane = cross(dx, dy);
+    return select(plane, cross(quad_dx, quad_dy), all(plane == vec3<f32>(0.0)));
+}
+
+// Directional clipmaps scale XY by the LOD but retain the original reverse-Z range.
+fn vsm_receiver_gradient(plane: vec3<f32>, view_idx: u32, lod: u32, settings: ASVSMSettings) -> vec2<f32> {
+    let light_normal = (view_buffer[view_idx].view_matrix * vec4<f32>(plane, 0.0)).xyz;
+    let texel_size = 2.0 * settings.clip0_extent * f32(bitmask_pow2(lod)) / settings.virtual_dim;
+    let depth_scale = view_buffer[view_idx].projection_matrix[2].z * texel_size;
+    let denominator = max(abs(light_normal.z), max(0.05 * length(light_normal), 1e-12));
+    return -light_normal.xy * sign(light_normal.z) * depth_scale / denominator;
+}
+
+// Evaluate the receiver plane at each actual texel center, including clamped edge taps.
 fn vsm_sample_shadow(
-    ref_depth: f32,
     world_pos: vec4<f32>,
+    plane: vec3<f32>,
     view_idx: u32,
     shadow_idx: u32,
     page_table: texture_storage_2d_array<r32uint, read>,
+    page_offset: texture_storage_2d_array<rgba32float, read>,
     settings: ASVSMSettings,
 ) -> ShadowFilterResult {
-    var out: ShadowFilterResult;
-
-    // Build tile mappings
     let camera_vp = view_buffer[u32(frame_info.view_index)].view_projection_matrix;
     let light_vp = view_buffer[view_idx].view_projection_matrix;
-    let vtile_info = vsm_world_to_virtual_tile(world_pos, camera_vp, light_vp, settings);
-    let ptile_info = vsm_vtile_to_ptile(vtile_info, settings, shadow_idx, page_table);
-
-    // 3×3 PCF gather inside the atlas
-    let mem_pool = ptile_info.memory_pool_index;
-    let phys_dim = u32(settings.physical_dim);
-    let tile_size = u32(settings.tile_size);
-
-    let pixel = ptile_info.physical_pixel;
-
-    let tile_origin = ptile_info.physical_xy * tile_size;
-    let tile_last = tile_origin + vec2<u32>(tile_size - 1u);
-    let base_index = mem_pool * phys_dim * phys_dim;
-    let x0 = pixel.x;
-    let y0 = pixel.y;
-    let x1 = max(x0, tile_origin.x + 1u) - 1u;
-    let y1 = max(y0, tile_origin.y + 1u) - 1u;
-    let x2 = min(x0 + 1u, tile_last.x);
-    let y2 = min(y0 + 1u, tile_last.y);
-
-    let idx00 = base_index + y0 * phys_dim + x0;
-    let idx10 = base_index + y0 * phys_dim + x1;
-    let idx01 = base_index + y1 * phys_dim + x0;
-    let idx11 = base_index + y1 * phys_dim + x1;
-    let idx02 = base_index + y2 * phys_dim + x0;
-    let idx12 = base_index + y2 * phys_dim + x1;
-    let idx20 = base_index + y0 * phys_dim + x2;
-    let idx21 = base_index + y1 * phys_dim + x2;
-    let idx22 = base_index + y2 * phys_dim + x2;
-
-    let d00 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx00]));
-    let d10 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx10]));
-    let d01 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx01]));
-    let d11 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx11]));
-    let d02 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx02]));
-    let d12 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx12]));
-    let d20 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx20]));
-    let d21 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx21]));
-    let d22 = select(0.0, 1.0, ref_depth >= unpack_depth(shadow_atlas_depth[idx22]));
-
-    // Average the nine sampled depths (simple PCF)
-    let filtered = (d00 + d10 + d01 + d11 + d02 + d12 + d20 + d21 + d22) / 9.0;
-
-    if !ptile_info.is_resident {
-        out.depth = 1.0;   // fully lit
-        out.valid = false;
-        return out;
+    let tile = vsm_world_to_virtual_tile(world_pos, camera_vp, light_vp, settings);
+    let physical = vsm_vtile_to_ptile(tile, settings, shadow_idx, page_table);
+    if !physical.is_resident {
+        return ShadowFilterResult(1.0, false);
     }
 
-    out.depth = filtered;
-    out.valid = true;
+    let lod = tile.clipmap_index;
+    let slice = lod + shadow_idx * u32(settings.max_lods);
+    var light_view = view_buffer[view_idx].view_matrix;
+    light_view[3] = textureLoad(page_offset, tile.tile_coords, slice);
+    let cached_vp = view_buffer[view_idx].projection_matrix * light_view;
+    let clip = cached_vp * world_pos;
+    let depth = clip.z / clip.w;
+    let gradient = vsm_receiver_gradient(plane, view_idx, lod, settings);
+    let raster_error = dot(abs(gradient), vec2<f32>(vsm_raster_subpixel));
+    let sample_clip = vsm_calculate_sample_clip_value_from_world_pos(world_pos, lod, light_vp, settings);
+    let subpixel = fract((sample_clip.xy * 0.5 + 0.5) * settings.virtual_dim) - 0.5;
+    let local = vec2<i32>(tile.local_pixel);
+    let last = vec2<i32>(i32(settings.tile_size) - 1);
+    var visibility = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let tap = clamp(local + vec2<i32>(x, y), vec2<i32>(0), last);
+            let delta = tap - local;
+            let index = i32(physical.physical_id) + delta.y * i32(settings.physical_dim) + delta.x;
+            let reference = depth + raster_error + dot(gradient, vec2<f32>(delta) - subpixel);
+            let stored = unpack_depth(shadow_atlas_depth[index]);
 
-    return out;
+            visibility = visibility + select(0.0, 1.0, reference >= stored);
+        }
+    }
+    return ShadowFilterResult(visibility / 9.0, true);
 }
-
 #endif

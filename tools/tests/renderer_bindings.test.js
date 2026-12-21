@@ -70,7 +70,7 @@ test("material pipeline layouts use each reflected binding's stage mask", () => 
   );
 });
 
-test("visibility corrects lateral and depth error through the half-float motion channel", () => {
+test("visibility reconstructs distant triangle planes through the half-float motion channel", () => {
   const helper = readFileSync(
     new URL(
       "../../assets/engine/shaders/visibility/visibility_position_correction.wgsl",
@@ -92,9 +92,9 @@ test("visibility corrects lateral and depth error through the half-float motion 
         return normalize(value);
     }
 
-    // Depth reconstruction below the floor, with additional lateral error in perspective.
+    // Orthographic depth reconstruction below the floor.
     fn reconstruct_world_position(uv: vec2<f32>, depth: f32, view_index: u32) -> vec3<f32> {
-        return vec3<f32>(select(600.04, 600.0, view_index == 1u), -0.05, 800.0);
+        return vec3<f32>(600.0, -0.05, 800.0);
     }
 
     ${helper}
@@ -106,9 +106,11 @@ test("visibility corrects lateral and depth error through the half-float motion 
         for (var i = 0u; i < 2u; i = i + 1u) {
             let position = select(perspective_position, orthographic_position, i == 1u);
             let uv = vec2<f32>(0.1245, 0.52478125);
-            let residual = visibility_encode_position_correction(position, uv, 0.99, i);
+            let vertex = vec3<f32>(-500.0, 0.0, 1200.0);
+            let face = vec3<f32>(0.0, 10000.0, 0.0);
+            let residual = visibility_encode_position_correction(vertex, face, uv, 1.0 - 1.0 / 4096.0, i);
             let stored = unpack2x16float(pack2x16float(vec2<f32>(residual, 0.0))).x;
-            let corrected = visibility_reconstruct_corrected_position(uv, 0.99, stored, i);
+            let corrected = visibility_reconstruct_corrected_position(uv, 1.0 - 1.0 / 4096.0, stored, i);
             results[i] = vec4<f32>(corrected - position, stored);
         }
     }
@@ -117,7 +119,8 @@ test("visibility corrects lateral and depth error through the half-float motion 
   const view_stride = 40;
   const views = new Float32Array(view_stride * 2);
   views[0] = views[5] = 1;
-  views.set([0.001, -0.0005], 8);
+  views.set([0.001, -0.0005, -1, -1], 8);
+  views[14] = -800 / 4096; // Depth sample at 800 units, before plane correction.
   views.set([-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, -40, 0, 1], 24);
   views.set([0, 40, 0, 1], 16); // Perspective camera position.
   views[view_stride + 15] = 1; // Orthographic projection's bottom-right element.
