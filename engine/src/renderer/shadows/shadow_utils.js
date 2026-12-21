@@ -22,8 +22,7 @@ export const DEFAULT_LIGHT_CLIP_EXTENT = 4;
 // Maximum number of clipmap levels.
 export const MAX_CLIPMAP_LEVELS = 12;
 // Size (world units) of one virtual-shadow-map texel in clip-map level 0.
-export const VSM_WORLD_UNITS_PER_PAGE =
-  (DEFAULT_LIGHT_CLIP_EXTENT) / VSM_VIRTUAL_DIM;
+export const VSM_WORLD_UNITS_PER_PAGE = (2 * DEFAULT_LIGHT_CLIP_EXTENT) / VSM_VIRTUAL_DIM;
 
 /**
  * Compute a *stable* rotation quaternion that aligns the light's –Z axis with the
@@ -79,7 +78,7 @@ export function compute_directional_light_view_projection(
 ) {
   // 1. Compute light rotation (world -> light space)
   // Light "forward" is -light_dir
-  const world_up = vec3.dot(light_dir, WORLD_UP) > 0.99 ? WORLD_FORWARD : WORLD_UP;
+  const world_up = Math.abs(vec3.dot(light_dir, WORLD_UP)) > 0.99 ? WORLD_FORWARD : WORLD_UP;
   let light_right = vec3.cross(vec3.create(), world_up, light_dir);
   if (vec3.length(light_right) < 1e-4) {
     light_right = vec3.clone(WORLD_RIGHT);
@@ -88,15 +87,31 @@ export function compute_directional_light_view_projection(
   const light_up = vec3.cross(vec3.create(), light_dir, light_right);
   vec3.normalize(light_up, light_up);
 
-  const rot_rows = mat3.fromValues(
-    light_right[0], light_right[1], light_right[2],
-    light_up[0],    light_up[1],    light_up[2],
-    light_dir[0], light_dir[1], light_dir[2]
+  const light_rot = mat4.fromValues(
+    light_right[0],
+    light_up[0],
+    light_dir[0],
+    0,
+    light_right[1],
+    light_up[1],
+    light_dir[1],
+    0,
+    light_right[2],
+    light_up[2],
+    light_dir[2],
+    0,
+    0,
+    0,
+    0,
+    1
   );
-  const light_rot = mat4.fromQuat(mat4.create(), quat.fromMat3(quat.create(), rot_rows));
 
   // 2. Center of bounds in light space
-  const center_ws = vec4.transformMat4(vec4.create(), vec4.fromValues(0.0, 0.0, 0.0, 1.0), cam_inverse_view_projection);
+  const center_ws = vec4.transformMat4(
+    vec4.create(),
+    vec4.fromValues(0.0, 0.0, 0.0, 1.0),
+    cam_inverse_view_projection
+  );
   center_ws[0] /= center_ws[3];
   center_ws[1] /= center_ws[3];
   center_ws[2] /= center_ws[3];
@@ -120,14 +135,21 @@ export function compute_directional_light_view_projection(
   );
   // 5. Build light view matrix (look at snapped center from light direction)
   const eye = vec3.scaleAndAdd(vec3.create(), center_ws_adjusted, light_dir, far * 0.5);
-  const light_view = mat4.lookAt(mat4.create(), eye, center_ws_adjusted, light_up);
+  const light_view = light_rot;
+  light_view[12] = -center_ls[0];
+  light_view[13] = -center_ls[1];
+  light_view[14] = -center_ls[2] - far * 0.5;
 
   // 6. Fixed ortho projection with reverse Z (near=far*2.0, far=-far*2.0)
   const extent = DEFAULT_LIGHT_CLIP_EXTENT;
-  const light_proj = mat4.ortho(mat4.create(),
-    -extent, extent,
-    -extent, extent,
-    -far * 2.0, far * 2.0  // Swapped for reverse Z
+  const light_proj = mat4.ortho(
+    mat4.create(),
+    -extent,
+    extent,
+    -extent,
+    extent,
+    -far * 2.0,
+    far * 2.0 // Swapped for reverse Z
   );
 
   // Remap depth range to [0,1] for reverse Z
@@ -137,7 +159,7 @@ export function compute_directional_light_view_projection(
 
   // Apply depth range remapping
   const light_proj_remapped = mat4.multiply(mat4.create(), depth_range_remap_matrix, light_proj);
- 
+
   return { view: light_view, proj: light_proj_remapped, position: eye, snapped_center: center_ls };
 }
 
@@ -174,6 +196,4 @@ export class ShadowAllocator {
     ShadowAllocator.init();
     ShadowAllocator.free_list.push(index);
   }
-
 }
-

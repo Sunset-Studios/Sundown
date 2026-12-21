@@ -27,6 +27,8 @@ const max_frame_buffer_writes = 100000;
 // Mirrored by OIF_DOUBLE_SIDED in common_types.wgsl. Packing this into the existing
 // fourth word keeps meshlet cone culling allocation- and bandwidth-neutral.
 const object_instance_flag_double_sided = 1 << 0;
+const object_instance_flag_text = 1 << 1;
+export const text_template_name = "UI3DTextMaterial";
 
 class IndirectDrawBatch {
   mesh_id = 0;
@@ -910,6 +912,10 @@ export class IndexedMeshQueueLane {
       material?.template?.pipeline_state_config?.rasterizer_state?.cull_mode === "none"
         ? object_instance_flag_double_sided
         : 0;
+
+    if (material?.template?.name === text_template_name) {
+      batch.object_instance_flags |= object_instance_flag_text;
+    }
 
     batch.entities.length = 1;
     batch.entities[0] = task.entity;

@@ -31,11 +31,12 @@ const debug_shader = {
 };
 
 /** One wavefront batch, with persistent dispatch and binding descriptors. */
-export class SurfaceCacheTraceBatch {
-  constructor(name, start, cache_mode) {
+export class RayTraceBatch {
+  constructor(name, start, cache_mode, reflection_mode = false) {
     this.data = new Uint32Array(4);
     this.data[0] = start;
     this.data[2] = Number(cache_mode);
+    this.data[3] = Number(reflection_mode);
     this.uniform_config = {
       name: `${name}_batch`,
       size: 4,
@@ -43,11 +44,70 @@ export class SurfaceCacheTraceBatch {
     };
     this.trace_name = `${name}_trace`;
     this.shade_name = `${name}_shade`;
+    this.trace_pass = { shader_setup: trace_shader, inputs: Array(11), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(16), outputs: Array(2) };
+    this.execute = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
+    this.upload = (graph) => graph.get_physical_buffer(this.uniform).write_raw(this.data);
+  }
+
+  set_size(size) {
+    this.data[1] = size;
+    this.workgroups = Math.ceil(size / WORKGROUP_SIZE);
+  }
+
+  begin(graph) {
+    this.uniform = graph.create_buffer(this.uniform_config);
+    graph.add_pass(this.uniform_config.name, RenderPassFlags.GraphLocal, {}, this.upload);
+  }
+
+  add_trace(graph, cache, frame) {
+    const trace = this.trace_pass.inputs;
+    trace[0] = cache.params;
+    trace[1] = this.uniform;
+    trace[2] = cache.ray_work;
+    trace[3] = frame.tlas_bounds;
+    trace[4] = frame.tlas_info;
+    trace[5] = frame.blas_nodes;
+    trace[6] = frame.blas_directory;
+    trace[7] = frame.compact_transforms;
+    trace[8] = frame.index_buffer;
+    trace[9] = cache.entity_index_lookup;
+    trace[10] = frame.dense_lights;
+    this.trace_pass.outputs[0] = cache.ray_work;
+    graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
+  }
+
+  add_shade(graph, cache, frame, output) {
+    const shade = this.shade_pass.inputs;
+    shade[0] = cache.params;
+    shade[1] = this.uniform;
+    shade[2] = cache.cells;
+    shade[3] = cache.ray_work;
+    shade[4] = cache.lighting.scene_lighting_buffer;
+    shade[5] = frame.dense_lights;
+    shade[6] = cache.materials.params_gpu_buffer;
+    shade[7] = cache.materials.material_offsets_buffer;
+    shade[8] = cache.materials.material_palette_buffer;
+    shade[9] = frame.compact_transforms;
+    shade[10] = cache.textures.albedo;
+    shade[11] = cache.textures.metallic;
+    shade[12] = cache.textures.emission;
+    shade[13] = cache.lighting.skybox_image;
+    shade[14] = output;
+    shade[15] = cache.textures.roughness;
+    this.shade_pass.outputs[0] = cache.ray_work;
+    this.shade_pass.outputs[1] = output;
+    graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
+  }
+}
+
+export class SurfaceCacheTraceBatch extends RayTraceBatch {
+  constructor(name, start, cache_mode) {
+    super(name, start, cache_mode);
     this.feedback_name = `${name}_feedback`;
     this.emissive_name = `${name}_emissive_prepare`;
     this.cache_mode = cache_mode;
-    this.trace_pass = { shader_setup: trace_shader, inputs: Array(11), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(16), outputs: Array(2) };
     this.feedback_pass = {
       shader_setup: feedback_shader,
       inputs: Array(7),
@@ -67,20 +127,10 @@ export class SurfaceCacheTraceBatch {
       inputs: Array(14),
       outputs: Array(1),
     };
-    this.execute = (graph, frame_data) =>
-      graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
-    this.upload = (graph) => graph.get_physical_buffer(this.uniform).write_raw(this.data);
-  }
-
-  set_size(size) {
-    this.data[1] = size;
-    this.workgroups = Math.ceil(size / WORKGROUP_SIZE);
   }
 
   add_passes(graph, cache, frame) {
-    this.uniform = graph.create_buffer(this.uniform_config);
-    graph.add_pass(this.uniform_config.name, RenderPassFlags.GraphLocal, {}, this.upload);
-
+    this.begin(graph);
     const prepare = this.prepare_pass.inputs;
     prepare[0] = cache.params;
     prepare[1] = this.uniform;
@@ -96,21 +146,8 @@ export class SurfaceCacheTraceBatch {
       this.execute_prepare
     );
 
+    this.add_trace(graph, cache, frame);
     const trace = this.trace_pass.inputs;
-    trace[0] = cache.params;
-    trace[1] = this.uniform;
-    trace[2] = cache.ray_work;
-    trace[3] = frame.tlas_bounds;
-    trace[4] = frame.tlas_info;
-    trace[5] = frame.blas_nodes;
-    trace[6] = frame.blas_directory;
-    trace[7] = frame.compact_transforms;
-    trace[8] = frame.index_buffer;
-    trace[9] = cache.entity_index_lookup;
-    trace[10] = frame.dense_lights;
-    this.trace_pass.outputs[0] = cache.ray_work;
-    graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
-
     const emissive = this.emissive_pass.inputs;
     for (let i = 0; i < 10; i++) emissive[i] = trace[i];
     emissive[10] = frame.emissive_lights;
@@ -120,26 +157,7 @@ export class SurfaceCacheTraceBatch {
     this.emissive_pass.outputs[0] = cache.ray_work;
     graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive_pass, this.execute);
 
-    const shade = this.shade_pass.inputs;
-    shade[0] = cache.params;
-    shade[1] = this.uniform;
-    shade[2] = cache.cells;
-    shade[3] = cache.ray_work;
-    shade[4] = cache.lighting.scene_lighting_buffer;
-    shade[5] = frame.dense_lights;
-    shade[6] = cache.materials.params_gpu_buffer;
-    shade[7] = cache.materials.material_offsets_buffer;
-    shade[8] = cache.materials.material_palette_buffer;
-    shade[9] = frame.compact_transforms;
-    shade[10] = cache.textures.albedo;
-    shade[11] = cache.textures.metallic;
-    shade[12] = cache.textures.emission;
-    shade[13] = cache.lighting.skybox_image;
-    shade[14] = frame.output;
-    shade[15] = cache.textures.roughness;
-    this.shade_pass.outputs[0] = cache.ray_work;
-    this.shade_pass.outputs[1] = frame.output;
-    graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
+    this.add_shade(graph, cache, frame, frame.output);
 
     const feedback = this.feedback_pass.inputs;
     feedback[0] = cache.params;

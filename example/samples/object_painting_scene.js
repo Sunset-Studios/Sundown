@@ -74,7 +74,7 @@ export class ObjectPaintingScene extends Scene {
       "engine/textures/simple_skybox/pz.ktx2",
       "engine/textures/simple_skybox/nz.ktx2",
     ]);
-    SharedEnvironmentData.set_skybox_color([1, 1, 1, 1]);
+    SharedEnvironmentData.set_skybox_color([6, 6, 6, 1]);
 
     const view_data = SharedViewBuffer.get_view_data(0);
     view_data.view_position = [0, 0, 10];
@@ -183,7 +183,7 @@ export class ObjectPaintingScene extends Scene {
         y: cy - 10,
         width: 2,
         height: 20,
-        background_color: "#FFFFFF",
+        background_color: "#454545",
         dont_consume_cursor_events: true,
       },
       () => {}
@@ -196,7 +196,7 @@ export class ObjectPaintingScene extends Scene {
         y: cy - 1,
         width: 20,
         height: 2,
-        background_color: "#FFFFFF",
+        background_color: "#454545",
         dont_consume_cursor_events: true,
       },
       () => {}

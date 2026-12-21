@@ -19,13 +19,22 @@
 @group(1) @binding(11) var texture_pool_metallic: texture_2d_array<f32>;
 @group(1) @binding(12) var texture_pool_emission: texture_2d_array<f32>;
 @group(1) @binding(13) var skybox_texture: texture_cube<f32>;
-@group(1) @binding(14) var diffuse_output: texture_storage_2d<rgba16float, write>;
+// Reflection batches write BVH hits and sky misses with (radiance, -strength); positive alpha belongs to SSR.
+@group(1) @binding(14) var ray_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var texture_pool_roughness: texture_2d_array<f32>;
 
 #include "gi/surface_cache_lookup.wgsl"
 
 // Match DDGI's uniform-sky response (E) while keeping RTGI integration in E / PI.
 const RTGI_SKYLIGHT_GAIN: f32 = PI;
+
+fn rtgi_sky_radiance(direction: vec3<f32>) -> vec3<f32> {
+    if scene_lighting_data.sky_type < 1.0 {
+        return sample_skybox(direction, skybox_texture, scene_lighting_data);
+    }
+    let sun = safe_normalize(-view_buffer[u32(scene_lighting_data.view_index)].view_direction.xyz);
+    return evaluate_sky(direction, sun, scene_lighting_data);
+}
 
 fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, light_weight: f32) -> RTGIRayWork {
     let entity = work.a.x;
@@ -76,7 +85,7 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
     var cached = vec4<f32>(0.0);
     let hit_distance = bitcast<f32>(work.b.w);
     if hit_distance > RTGI_RAY_BIAS && weight > 0.0 {
-        cached = surface_cache_lookup(position, packed_normal, hit_distance, params.frame);
+        cached = surface_cache_sample(position, packed_normal, hit_distance, params.frame, batch.reflection_mode != 0u);
     }
     var incident = cached.rgb;
     if work.b.z != INVALID_IDX {
@@ -103,6 +112,25 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let traced = ray_work[local_index];
+    if batch.reflection_mode != 0u {
+        if traced.a.x == RTGI_INACTIVE || traced.a.x == RTGI_BACKFACE {
+            return;
+        }
+        let source = ray_work[batch.size + local_index];
+        var radiance: vec3<f32>;
+        if traced.a.x == INVALID_IDX {
+            radiance = safe_clamp_vec3(rtgi_sky_radiance(bitcast<vec3<f32>>(traced.b.xyz)));
+        } else {
+            let shaded = rtgi_shade_hit(traced, 1.0, false, bitcast<f32>(source.b.y));
+            radiance = bitcast<vec3<f32>>(shaded.b.xyz);
+        }
+        radiance = min(radiance, vec3<f32>(65504.0));
+        let index = batch.start + local_index;
+        let width = textureDimensions(ray_output).x;
+        let pixel = vec2<u32>(index % width, index / width);
+        textureStore(ray_output, pixel, vec4<f32>(radiance, -bitcast<f32>(source.a.w)));
+        return;
+    }
     var hit_distance = -1.0;
     var primary_weight = 1.0;
     var light_weight = 0.0;
@@ -120,13 +148,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     var shaded = RTGIRayWork(vec4<u32>(0u), vec4<u32>(0u));
     if traced.a.x == INVALID_IDX {
         let direction = bitcast<vec3<f32>>(traced.b.xyz);
-        var radiance: vec3<f32>;
-        if scene_lighting_data.sky_type < 1.0 {
-            radiance = sample_skybox(direction, skybox_texture, scene_lighting_data);
-        } else {
-            let sun = safe_normalize(-view_buffer[u32(scene_lighting_data.view_index)].view_direction.xyz);
-            radiance = evaluate_sky(direction, sun, scene_lighting_data);
-        }
+        let radiance = rtgi_sky_radiance(direction);
         shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance * RTGI_SKYLIGHT_GAIN)), 0u);
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
@@ -149,10 +171,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
-            textureStore(diffuse_output, pixel, vec4<f32>(radiance, hit_distance));
+            textureStore(ray_output, pixel, vec4<f32>(radiance, hit_distance));
             let complement = vec2<i32>(pixel.x ^ 1, pixel.y);
             if u32(complement.x) < params.resolution.x {
-                textureStore(diffuse_output, complement, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
+                textureStore(ray_output, complement, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
             }
         }
     }

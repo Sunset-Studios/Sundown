@@ -310,7 +310,7 @@ export class Texture {
     );
   }
 
-  copy_texture(encoder, texture) {
+  copy_texture(encoder, texture, layer_count = texture?.config.depth) {
     if (!texture || !texture.image || !this.image) return;
 
     const src_origin = {
@@ -334,7 +334,7 @@ export class Texture {
       encoder.copyTextureToTexture(
         { texture: texture.image, mipLevel: mip, origin: src_origin },
         { texture: this.image, mipLevel: mip, origin: dst_origin },
-        { width: w, height: h, depthOrArrayLayers: texture.config.depth }
+        { width: w, height: h, depthOrArrayLayers: layer_count }
       );
     }
   }

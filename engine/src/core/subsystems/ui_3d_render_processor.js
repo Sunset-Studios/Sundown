@@ -11,7 +11,11 @@ import {
 } from "../../ui/3d/immediate.js";
 import { InputProvider } from "../../input/input_provider.js";
 import { InputKey } from "../../input/input_types.js";
-import { RenderTaskQueue, RenderWorkKind } from "../../renderer/task_queues/render_task_queue.js";
+import {
+  RenderTaskQueue,
+  RenderWorkKind,
+  text_template_name,
+} from "../../renderer/task_queues/render_task_queue.js";
 import { Mesh } from "../../renderer/mesh.js";
 import { Material, MaterialTemplate } from "../../renderer/material.js";
 import { TextureArrayPools } from "../../renderer/texture_pool.js";
@@ -26,7 +30,7 @@ const ui_3d_material_config = Object.freeze({
   quad_template: "UI3DMaterial",
   quad_material: "UI3DMaterial",
   quad_shader: "ui_standard_material.wgsl",
-  text_template: "UI3DTextMaterial",
+  text_template: text_template_name,
   text_shader: "text_material.wgsl",
   image_template: "UI3DImagePoolMaterial",
   image_shader: "ui_image_material.wgsl",

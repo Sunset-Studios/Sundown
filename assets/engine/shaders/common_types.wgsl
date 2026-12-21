@@ -115,6 +115,7 @@ struct ObjectInstance {
 };
 
 const OIF_DOUBLE_SIDED: u32 = 1u;
+const OIF_TEXT: u32 = 2u;
 
 struct DrawCommand {
     index_count: u32,

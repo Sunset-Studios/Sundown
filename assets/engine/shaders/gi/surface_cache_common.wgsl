@@ -24,7 +24,7 @@ struct RTGIBatch {
     start: u32,
     size: u32,
     cache_mode: u32,
-    padding: u32,
+    reflection_mode: u32,
 };
 
 // The read and write views have identical layouts (64 bytes). Read passes are

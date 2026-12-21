@@ -99,7 +99,8 @@ class TextureArrayPool {
 
   /**
    * Grows the pool capacity while preserving existing content.
-   * Since dimensions don't change, a simple texture copy is sufficient.
+   * Only copy layers allocated at growth time. New uploads may already occupy
+   * the old pool's unused tail by the time the deferred copy executes.
    */
   _grow(required_capacity = this.next_index + 1) {
     // Scene loads reserve their complete layer demand before the first upload, so this
@@ -146,10 +147,12 @@ class TextureArrayPool {
     // Growing capacity doesn't change dimensions, so simple copy works.
     // Uses the pre-commands mechanism to run before the main render passes.
     // ─────────────────────────────────────────────────────────────────────────────
+    const new_texture = this.texture;
+    const allocated_layers = this.next_index;
     Renderer.get().enqueue_pre_commands(
       `texture_pool_grow_${this.pool_key}`,
       (graph, frame_data, encoder) => {
-        this.texture.copy_texture(encoder, old_texture);
+        new_texture.copy_texture(encoder, old_texture, allocated_layers);
       },
       false /*persistent*/
     );

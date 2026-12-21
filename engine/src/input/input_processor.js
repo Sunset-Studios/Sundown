@@ -78,6 +78,8 @@ export class InputProcessor {
   mouse_wheel = 0;
   mouse_x = 0;
   mouse_y = 0;
+  touch_x = 0;
+  touch_y = 0;
   abs_mouse_x = 0;
   abs_mouse_y = 0;
   has_pointer_position = false;
@@ -153,7 +155,7 @@ export class InputProcessor {
   }
 
   shouldPreventDefaultKeyCombo(event) {
-    return (event.ctrlKey || event.metaKey) && (event.key === 'w' || event.key === 'a');
+    return (event.ctrlKey || event.metaKey) && (event.key === "w" || event.key === "a");
   }
 
   handle_key_down(event) {
@@ -210,13 +212,14 @@ export class InputProcessor {
     this.update_pointer_position(
       event.clientX,
       event.clientY,
-      event.movementX,
-      event.movementY
+      document.pointerLockElement ? event.movementX : null,
+      document.pointerLockElement ? event.movementY : null
     );
   }
 
   handle_mouse_wheel(event) {
-    this.mouse_wheel = event.deltaY;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? window.innerHeight : 1;
+    this.mouse_wheel += event.deltaY * unit;
   }
 
   handle_context_menu(event) {
@@ -224,11 +227,11 @@ export class InputProcessor {
   }
 
   handle_pointer_down(event) {
-    this.update_pointer_position(event.clientX, event.clientY, 0, 0);
-
     if (event.pointerType !== "mouse" && !event.isPrimary) {
       return;
     }
+
+    this.update_pointer_position(event.clientX, event.clientY, 0, 0);
 
     const key = this.browser_button_to_input_key(event.button);
     if (key !== undefined) {
@@ -237,11 +240,11 @@ export class InputProcessor {
   }
 
   handle_pointer_up(event) {
-    this.update_pointer_position(event.clientX, event.clientY, 0, 0);
-
     if (event.pointerType !== "mouse" && !event.isPrimary) {
       return;
     }
+
+    this.update_pointer_position(event.clientX, event.clientY, 0, 0);
 
     const key = this.browser_button_to_input_key(event.button);
     if (key !== undefined) {
@@ -254,12 +257,13 @@ export class InputProcessor {
       return;
     }
 
-    const use_native_movement = event.pointerType === "mouse";
+    const use_native_movement = event.pointerType === "mouse" && document.pointerLockElement;
     this.update_pointer_position(
       event.clientX,
       event.clientY,
       use_native_movement ? event.movementX : null,
-      use_native_movement ? event.movementY : null
+      use_native_movement ? event.movementY : null,
+      event.pointerType === "touch"
     );
   }
 
@@ -292,14 +296,11 @@ export class InputProcessor {
 
     this.mark_touch_activity();
     this.prevent_default_if_possible(event);
-    this.update_pointer_position(touch.clientX, touch.clientY);
+    this.update_pointer_position(touch.clientX, touch.clientY, null, null, true);
   }
 
   handle_touch_end(event) {
-    const touch = this.find_touch_by_identifier(
-      event.changedTouches,
-      this.active_touch_identifier
-    );
+    const touch = this.find_touch_by_identifier(event.changedTouches, this.active_touch_identifier);
     if (!touch) {
       return;
     }
@@ -312,10 +313,7 @@ export class InputProcessor {
   }
 
   handle_touch_cancel(event) {
-    const touch = this.find_touch_by_identifier(
-      event.changedTouches,
-      this.active_touch_identifier
-    );
+    const touch = this.find_touch_by_identifier(event.changedTouches, this.active_touch_identifier);
     if (!touch) {
       return;
     }
@@ -327,18 +325,14 @@ export class InputProcessor {
     this.active_touch_identifier = null;
   }
 
-  update_pointer_position(client_x, client_y, movement_x = null, movement_y = null) {
-    if (movement_x == null || movement_y == null) {
-      if (this.has_pointer_position) {
-        this.mouse_x = client_x - this.abs_mouse_x;
-        this.mouse_y = client_y - this.abs_mouse_y;
-      } else {
-        this.mouse_x = 0;
-        this.mouse_y = 0;
-      }
-    } else {
-      this.mouse_x = movement_x;
-      this.mouse_y = movement_y;
+  update_pointer_position(client_x, client_y, movement_x, movement_y, touch = false) {
+    const dx = movement_x ?? (this.has_pointer_position ? client_x - this.abs_mouse_x : 0);
+    const dy = movement_y ?? (this.has_pointer_position ? client_y - this.abs_mouse_y : 0);
+    this.mouse_x += dx;
+    this.mouse_y += dy;
+    if (touch) {
+      this.touch_x += dx;
+      this.touch_y += dy;
     }
 
     this.abs_mouse_x = client_x;
@@ -391,23 +385,16 @@ export class InputProcessor {
   update(context, delta_time, canvas) {
     this.ranges_array[InputRange.M_wheel] = this.mouse_wheel;
 
-    // Apply exponential decay to mouse wheel motion
-    this.mouse_wheel *= Math.exp(-1000.0 * 0.5);
+    this.mouse_wheel = 0;
 
     if (this.is_pointer_locked(canvas)) {
       this.ranges_array[InputRange.M_xabs] = Math.max(
         0,
-        Math.min(
-          canvas.width,
-          this.ranges_array[InputRange.M_xabs] + this.mouse_x
-        )
+        Math.min(canvas.width, this.ranges_array[InputRange.M_xabs] + this.mouse_x)
       );
       this.ranges_array[InputRange.M_yabs] = Math.max(
         0,
-        Math.min(
-          canvas.height,
-          this.ranges_array[InputRange.M_yabs] + this.mouse_y
-        )
+        Math.min(canvas.height, this.ranges_array[InputRange.M_yabs] + this.mouse_y)
       );
     } else if (this.has_pointer_position) {
       this.ranges_array[InputRange.M_xabs] = this.client_to_canvas_x(this.abs_mouse_x, canvas);
@@ -417,13 +404,14 @@ export class InputProcessor {
       this.ranges_array[InputRange.M_yabs] = 0;
     }
 
-    // Calculate mouse movement
-    this.ranges_array[InputRange.M_x] = this.mouse_x / canvas.width;
-    this.ranges_array[InputRange.M_y] = this.mouse_y / canvas.height;
-
-    // Apply decay to mouse movement
-    this.mouse_x *= Math.exp(-0.5 * 0.5);
-    this.mouse_y *= Math.exp(-0.5 * 0.5);
+    const width = Math.max(1, canvas.clientWidth || canvas.width);
+    const height = Math.max(1, canvas.clientHeight || canvas.height);
+    this.ranges_array[InputRange.M_x] = this.mouse_x / width;
+    this.ranges_array[InputRange.M_y] = this.mouse_y / height;
+    this.ranges_array[InputRange.Touch_x] = this.touch_x / width;
+    this.ranges_array[InputRange.Touch_y] = this.touch_y / height;
+    this.mouse_x = this.mouse_y = 0;
+    this.touch_x = this.touch_y = 0;
 
     // Update the input context
     for (let i = 0; i < context.input_states.length; ++i) {

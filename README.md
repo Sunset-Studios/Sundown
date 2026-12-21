@@ -102,6 +102,11 @@ and report details.
   the last available interval or gathers compatible checkerboard samples.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
+- **Reflections:** With `renderer.reflections.enabled=true`, screen-space
+  reflections run first. RTGI fills misses with BVH-traced hits, including
+  offscreen geometry. Rays that miss both sample the skybox or analytic sky.
+  All three sources share a spatial and temporal denoiser.
+  Use `gi_reflections` to inspect the combined result.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
   archetype/chunk ECS, context-based input, immediate-mode screen-space and
   world-space UI, and MSDF text.

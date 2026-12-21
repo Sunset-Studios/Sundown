@@ -99,7 +99,9 @@ export const InputRange = {
     M_xabs: 2,
     M_yabs: 3,
     M_wheel: 4,
-    NumRanges: 5
+    Touch_x: 5,
+    Touch_y: 6,
+    NumRanges: 7
 };
 
 /**

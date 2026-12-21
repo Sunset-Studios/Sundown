@@ -9,6 +9,7 @@ struct DrawCullData {
     draw_count: u32,
     view_index: u32,
     clipmap_index: u32,
+    shadow_index: u32,
 }
 
 // ------------------------------------------------------------------------------------
@@ -42,8 +43,9 @@ fn mark_tile(tx: u32, ty: u32, slice: u32, clipmap_index: u32, light_shadow_idx:
     let word = word_and_mask.x;
     let mask = word_and_mask.y;
     let is_visible = (bitmask[word] & mask) != 0u;
-    if (is_visible) {
+    if is_visible {
         var pte = textureLoad(page_table, tile_coords, slice).r;
+        if !vsm_pte_is_resident(pte) { return; }
         pte = vsm_pte_mark_dirty_lingering(pte);
         textureStore(page_table, tile_coords, slice, vec4<u32>(pte));
         textureStore(page_offset, tile_coords, slice, vec4<f32>(view.view_matrix[3]));
@@ -58,26 +60,26 @@ fn mark_tile(tx: u32, ty: u32, slice: u32, clipmap_index: u32, light_shadow_idx:
 fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
 #if SHADOWS_ENABLED
     let g_id = global_id.x;
-    if (g_id >= u32(draw_cull_data.draw_count)) {
+    if g_id >= u32(draw_cull_data.draw_count) {
         return;
     }
     
     // Early-out for invalid clip-level
     let clipmap_index = draw_cull_data.clipmap_index;
-    if (clipmap_index >= u32(vsm_settings.max_lods)) {
+    if clipmap_index >= u32(vsm_settings.max_lods) {
         return;
     }
 
     // Resolve the visible instance
     let object_instance_index = visible_object_instances_no_occlusion[g_id];
-    if (object_instance_index == -1) {
+    if object_instance_index == -1 {
         return;
     }
 
-    let light_shadow_idx = global_id.y;
-    let object_instance  = object_instances[object_instance_index];
-    let entity_index     = entity_index_lookup[get_entity_row(object_instance.row)];
-    if (entity_index >= arrayLength(&entity_flags)) {
+    let light_shadow_idx = draw_cull_data.shadow_index;
+    let object_instance = object_instances[object_instance_index];
+    let entity_index = entity_index_lookup[get_entity_row(object_instance.row)];
+    if entity_index >= arrayLength(&entity_flags) {
         return;
     }
 
@@ -100,7 +102,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let position = transform[3].xyz;
 
     // Replace projection of corners and min/max computation with world-to-tile mapping
-    if (entity_moved) {
+    if entity_moved {
         var min_render_clip = vec2<f32>(99999.0);
         var max_render_clip = vec2<f32>(-99999.0);
         var min_sample_clip = vec2<f32>(99999.0);
@@ -112,10 +114,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let sy = select(-1.0, 1.0, (i & 2u) != 0u);
             let sz = select(-1.0, 1.0, (i & 4u) != 0u);
 
-            let world = position
-                + transform[0].xyz * sx
-                + transform[1].xyz * sy
-                + transform[2].xyz * sz;
+            let world = position + transform[0].xyz * sx + transform[1].xyz * sy + transform[2].xyz * sz;
 
             let render_clip = vsm_calculate_render_clip_value_from_world_pos(
                 vec4<f32>(world, 1.0),
@@ -137,7 +136,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
 
         // Early out if entirely outside the render clip bounds
-        if (min_render_clip.x > 1.0 || min_render_clip.y > 1.0 || max_render_clip.x < -1.0 || max_render_clip.y < -1.0) {
+        if min_render_clip.x > 1.0 || min_render_clip.y > 1.0 || max_render_clip.x < -1.0 || max_render_clip.y < -1.0 {
             return;
         }
 
@@ -160,7 +159,7 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let tile_count = vtr_i;
 
         // If invalid range, skip
-        if (span_x <= 0 || span_y <= 0) {
+        if span_x <= 0 || span_y <= 0 {
             return;
         }
 

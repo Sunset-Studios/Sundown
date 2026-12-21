@@ -199,6 +199,14 @@ After cache feedback the wavefront storage is free. During deposit, write one RG
 
 ---
 
+### Reflection reuse after Stage 7
+
+When reflections are enabled, `ReflectionBatch` reuses `rtgi_ray_work` only after `rtgi_src_shade` consumes the receiver samples. The half-resolution reflection grid fits within the checkerboard allocation. For each bounded batch, `ssr.wgsl` marks both the trace index and the shade record inactive before any early return. Only eligible screen-space misses enqueue their GGX direction; diffuse hemisphere samples cannot substitute for that direction. `RayTraceBatch` runs the same BVH traversal and material/light shading as RTGI, without emissive guiding or feedback. The surface cache is read-only. In `ssr_raycast`, positive alpha identifies SSR UV/PDF, zero is a miss, and negative alpha identifies traced radiance with magnitude equal to reflection strength. On BVH misses, write skybox or analytic sky radiance along the traced direction with negative alpha and no diffuse `RTGI_SKYLIGHT_GAIN`. Preserve existing texels for inactive lanes and backfaces. Other GI strategies retain SSR alone.
+
+Reflection batches alone filter the read-only surface cache. At each active LOD, project four cell centers onto the hit plane along its dominant axis and bilinearly combine compatible entries by absolute confidence. Run plane, blocker and support tests at the original hit. The filtered alpha is confidence, not a lease signal; never use it to skip feedback for GI rays.
+
+`ssr_resolve` combines SSR and BVH taps in one depth/normal-weighted footprint. Reproject SSR hits into the lighting history, which already contains emission. After resolve, alpha stores receiver strength even for misses. `ssr_temporal` uses that strength for the spatial mean and variance, rejects incompatible reprojected history, and writes directly to alternating `ssr_output` and `ssr_temporal` images. Consumers must use `reflection_texture` rather than a fixed image name.
+
 ## 4. Visual Dataflow
 
 ```text
