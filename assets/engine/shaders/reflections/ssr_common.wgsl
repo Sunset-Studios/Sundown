@@ -16,17 +16,18 @@ fn ssr_strength(smra: vec4<f32>, normal: vec3<f32>) -> f32 {
     return select(0.0, strength, roughness < 0.7 && strength > 0.001 && dot(normal, normal) >= 1e-5);
 }
 
-// Half floats represent all integers through 2048 exactly. Reserve zero for no support.
-fn ssr_pack_support(strength: f32, parallax: f32) -> f32 {
-    return 1.0 + round(saturate(strength) * 31.0) * 64.0 + round(saturate(parallax) * 63.0);
+// Square-root encoding preserves short contact rays. Half floats represent all integers through 2048 exactly. Reserve zero for no support.
+fn ssr_pack_support(strength: f32, hit_ratio: f32) -> f32 {
+    return 1.0 + round(saturate(strength) * 31.0) * 64.0 + round(sqrt(saturate(hit_ratio)) * 63.0);
 }
 
 fn ssr_unpack_strength(support: f32) -> f32 {
     return floor((support - 1.0) / 64.0) / 31.0;
 }
 
-fn ssr_unpack_parallax(support: f32) -> f32 {
-    return f32(u32(max(support - 1.0, 0.0)) & 63u) / 63.0;
+fn ssr_unpack_hit_ratio(support: f32) -> f32 {
+    let encoded = f32(u32(max(support - 1.0, 0.0)) & 63u) / 63.0;
+    return encoded * encoded;
 }
 
 // Perspective depth minus its asymptote is proportional to inverse camera distance.
