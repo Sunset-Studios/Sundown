@@ -78,6 +78,14 @@ and report details.
 
 - **WebGPU rendering:** GPU resource abstractions, a render graph for graphics and
   compute passes, a compute task queue, and a configurable post-processing stack.
+- **Spatial upscaling:** By default, scenes render at two-thirds resolution per axis
+  (1280x720 for a 1920x1080 canvas). A seven-tap presentation filter samples along
+  edges, smooths low-contrast noise and limits sharpening to the local color range.
+  The UI stays native. Pass `{ renderer: { upscale_steps: 2 } }` to `Simulator.create`
+  for 360p -> 720p -> 1080p. Steps (1-8, default 1) evenly divide the gap between
+  the starting scale (default `2 / 3 / upscale_steps`) and native resolution. Each
+  extra step adds one pass and texture. Set `renderer.render_scale` to override the
+  starting scale, or set it to `1` to bypass all upscaling.
 - **GPU-driven geometry:** entity-based instancing and automatic draw batching,
   meshlet culling, a visibility-buffer deferred renderer, and mesh LOD generation.
 - **Materials and assets:** built-in PBR shaders, custom shader materials,

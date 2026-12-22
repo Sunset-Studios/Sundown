@@ -1,5 +1,6 @@
 import { MAX_BUFFERED_FRAMES } from "../core/minimal.js";
 import {
+  RenderPassFlags,
   DebugDrawType,
   RenderStrategyType,
   GIStrategyType,
@@ -11,6 +12,7 @@ import { DeferredShadingStrategy } from "./strategies/deferred_shading.js";
 import { PathTracingStrategy } from "./strategies/path_tracing.js";
 import { RenderGraph } from "./render_graph.js";
 import { Texture, TextureSampler } from "./texture.js";
+import { draw_quad } from "./draw_helpers.js";
 import { Mesh } from "./mesh.js";
 import { ShaderArchive } from "./shader_archive.js";
 import {
@@ -62,12 +64,25 @@ function sync_canvas_size(canvas) {
   canvas.height = height;
 }
 
+function draw_present_quad(graph, frame_data) {
+  draw_quad(graph.get_physical_pass(frame_data.current_pass));
+}
+
 export class Renderer {
   canvas = null;
   adapter = null;
   device = null;
   context = null;
   canvas_format = null;
+  render_scale = 2 / 3;
+  upscale_targets = [];
+  render_resolution = { width: 1, height: 1 };
+  present_shader_setup = {
+    pipeline_shaders: {
+      vertex: { path: "fullscreen.wgsl" },
+      fragment: { path: "fullscreen.wgsl" },
+    },
+  };
   frame_number = 0;
   aspect_ratio = 1.0;
   execution_queue = new ExecutionQueue();
@@ -96,8 +111,29 @@ export class Renderer {
     this.canvas = canvas;
     this.canvas_ui = canvas_ui;
 
-    sync_canvas_size(this.canvas);
-    sync_canvas_size(this.canvas_ui);
+    const steps = options.upscale_steps ?? 1;
+    if (!Number.isInteger(steps) || steps < 1 || steps > 8) {
+      throw new RangeError("renderer.upscale_steps must be an integer from 1 to 8");
+    }
+    const render_scale = options.render_scale ?? 2 / 3 / steps;
+    if (!Number.isFinite(render_scale) || render_scale <= 0 || render_scale > 1) {
+      throw new RangeError("renderer.render_scale must be greater than 0 and at most 1");
+    }
+    this.render_scale = render_scale;
+    this.present_shader_setup.pipeline_shaders.fragment.path =
+      render_scale < 1 ? "spatial_upscale.wgsl" : "fullscreen.wgsl";
+    this.upscale_targets.length = 0;
+    for (let i = 1; render_scale < 1 && i < steps; i++) {
+      this.upscale_targets.push({
+        name: `spatial_upscale_${i}`,
+        width: 1,
+        height: 1,
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        force: false,
+      });
+    }
+    this.on_resize();
 
     if (!navigator.gpu) {
       this._show_webgpu_support_dialog(
@@ -194,8 +230,6 @@ export class Renderer {
         alpha: true,
       });
     }
-
-    this.aspect_ratio = this.canvas.width / this.canvas.height;
 
     if (options.pointer_lock) {
       this.canvas.addEventListener("click", async () => {
@@ -689,6 +723,28 @@ export class Renderer {
     return this.adapter.limits.maxBindGroups;
   }
 
+  /** Each intermediate feeds the next pass; the last step writes directly to the swapchain. */
+  add_present_passes(render_graph, input, output, force_recreate) {
+    for (let i = 0; i <= this.upscale_targets.length; i++) {
+      const target = this.upscale_targets[i];
+      if (target) {
+        target.force = force_recreate;
+      }
+      const destination = target ? render_graph.create_image(target) : output;
+      render_graph.add_pass(
+        target ? target.name : "fullscreen_present_pass",
+        target ? RenderPassFlags.Graphics : RenderPassFlags.Graphics | RenderPassFlags.Present,
+        {
+          inputs: [input],
+          outputs: [destination],
+          shader_setup: this.present_shader_setup,
+        },
+        draw_present_quad
+      );
+      input = destination;
+    }
+  }
+
   /**
    * Handle the canvas being resized
    */
@@ -696,6 +752,15 @@ export class Renderer {
     sync_canvas_size(this.canvas);
     sync_canvas_size(this.canvas_ui);
     this.aspect_ratio = this.canvas.width / this.canvas.height;
+    this.render_resolution.width = Math.max(1, Math.round(this.canvas.width * this.render_scale));
+    this.render_resolution.height = Math.max(1, Math.round(this.canvas.height * this.render_scale));
+    const steps = this.upscale_targets.length + 1;
+    for (let i = 1; i < steps; i++) {
+      const scale = this.render_scale + ((1 - this.render_scale) * i) / steps;
+      const target = this.upscale_targets[i - 1];
+      target.width = Math.max(1, Math.round(this.canvas.width * scale));
+      target.height = Math.max(1, Math.round(this.canvas.height * scale));
+    }
   }
 
   /**
@@ -1017,7 +1082,8 @@ export class Renderer {
    * Set the shared frame resolution
    */
   _set_shared_frame_resolution() {
-    SharedFrameInfoBuffer.set_resolution(vec2.fromValues(this.canvas.width, this.canvas.height));
+    const { width, height } = this.render_resolution;
+    SharedFrameInfoBuffer.set_resolution(vec2.fromValues(width, height));
   }
 
   /**

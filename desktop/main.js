@@ -40,7 +40,11 @@ async function create_window() {
         backgroundThrottling: false,
       }
     : {};
-  main_window = create_app_window(app_url, { width: 1280, height: 720 }, window_preferences);
+  main_window = create_app_window(
+    app_url,
+    { width: 1920, height: 1080, useContentSize: true },
+    window_preferences
+  );
   main_window.on("closed", () => {
     main_window = null;
   });
