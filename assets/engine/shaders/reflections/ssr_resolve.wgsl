@@ -20,10 +20,7 @@ fn ssr_brdf(smra: vec4<f32>, albedo: vec3<f32>, n_dot_v: f32) -> vec3<f32> {
     return saturate(f0 * scale_bias.x + scale_bias.y) * directional;
 }
 
-// Both paths sample GGX at trace time. Reconstruct one footprint across the
-// signed hit encoding. Estimate eye distance / convex radius from the same
-// normal taps. The mirror equation adds twice that curvature to inverse
-// normalized image distance; flat receivers retain the original projection.
+// Average bounded travel fractions so sky rays cannot dominate nearby hits.
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let resolution = textureDimensions(out_resolve);
@@ -52,11 +49,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let view_dir = to_eye / eye_distance;
     let projection = view_buffer[view_index].projection_matrix;
     let tolerance = ssr_depth_tolerance(depth, projection);
-    let pixel_angle = vec2<f32>(2.0, -2.0) / (vec2<f32>(resolution) * vec2<f32>(projection[0].x, projection[1].y));
-    var normal_slope = 0.0;
-    var baseline = 0.0;
-    var parallax = 0.0;
-
+    var hit_ratio = 0.0;
     let max_mip = f32(textureNumLevels(lighting_history_texture) - 1u);
     var resolved = vec3<f32>(0.0);
     var total = 0.0;
@@ -72,12 +65,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let tap_depth = textureLoad(depth_texture, receiver, 0).r;
         let agreement = smoothstep(0.7, 0.96, dot(normal, tap_normal));
         let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
-        let delta = vec2<f32>(receiver - coord) * pixel_angle;
-        let bend = (view_buffer[view_index].view_matrix * vec4<f32>(tap_normal - normal, 0.0)).xy;
-        normal_slope     += agreement * proximity * dot(bend, delta);
-        baseline     += agreement * proximity * dot(delta, delta);
+        let travel = abs(hit.a);
+        let ratio = travel / (eye_distance + travel);
         let bilinear = 1.0 - abs(fract(grid) - vec2<f32>(corner));
-        let kernel = mix(bilinear, vec2<f32>(0.5), spread);
+        let kernel = mix(bilinear, vec2<f32>(0.5), spread * smoothstep(0.0, 0.1, ratio));
         let weight = kernel.x * kernel.y * agreement * proximity;
         if weight == 0.0 {
             continue;
@@ -98,8 +89,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let mip = min(log2(max(1.0, roughness * roughness * footprint)), max_mip);
             color = textureSampleLevel(lighting_history_texture, clamped_sampler, history_uv, mip).rgb;
         }
-        let travel = abs(hit.a);
-        parallax = parallax + weight * travel / (eye_distance + travel);
+        hit_ratio = hit_ratio + weight * ratio;
         total = total + weight;
         resolved = resolved + color * weight;
     }
@@ -109,7 +99,5 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let albedo = textureLoad(gbuffer_albedo, coord, 0).rgb;
     let brdf = ssr_brdf(smra, albedo, saturate(dot(normal, view_dir)));
-    let curvature = max(normal_slope, 0.0) / max(baseline, 1e-10);
-    let image_fraction = parallax / (total + 2.0 * curvature * parallax);
-    textureStore(out_resolve, coord, vec4<f32>(resolved / total * brdf, ssr_pack_support(strength, image_fraction)));
+    textureStore(out_resolve, coord, vec4<f32>(resolved / total * brdf, ssr_pack_support(strength, hit_ratio / total)));
 }

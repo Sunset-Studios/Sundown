@@ -16,7 +16,6 @@ fn ssr_radiance_weight(color: vec3<f32>, threshold: f32) -> f32 {
     return threshold / max(threshold, luminance(color));
 }
 
-// Project both endpoints so the mirrored hit can be formed in homogeneous coordinates.
 fn ssr_previous_clip(point: vec3<f32>, view_index: u32) -> vec4<f32> {
     let previous = view_buffer[view_index].prev_view_matrix * vec4<f32>(point, 1.0);
     return view_buffer[view_index].prev_projection_matrix * previous;
@@ -26,7 +25,52 @@ fn ssr_clip_uv(clip: vec4<f32>) -> vec2<f32> {
     return 0.5 + vec2<f32>(0.5, -0.5) * clip.xy / max(clip.w, 1e-5);
 }
 
-// Reject incompatible faces before filtering so a crease cannot mix their radiance.
+// Use the gentler side of each axis so a silhouette or crease alone cannot widen the filter.
+fn ssr_normal_slope(coord: vec2<i32>, axis: vec2<i32>, edge: vec2<i32>, normal: vec3<f32>) -> vec3<f32> {
+    let forward = textureLoad(normal_texture, min(coord + axis, edge), 0).xyz - normal;
+    let backward = normal - textureLoad(normal_texture, max(coord - axis, vec2<i32>(0)), 0).xyz;
+    return select(backward, forward, dot(forward, forward) < dot(backward, backward));
+}
+
+// Mirror the reflected hit across the tangent plane. Its virtual ray continues
+// along the eye ray. Homogeneous scaling by 1 - ratio also handles sky at infinity.
+fn ssr_virtual_clip(receiver: vec4<f32>, eye: vec4<f32>, hit_ratio: f32, curvature: f32, roughness: f32) -> vec4<f32> {
+    let image_ratio = hit_ratio / (1.0 + 2.0 * curvature * hit_ratio);
+    return receiver - eye * image_ratio * (1.0 - smoothstep(0.25, 0.65, roughness));
+}
+
+// Validate each bilinear contributor independently. Packed history metadata
+// cannot be interpolated, and a disoccluded texel must not bleed across an edge.
+fn ssr_history(uv: vec2<f32>, size: vec2<f32>, normal: vec3<f32>, min_alignment: f32, depth: f32, tolerance: f32, strength: f32) -> vec4<f32> {
+    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) {
+        return vec4<f32>(0.0);
+    }
+    let pixel = uv * size - 0.5;
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let corner = vec2<i32>(i32(i & 1u), i32(i >> 1u));
+        let tap = vec2<i32>(floor(pixel)) + corner;
+        let kernel = 1.0 - abs(fract(pixel) - vec2<f32>(corner));
+        if kernel.x * kernel.y < 1e-5 || any(vec2<u32>(tap) >= vec2<u32>(size)) {
+            continue;
+        }
+        let history = textureLoad(history_texture_prev, tap, 0);
+        let prev_depth = textureLoad(prev_depth_texture, tap, 0).r;
+        let prev_normal = textureLoad(prev_normal_texture, tap, 0).xyz;
+        let alignment = dot(normal, prev_normal);
+        let depth_error = abs(depth - prev_depth) / tolerance;
+        if history.a <= 0.0 || prev_depth >= 1.0 || abs(ssr_unpack_strength(history.a) - strength) >= 0.2 {
+            continue;
+        }
+        let weight = kernel.x * kernel.y * smoothstep(min_alignment, mix(min_alignment, 1.0, 0.7), alignment) * (1.0 - smoothstep(0.25, 1.0, depth_error));
+        let count = f32(u32(history.a - 1.0) & 63u) + 1.0;
+        sum = sum + vec4<f32>(history.rgb, count) * weight;
+        total = total + weight;
+    }
+    return vec4<f32>(sum.rgb / max(total, 1e-5), select(0.0, sum.a, total >= 0.25));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let resolution = vec2<u32>(u32(frame_info.resolution.x), u32(frame_info.resolution.y));
@@ -47,7 +91,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let blur = smoothstep(0.01, 0.25, roughness);
+    let edge = vec2<i32>(resolution) - 1;
+    let dx = ssr_normal_slope(coord, vec2<i32>(1, 0), edge, normal);
+    let dy = ssr_normal_slope(coord, vec2<i32>(0, 1), edge, normal);
+    let slope = max(dot(dx, dx), dot(dy, dy));
+    let footprint = smoothstep(0.04 * 0.04, 0.15 * 0.15, slope) * (1.0 - smoothstep(0.16, 0.36, slope));
     let depth = textureLoad(depth_texture, coord, 0).r;
     let motion = textureLoad(motion_texture, coord, 0).xy;
     let size = vec2<f32>(resolution);
@@ -59,30 +107,34 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let static_uv = ssr_clip_uv(receiver_clip);
     let object_speed = length((surface_uv - static_uv) * size);
     let dynamic = smoothstep(0.15, 1.25, object_speed);
-    let parallax = ssr_unpack_parallax(current.a) * (1.0 - smoothstep(0.25, 0.65, roughness));
-    let image_clip = receiver_clip - camera_clip * parallax;
+
     let projection = view_buffer[view_index].projection_matrix;
     let prev_projection = view_buffer[view_index].prev_projection_matrix;
     let jitter_delta = (prev_projection[2].xy - projection[2].xy) * vec2<f32>(0.5, -0.5) * projection[2].w;
-    let still = length((surface_uv - uv - jitter_delta) * size) < 0.05 && dynamic == 0.0;
+    let surface_speed = length((surface_uv - uv - jitter_delta) * size);
+    let focal_pixels = 0.5 * size.y * abs(prev_projection[1].y);
+    let hit_ratio = ssr_unpack_hit_ratio(current.a);
+    let cone_pixels = roughness * roughness * focal_pixels * hit_ratio;
+    let blur = smoothstep(0.0, 2.0, cone_pixels);
+    let view = view_buffer[view_index].view_matrix;
+    let bend = (view * vec4<f32>(dx, 0.0)).x - (view * vec4<f32>(dy, 0.0)).y;
+    let curvature = 0.5 * focal_pixels * max(bend, 0.0);
+    let image_clip = ssr_virtual_clip(receiver_clip, camera_clip, hit_ratio, curvature, roughness);
+    let axial_speed = focal_pixels * abs(camera_clip.w * prev_projection[2].w) / max(receiver_clip.w, 1e-5);
+    let curved_motion = footprint * max(smoothstep(0.05, 0.75, surface_speed), smoothstep(0.0, 0.75, axial_speed));
     let projected = mix(ssr_clip_uv(image_clip), surface_uv, dynamic);
-    let prev_uv = select(projected, uv, still);
-    let prev_coord = uv_to_coord(prev_uv, resolution);
-    let prev_normal = textureLoad(prev_normal_texture, prev_coord, 0).xyz;
-    let prev_depth = textureLoad(prev_depth_texture, prev_coord, 0).r;
-    let history = textureLoad(history_texture_prev, prev_coord, 0);
-    let inside = all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0));
+    let prev_uv = projected - jitter_delta;
+
     let expected_depth = receiver_clip.z / max(receiver_clip.w, 1e-5);
-    let depth_error = abs(expected_depth - prev_depth) / ssr_depth_tolerance(expected_depth, prev_projection);
     let tolerance = ssr_depth_tolerance(depth, projection);
-    let alignment = dot(normal, prev_normal);
-    let normal_change = 1.0 - smoothstep(mix(0.985, 0.88, blur), 0.999, alignment);
-    let reactive = max(dynamic, normal_change);
-    let compatible = image_clip.w > 0.0 && prev_depth < 1.0 && alignment > mix(0.96, 0.85, blur) && depth_error < 1.0;
-    let strength_error = abs(ssr_unpack_strength(history.a) - strength);
-    let valid = inside && compatible && history.a > 0.0 && strength_error < 0.2;
+    let support_blur = max(blur, footprint);
+    let history = ssr_history(prev_uv, size, normal, mix(0.96, 0.85, support_blur), expected_depth, ssr_depth_tolerance(expected_depth, prev_projection), strength);
+    let valid = receiver_clip.w > 0.0 && image_clip.w > 0.0 && history.a >= 0.5;
+    let reactive = max(dynamic, curved_motion);
     let threshold = max(4.0, select(0.0, 3.0 * luminance(history.rgb) * (1.0 - reactive), valid));
-    let radius = select(1, 2, roughness >= 0.25);
+
+    let radius = select(1, 2, cone_pixels >= 2.0);
+    let contact = 1.0 - smoothstep(0.0, 0.015, hit_ratio);
     let center_weight = select(0.0, ssr_radiance_weight(current.rgb, threshold), current.a > 0.0);
     var sum = current.rgb * center_weight;
     var second = sum * current.rgb;
@@ -102,38 +154,41 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let tap_normal = textureLoad(normal_texture, tap, 0).xyz;
             let tap_depth = textureLoad(depth_texture, tap, 0).r;
-            let agreement = smoothstep(0.85, 0.98, dot(normal, tap_normal));
+            let agreement = smoothstep(mix(0.92, 0.8, support_blur), 0.98, dot(normal, tap_normal));
             let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
             let kernel = select(0.75, 0.5625, x != 0 && y != 0);
             let similarity = 1.0 - smoothstep(0.05, 0.3, abs(ssr_unpack_strength(value.a) - strength));
-            let weight = kernel * agreement * proximity * similarity * ssr_radiance_weight(value.rgb, threshold);
+            let tap_ratio = ssr_unpack_hit_ratio(value.a);
+            let distance_error = abs(tap_ratio - hit_ratio) / max(max(tap_ratio, hit_ratio), 0.01);
+            let rejection = max(contact, 1.0 - footprint) * smoothstep(0.25, 0.9, distance_error);
+            let distance_weight = select(1.0, 1.0 - rejection, current.a > 0.0);
+            let weight = distance_weight * kernel * agreement * proximity * similarity * ssr_radiance_weight(value.rgb, threshold);
             sum = sum + value.rgb * weight;
             second = second + value.rgb * value.rgb * weight;
             total = total + weight;
         }
     }
 
+    let strength_tag = round(saturate(strength) * 31.0) * 64.0;
     if total <= 0.0 {
-        textureStore(out_temporal, coord, select(vec4<f32>(0.0), history, valid && reactive < 0.5 && length((uv - surface_uv) * size) < 1.0));
+        let keep = valid && dynamic < 0.5 && surface_speed < 0.5 && history.a >= 2.0;
+        let decayed = vec4<f32>(history.rgb, strength_tag + floor(history.a * 0.5));
+        textureStore(out_temporal, coord, select(vec4<f32>(0.0), decayed, keep));
         return;
     }
+
     let mean = sum / total;
     let sigma = sqrt(max(second / total - mean * mean, vec3<f32>(0.0)));
-    let spatial = mix(mean, current.rgb, 0.65 * (1.0 - blur) * center_weight);
-    let speed = select(max(length((uv - prev_uv) * size), length((prev_uv - surface_uv) * size)), 0.0, still);
-    let moving = max(reactive, smoothstep(0.5, mix(3.0, 8.0, blur), speed));
-    let stable = blur * (1.0 - moving);
-    let extent = (1.5 + 2.0 * stable - 0.75 * reactive) * sigma + 0.015 + 0.04 * stable * abs(mean);
+    let reconstruction = mix(0.9, 0.0, footprint * (1.0 - contact));
+    let spatial = mix(mean, current.rgb, reconstruction * (1.0 - blur) * center_weight);
+    let speed = max(length((uv - prev_uv) * size), length((projected - surface_uv) * size));
+    let moving = max(reactive, smoothstep(0.05, mix(2.0, 6.0, blur), speed));
+    let extent = mix(1.5 + 2.0 * support_blur, 0.9, moving) * sigma + 0.015 + 0.04 * support_blur * (1.0 - moving) * abs(mean);
     let clipped = clamp(history.rgb, mean - extent, mean + extent);
-    let stationary = mix(0.04, 0.0125, blur);
-    let camera_response = mix(stationary, 0.95 - 0.75 * blur, moving);
-    let response = mix(camera_response, 0.85 - 0.25 * blur, reactive);
-    let confidence = (1.0 - moving) * (1.0 - smoothstep(0.25, 1.0, depth_error)) * (1.0 - smoothstep(0.05, 0.2, strength_error));
-    let retained = mix(clipped, history.rgb, confidence);
-    // History reuses the six parallax bits for count minus one, leaving the strength tag intact.
-    let previous_count = f32(u32(max(history.a - 1.0, 0.0)) & 63u) + 1.0;
-    let count = select(1.0, min(previous_count + 1.0, round(mix(64.0, 2.0, moving))), valid);
-    let result = mix(retained, spatial, max(1.0 / count, response));
-    let support = round(saturate(strength) * 31.0) * 64.0 + count;
+    let response = mix(mix(0.05, 0.015, support_blur), mix(0.65, 0.2, support_blur), moving);
+    let limit = mix(64.0, 2.0, max(dynamic, smoothstep(0.5, 3.0, speed)));
+    let count = select(1.0, round(min(history.a + 1.0, limit)), valid);
+    let result = mix(clipped, spatial, max(1.0 / count, response));
+    let support = strength_tag + count;
     textureStore(out_temporal, coord, vec4<f32>(result, support));
 }
