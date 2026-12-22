@@ -73,7 +73,7 @@ fn load_visibility_first_hit(
     view_index: u32
 ) -> VisibilityFirstHit {
     let entity_id = textureLoad(visibility_entity_texture, pixel_coord, 0).x;
-    if (entity_id == INVALID_IDX) {
+    if entity_id == INVALID_IDX {
         return VisibilityFirstHit(false, vec3<f32>(0.0), vec3<f32>(0.0));
     }
 
@@ -146,7 +146,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         pt_params.reset_accum_flag != 0u
     );
 
-    if (pixel_coords.x >= res.x || pixel_coords.y >= res.y) { return; }
+    if pixel_coords.x >= res.x || pixel_coords.y >= res.y { return; }
     let pixel_index = pixel_coords.y * res.x + pixel_coords.x;
 
     let view_index = u32(frame_info.view_index);
@@ -166,10 +166,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     // Reset accumulation when camera moves (only on first sample)
     // ─────────────────────────────────────────────────────────────────────────
-    if (pt_params.reset_accum_flag != 0u && pt_params.sample_index == 0u) {
+    if pt_params.reset_accum_flag != 0u && pt_params.sample_index == 0u {
         let frame_id = u32(frame_info.frame_index);
         let rng_seed = hash(pixel_index ^ frame_id);
-        
+
         path_state[pixel_index].rng_sample_count = vec4<f32>(f32(rng_seed), 0.0, 0.0, 0.0);
         path_state[pixel_index].accumulated_radiance = vec4<f32>(0.0);
     }
@@ -177,46 +177,42 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Bound the temporal history before adding this frame. Scaling the stored
     // sum and its sample count together preserves the current average while
     // giving the new frame exactly one frame of weight in the bounded history.
-    if (
-        should_trace_this_pixel &&
-        pt_params.sample_index == 0u &&
-        pt_params.max_accumulation_frames != 0u
-    ) {
+    if should_trace_this_pixel && pt_params.sample_index == 0u && pt_params.max_accumulation_frames != 0u {
         let accumulated_frame_count = path_state[pixel_index].rng_sample_count.z;
         let max_frame_count = f32(pt_params.max_accumulation_frames);
-        if (accumulated_frame_count >= max_frame_count) {
+        if accumulated_frame_count >= max_frame_count {
             let retained_frame_count = max_frame_count - 1.0;
             let history_scale = retained_frame_count / max(accumulated_frame_count, 1.0);
-            path_state[pixel_index].rng_sample_count.y *= history_scale;
+            path_state[pixel_index].rng_sample_count.y     *= history_scale;
             path_state[pixel_index].rng_sample_count.z = retained_frame_count;
-            path_state[pixel_index].accumulated_radiance *= history_scale;
+            path_state[pixel_index].accumulated_radiance     *= history_scale;
         }
     }
     
     // ─────────────────────────────────────────────────────────────────────────
     // Initialize path for pixels being traced this frame
     // ─────────────────────────────────────────────────────────────────────────
-    if (should_trace_this_pixel && pt_params.use_gbuffer != 0u) {
+    if should_trace_this_pixel && pt_params.use_gbuffer != 0u {
         // =====================================================================
         // G-Buffer Mode: Read first hit from rasterized G-buffer
         // =====================================================================
         let pixel_coord = vec2<i32>(i32(pixel_coords.x), i32(pixel_coords.y));
         let uv = coord_to_uv(pixel_coord, res);
         let depth = textureLoad(depth_texture, pixel_coord, 0).r;
-        
+
         let visibility_hit = load_visibility_first_hit(pixel_coord, res, view_index);
         let gbuffer_pos = reconstruct_world_position(uv, depth, view_index);
         let gbuffer_norm_data = textureLoad(gbuffer_normal, pixel_coord, 0);
         let gbuffer_norm = gbuffer_norm_data.xyz;
         let gbuffer_norm_length = length(gbuffer_norm);
 
-        if (visibility_hit.valid || gbuffer_norm_length > 0.0) {
+        if visibility_hit.valid || gbuffer_norm_length > 0.0 {
             // Valid geometry hit - read material properties
             let hit_pos = select(gbuffer_pos, visibility_hit.world_position, visibility_hit.valid);
             let albedo_data = textureLoad(gbuffer_albedo, pixel_coord, 0);
             let smra_data = textureLoad(gbuffer_smra, pixel_coord, 0);
             let emissive_data = textureLoad(gbuffer_motion_emissive, pixel_coord, 0).w;
-            
+
             let ray_dir = normalize(hit_pos - view.view_position.xyz);
 
             var spawn_normal = select(
@@ -224,7 +220,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 visibility_hit.geometric_normal,
                 visibility_hit.valid
             );
-            if (dot(spawn_normal, ray_dir) > 0.0) {
+            if dot(spawn_normal, ray_dir) > 0.0 {
                 spawn_normal = -spawn_normal;
             }
 
@@ -233,13 +229,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 safe_normalize(gbuffer_norm),
                 gbuffer_norm_length > 0.0
             );
-            if (dot(shading_normal, ray_dir) > 0.0) {
+            if dot(shading_normal, ray_dir) > 0.0 {
                 shading_normal = -shading_normal;
             }
-            
+
             path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos, 0.0001);
             path_state[pixel_index].direction_tmax = vec4<f32>(ray_dir, 0.0);
-            path_state[pixel_index].normal_section_index = vec4<f32>(shading_normal, 0.0);
+            path_state[pixel_index].normal_section_index = vec4<f32>(shading_normal, gbuffer_norm_data.w);
             path_state[pixel_index].hit_attr0 = vec4<f32>(albedo_data.rgb, smra_data.g); // albedo, roughness
             path_state[pixel_index].hit_attr1 = vec4<f32>(smra_data.b, smra_data.r, emissive_data, smra_data.a); // metallic, reflectance, emissive, ao
             path_state[pixel_index].state_u32 = vec4<u32>(0u, 1u, 0u, 0x0u); // bounce=0, alive=1, gbuffer marker
@@ -271,7 +267,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             path_state[pixel_index].primary_albedo = vec4<f32>(1.0, 1.0, 1.0, 1.0);
             path_state[pixel_index].shadow_origin = vec4<f32>(0.0);
         }
-    } else if (should_trace_this_pixel) {
+    } else if should_trace_this_pixel {
         // =====================================================================
         // Traditional Mode: Generate primary rays from camera
         // =====================================================================
@@ -303,14 +299,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     // Initialize fresh path state for this sample
     // ─────────────────────────────────────────────────────────────────────────
-    if (should_trace_this_pixel || pt_params.reset_accum_flag != 0u) {
+    if should_trace_this_pixel || pt_params.reset_accum_flag != 0u {
         path_state[pixel_index].shadow_direction = vec4<f32>(0.0);
         path_state[pixel_index].shadow_radiance = vec4<f32>(0.0);
         path_state[pixel_index].path_weight = vec4<f32>(1.0, 1.0, 1.0, 0.0);
         
         // Advance RNG for this sample
         var rng = u32(path_state[pixel_index].rng_sample_count.x);
-        if (rng == 0u) {
+        if rng == 0u {
             let frame_id = u32(frame_info.frame_index);
             rng = hash(pixel_index ^ frame_id ^ pt_params.sample_index);
         } else {

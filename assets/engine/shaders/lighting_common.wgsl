@@ -96,50 +96,38 @@ fn emissive_projected_area(light: EmissiveLight, direction: vec3<f32>, distance_
 // ------------------------------------------------------------------------------------
 const SLOPE_SCALE_BIAS: f32 = 0.00001;
 fn get_light_dir(light: Light, fragment_pos: vec3<f32>) -> vec3<f32> {
-    var light_dir: vec3<f32>;
-
-    if light.light_type == 0.0 { // Directional
-        light_dir = normalize(light.position.xyz);
-    } else if light.light_type == 1.0 { // Point
-        let light_vec = light.position.xyz - fragment_pos;
-        light_dir = normalize(light_vec);
-    } else if light.light_type == 2.0 { // Spot
-        let light_vec = light.position.xyz - fragment_pos;
-        light_dir = normalize(light_vec);
+    if light.light_type == 0.0 {
+        return safe_normalize(light.position.xyz);
     }
-    return light_dir;
+    return safe_normalize(light.position.xyz - fragment_pos);
 }
 
 fn get_light_attenuation(light: Light, fragment_pos: vec3<f32>) -> f32 {
-    var attenuation = 1.0;
-    if light.light_type == 1.0 { // Point
-        let light_vec = light.position.xyz - fragment_pos;
-        let distance_sq = dot(light_vec, light_vec);
-        attenuation = compute_distance_attenuation(distance_sq, light.radius);
-    } else if light.light_type == 2.0 { // Spot
-        let light_vec = light.position.xyz - fragment_pos;
-        let distance_sq = dot(light_vec, light_vec);
-        let dist_att = compute_distance_attenuation(distance_sq, light.radius);
-        let cos_theta = dot(-light_vec, normalize(light.direction.xyz));
-        let cos_inner = cos(light.direction.w);
-        let cos_outer = cos(light.outer_angle);
-        let angle_att = compute_spot_angle_attenuation(cos_theta, cos_inner, cos_outer);
-        attenuation = dist_att * angle_att;
+    if light.light_type == 0.0 {
+        return 1.0;
     }
-    return clamp(attenuation, 0.0, 1.0);
+    let light_vec = light.position.xyz - fragment_pos;
+    let distance_sq = dot(light_vec, light_vec);
+    let attenuation = compute_distance_attenuation(distance_sq, light.radius);
+    if light.light_type == 2.0 {
+        let cos_theta = dot(-safe_normalize(light_vec), safe_normalize(light.direction.xyz));
+        return attenuation * compute_spot_angle_attenuation(cos_theta, cos(light.direction.w), cos(light.outer_angle));
+    }
+    return attenuation;
 }
 
 // ------------------------------------------------------------------------------------
 // Microfacet Distribution
 // ------------------------------------------------------------------------------------
 fn alpha_from_roughness(roughness: f32) -> f32 {
-    let clamped = clamp(roughness, 0.001, 1.0);
+    let clamped = clamp(roughness, 0.02, 1.0);
     return clamped * clamped;
 }
 
-fn d_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = n_dot_h * roughness;
-    let k = roughness / max(0.001, 1.0 - n_dot_h * n_dot_h + a * a);
+fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
+    let noh = saturate(n_dot_h);
+    let a = noh * alpha;
+    let k = alpha / max(1e-12, (1.0 - noh * noh) + a * a);
     return k * k * (1.0 / PI);
 }
 
@@ -147,7 +135,7 @@ fn importance_sample_ggx(xi: vec2<f32>, n: vec3<f32>, roughness: f32) -> vec3<f3
     let alpha = alpha_from_roughness(roughness);
     let alpha2 = alpha * alpha;
     let phi = 2.0 * PI * xi.x;
-    let cos_theta = sqrt((1.0 - xi.y) / (1.0 + (alpha2 - 1.0) * xi.y));
+    let cos_theta = sqrt((1.0 - xi.y) / ((1.0 - xi.y) + alpha2 * xi.y));
     let sin_theta = sqrt(1.0 - cos_theta * cos_theta);
 
     let h = vec3<f32>(
@@ -156,7 +144,7 @@ fn importance_sample_ggx(xi: vec2<f32>, n: vec3<f32>, roughness: f32) -> vec3<f3
         cos_theta
     );
 
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) < 0.999);
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.999);
     let tangent = normalize(cross(up, n));
     let bitangent = cross(n, tangent);
 
@@ -223,10 +211,9 @@ fn get_normal_from_normal_map(normal_map: texture_2d<f32>, uv: vec2<f32>, tbn_ma
 // Attenuation Helpers
 // ------------------------------------------------------------------------------------
 fn compute_distance_attenuation(distance_squared: f32, radius: f32) -> f32 {
-    // If radius is zero or negative, skip attenuation (treat as infinite reach).
-    let fade = max(1.0 - distance_squared / (radius * radius), 0.0);
-    // Square for a smoother fall-off.
-    return fade * fade;
+    let ratio = distance_squared / max(radius * radius, 1e-8);
+    let window = select(1.0, saturate(1.0 - ratio * ratio), radius > 0.0);
+    return window * window / max(distance_squared, 0.01);
 }
 
 fn compute_spot_angle_attenuation(cos_theta: f32, cos_inner: f32, cos_outer: f32) -> f32 {
@@ -259,16 +246,10 @@ fn ggx_pdf(normal: vec3<f32>, view_dir: vec3<f32>, sample_dir: vec3<f32>, roughn
         return 0.0;
     }
 
-    let n_dot_h = max(dot(normal, h), 0.0001);
+    let n_dot_h = saturate(dot(normal, h));
     let alpha = alpha_from_roughness(roughness);
     let d = d_ggx(n_dot_h, alpha);
-    return d * n_dot_h / max(4.0 * v_dot_h, 0.0001);
-}
-
-fn brdf_pdf(normal: vec3<f32>, view_dir: vec3<f32>, sample_dir: vec3<f32>, roughness: f32, mis_specular_prob: f32) -> f32 {
-    let cosine_pdf = cosine_hemisphere_pdf(normal, sample_dir);
-    let ggx_pdf = ggx_pdf(normal, view_dir, sample_dir, roughness);
-    return mis_specular_prob * ggx_pdf + (1.0 - mis_specular_prob) * cosine_pdf;
+    return d * n_dot_h / (4.0 * v_dot_h);
 }
 
 // https://www.pbr-book.org/3ed-2018/Monte_Carlo_Integration/2D_Sampling_with_Multidimensional_Transformations#UniformlySamplingaHemisphere
@@ -287,7 +268,7 @@ fn sample_ggx(n: vec3<f32>, roughness: f32, r1: f32, r2: f32) -> vec3<f32> {
     let alpha2 = alpha * alpha;
 
     let phi = 2.0 * PI * r1;
-    let cos_theta = sqrt((1.0 - r2) / (1.0 + (alpha2 - 1.0) * r2));
+    let cos_theta = sqrt((1.0 - r2) / ((1.0 - r2) + alpha2 * r2));
     let sin_theta = sqrt(1.0 - cos_theta * cos_theta);
 
     let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.999);
@@ -343,263 +324,160 @@ fn compute_specular_occlusion(ao: f32, n_dot_v: f32, roughness: f32) -> f32 {
     return clamp(pow(n_dot_v + ao, exponent) - 1.0 + ao, 0.0, 1.0);
 }
 
-fn calculate_direct_brdf(
-    light: Light,
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
-    light_dir: vec3<f32>,
-    fragment_pos: vec3<f32>,
-    albedo: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    reflectance: f32,
-    clear_coat: f32,
-    clear_coat_roughness: f32,
-    shadow_factor: f32,
-) -> vec3<f32> {
-    // Compute attenuation for point/spot
-    let attenuation = get_light_attenuation(light, fragment_pos);
+// The 14-bit payload spans finite positive half values starting at 1 (ordinary lit surface).
+struct MaterialLayers {
+    coat: f32,
+    coat_alpha: f32,
+    anisotropy: f32,
+    sheen: f32,
+    transmission: f32,
+    film_nm: f32,
+};
 
-    // Halfway vector and dot products
-    let n_dot_v_raw = dot(normal, view_dir);
-    let n_dot_l_raw = dot(normal, light_dir);
-    if n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0 {
-        return vec3<f32>(0.0);
+fn layer_bits(tag: f32) -> u32 {
+    return pack2x16float(vec2<f32>(max(tag, 1.0), 0.0)) - 0x3c00u;
+}
+
+fn decode_layers(bits: u32) -> MaterialLayers {
+    let coat_r = max(0.089, f32((bits >> 3u) & 7u) / 7.0);
+    return MaterialLayers(f32(bits & 7u) / 7.0, coat_r * coat_r,
+        f32((bits >> 6u) & 3u) / 3.0, f32((bits >> 8u) & 3u) / 3.0,
+        f32((bits >> 10u) & 3u) / 3.0, f32((bits >> 12u) & 3u) * 200.0);
+}
+
+struct PbrSurface {
+    layers: MaterialLayers,
+    diffuse: vec3<f32>,
+    f0: vec3<f32>,
+    roughness: f32,
+    alpha: f32,
+    nv: f32,
+    smith_view: f32,
+    compensation: vec3<f32>,
+    reflected: vec3<f32>,
+};
+
+// Rational fit to the hemispherical integral of correlated GGX with unit Fresnel.
+fn ggx_albedo(nv: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let v2 = nv * nv;
+    let av = alpha * nv;
+    let loss = av * (alpha * (1.023 - 0.174 * alpha) + 0.024 * nv - 0.15 * av);
+    let scale = a2 * (1.0 - 0.764 * alpha + 1.252 * nv) + v2 * (1.0 - 0.128 * nv - 1.13 * alpha) - 0.208 * av;
+    return clamp(1.0 - loss / max(scale, 1e-8), 0.3, 1.0);
+}
+
+// Fade each derivative independently across creases and relative depth breaks.
+fn specular_variance(delta: vec3<f32>, depth_delta: f32, depth_scale: f32) -> f32 {
+    let squared = dot(delta, delta);
+    let continuity = 1.0 - smoothstep(0.01 * depth_scale, 0.03 * depth_scale, abs(depth_delta));
+    return squared * continuity * (1.0 - smoothstep(0.12, 0.4, squared));
+}
+
+// Only widen the direct GGX lobe. Keep the authored energy split for GI and SSR.
+fn filter_direct_specular(surface: PbrSurface, variance: f32) -> PbrSurface {
+    var s = surface;
+    let alpha = max(s.alpha, 0.089 * 0.089);
+    let a2 = saturate(alpha * alpha + min(0.3 * variance, 0.18));
+    s.alpha = sqrt(a2);
+    s.smith_view = sqrt(s.nv * s.nv * (1.0 - a2) + a2);
+    return s;
+}
+
+fn prepare_surface(albedo: vec3<f32>, smra: vec4<f32>, nv: f32, bits: u32) -> PbrSurface {
+    var s: PbrSurface;
+    s.layers = decode_layers(bits);
+    s.nv = saturate(nv);
+    s.roughness = saturate(smra.g);
+    s.alpha = alpha_from_roughness(s.roughness);
+    let a2 = s.alpha * s.alpha;
+    s.smith_view = sqrt(s.nv * s.nv * (1.0 - a2) + a2);
+    let metallic = saturate(smra.b);
+    s.diffuse = albedo * (1.0 - metallic);
+    s.f0 = saturate(mix(vec3<f32>(0.16 * smra.r * smra.r), albedo, metallic));
+    if s.layers.film_nm > 0.0 {
+        let optical_path = 3.0 * s.layers.film_nm * sqrt(1.0 - (1.0 - s.nv * s.nv) / 2.25);
+        let phase = 2.0 * PI * optical_path / vec3<f32>(650.0, 510.0, 475.0);
+        s.f0 = saturate(s.f0 + 0.4 * sqrt(s.f0) * (1.0 - s.f0) * cos(phase));
     }
-
-    let halfway = safe_normalize(light_dir + view_dir);
-    let n_dot_v = max(dot(normal, view_dir), 0.0001);
-    let n_dot_l = max(dot(normal, light_dir), 0.0001);
-    let n_dot_h = max(dot(normal, halfway), 0.0001);
-    let v_dot_h = max(dot(view_dir, halfway), 0.0001);
-    let l_dot_h = max(dot(light_dir, halfway), 0.0001);
-
-    // Surface parameters
-    let a = roughness * roughness;
-    let clamped_clear_coat_roughness = clamp(clear_coat_roughness, 0.089, 1.0);
-    let cc_roughness = clamped_clear_coat_roughness * clamped_clear_coat_roughness;
-
-    // F0 (specular at normal incidence) for base layer
-    let dielectric_f0 = 0.16 * reflectance * reflectance;
-    let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
-
-    // Fresnel for specular
-    let f = f_schlick_vec3(f0, 1.0, v_dot_h);
-
-    // D and V for GGX
-    let alpha = alpha_from_roughness(max(roughness, 0.089));
-    let d = d_ggx(n_dot_h, alpha);
-    let v = v_smith_ggx_height_correlated_fast(n_dot_v, n_dot_l, alpha);
-
-    // Specular BRDF (Cook-Torrance)
-    let specular_brdf = (d * v) * f;
-
-    // Lambertian diffuse with energy conservation (1-F)
-    let kd = (1.0 - metallic) * (vec3<f32>(1.0) - f);
-    let diffuse_brdf = kd * albedo / 3.14159265359;
-
-    // ---- Clear Coat Layer (Disney 2015 style) ----
-    // Single specular lobe (GGX or GTR1), usually IOR ~1.5, F0 = 0.04
-    let dc = d_ggx(n_dot_h, cc_roughness);
-    let vc = v_kelemen(l_dot_h); // Kelemen visibility
-    let fc = f_schlick_scalar(0.04, 1.0, v_dot_h);
-    let clear_coat_brdf = dc * vc * fc * clear_coat;
-    let clear_coat_energy_loss = fc * clear_coat;
-
-    // Direct lighting
-    let direct_light = (diffuse_brdf + specular_brdf) * (1.0 - clear_coat_energy_loss) * light.intensity * n_dot_l * attenuation * light.color.rgb;
-
-    // Layered composition: base * (1 - clear_coat_energy_loss) + clear_coat
-    let direct_brdf = direct_light + clear_coat_brdf * light.intensity * n_dot_l * attenuation * light.color.rgb;
-
-    return direct_brdf * (1.0 - shadow_factor);
+    let energy = ggx_albedo(s.nv, s.alpha);
+    s.compensation = 1.0 + s.f0 * (1.0 / energy - 1.0);
+    let fit = s.roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let grazing = min(fit.x * fit.x, exp2(-9.28 * s.nv)) * fit.x + fit.y;
+    let bias = saturate(1.04 * grazing + fit.w);
+    s.reflected = saturate((s.f0 * energy + (1.0 - s.f0) * bias) * s.compensation);
+    return s;
 }
 
-fn calculate_indirect_brdf(
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
-    albedo: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    reflectance: f32,
-    diffuse_ao: f32,
-    ao: f32,
-    irradiance: vec3<f32>,
-    prefiltered_color: vec3<f32>,
-    env_brdf: vec2<f32>,
-) -> vec3<f32> {
-    let n_dot_v = max(dot(normal, view_dir), 0.0001);
-    let a = roughness * roughness;
-
-    // F0 (specular at normal incidence) for base layer
-    let dielectric_f0 = 0.16 * reflectance * reflectance;
-    let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
-
-    // ---- Indirect Lighting ----
-    // Indirect lighting from irradiance cache texture (screen probes / skybox)
-    var indirect_contribution = albedo * irradiance * diffuse_ao;
-
-    // Specular: prefiltered env map, split-sum approximation, modulated by specular occlusion
-    let specular_ao = compute_specular_occlusion(ao, n_dot_v, roughness);
-    let indirect_specular = prefiltered_color * (f0 * env_brdf.x + (vec3<f32>(1.0) - f0) * env_brdf.y) * specular_ao;
-
-    return indirect_contribution + indirect_specular;
+fn fd_burley(nv: f32, nl: f32, lh: f32, roughness: f32) -> f32 {
+    let fd90 = 0.5 + 2.0 * roughness * lh * lh;
+    return f_schlick_scalar(1.0, fd90, nl) * f_schlick_scalar(1.0, fd90, nv) / PI;
 }
 
-fn calculate_brdf(
-    light_view_index: u32,
-    light: Light,
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
-    light_dir: vec3<f32>,
-    fragment_pos: vec3<f32>,
-    albedo: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    reflectance: f32,
-    clear_coat: f32,
-    clear_coat_roughness: f32,
-    ao: f32,
-    irradiance: vec3<f32>,
-    prefiltered_color: vec3<f32>,
-    env_brdf: vec2<f32>,
-    shadow_factor: f32,
-) -> vec3<f32> {
-    return calculate_direct_brdf(
-        light,
-        normal,
-        view_dir,
-        light_dir,
-        fragment_pos,
-        albedo,
-        roughness,
-        metallic,
-        reflectance,
-        clear_coat,
-        clear_coat_roughness,
-        shadow_factor,
-    ) + calculate_indirect_brdf(
-        normal,
-        view_dir,
-        albedo,
-        roughness,
-        metallic,
-        reflectance,
-        ao,
-        ao,
-        irradiance,
-        prefiltered_color,
-        env_brdf,
-    );
+// Anisotropic GGX distribution and correlated masking in the same local frame.
+fn anisotropic_dv(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, h: vec3<f32>, nl: f32) -> f32 {
+    let basis = transpose(orthonormalize(normal));
+    let aspect = sqrt(1.0 - 0.9 * s.layers.anisotropy);
+    let axes = vec3<f32>(s.alpha / aspect, s.alpha * aspect, 1.0);
+    let scaled_h = (basis * h) / axes;
+    let denom = dot(scaled_h, scaled_h);
+    let d = 1.0 / (PI * axes.x * axes.y * denom * denom);
+    let visibility = 0.5 / (nl * length((basis * view) * axes) + s.nv * length((basis * light) * axes));
+    return d * visibility;
 }
 
-// ------------------------------------------------------------------------------------
-// BRDF - Ray Tracing Step Variant
-// - Light-agnostic evaluation for a sampled direction `light_dir`
-// - Returns (diffuse + specular [+ clear coat]) * n_dot_l
-// ------------------------------------------------------------------------------------
-fn calculate_brdf_rt(
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
-    light_dir: vec3<f32>,
-    albedo: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    reflectance: f32,
-    clear_coat: f32,
-    clear_coat_roughness: f32,
-) -> vec3<f32> {
-    // Halfway vector and dot products
-    let n_dot_v_raw = dot(normal, view_dir);
-    let n_dot_l_raw = dot(normal, light_dir);
-    if n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0 {
-        return vec3<f32>(0.0);
+// Includes the projected cosine. Thin transmission uses back lighting, not refraction.
+fn evaluate_surface(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
+    if s.nv <= 0.0 { return vec3<f32>(0.0); }
+    let nl = dot(normal, light);
+    if nl <= 0.0 {
+        return s.diffuse * (1.0 - s.reflected) * s.layers.transmission * (-nl / PI);
     }
-
-    let halfway = safe_normalize(light_dir + view_dir);
-    let n_dot_v = max(dot(normal, view_dir), 0.0001);
-    let n_dot_l = max(dot(normal, light_dir), 0.0001);
-    let n_dot_h = max(dot(normal, halfway), 0.0001);
-    let v_dot_h = max(dot(view_dir, halfway), 0.0001);
-    let l_dot_h = max(dot(light_dir, halfway), 0.0001);
-
-    // Base layer Fresnel term
-    let dielectric_f0 = 0.16 * reflectance * reflectance;
-    let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
-    let f = f_schlick_vec3(f0, 1.0, v_dot_h);
-
-    // Microfacet terms (GGX)
-    let alpha = alpha_from_roughness(roughness);
-    let d = d_ggx(n_dot_h, alpha);
-    let v = v_smith_ggx_height_correlated_fast(n_dot_v, n_dot_l, alpha);
-    let specular_brdf = (d * v) * f;
-
-    // Diffuse (energy conserving)
-    let kd = (1.0 - metallic) * (vec3<f32>(1.0) - f);
-    let diffuse_brdf = kd * albedo * (1.0 / PI);
-
-    // Optional clear coat lobe
-    let cc_r_clamped = clamp(clear_coat_roughness, 0.089, 1.0);
-    let dc = d_ggx(n_dot_h, cc_r_clamped * cc_r_clamped);
-    let vc = v_kelemen(l_dot_h);
-    let fc = f_schlick_scalar(0.04, 1.0, v_dot_h);
-    let clear_coat_brdf = dc * vc * fc * clear_coat;
-    let clear_coat_energy_loss = fc * clear_coat;
-
-    // Layered combination: base scaled by energy loss + clear coat lobe
-    let base = (diffuse_brdf + specular_brdf) * (1.0 - clear_coat_energy_loss);
-    let layered = base + clear_coat_brdf;
-
-    return layered * n_dot_l;
+    let h = safe_normalize(light + view);
+    let nh = saturate(dot(normal, h));
+    let lh = saturate(dot(light, h));
+    let f = f_schlick_vec3(s.f0, 1.0, lh);
+    var dv: f32;
+    if s.layers.anisotropy > 0.0 {
+        dv = anisotropic_dv(s, normal, view, light, h, nl);
+    } else {
+        let a2 = s.alpha * s.alpha;
+        let smith_light = sqrt(nl * nl * (1.0 - a2) + a2);
+        dv = d_ggx(nh, s.alpha) * 0.5 / (nl * s.smith_view + s.nv * smith_light);
+    }
+    let diffuse = s.diffuse * (1.0 - s.layers.transmission) * (1.0 - f) * fd_burley(s.nv, nl, lh, s.roughness);
+    var result = diffuse + dv * f * s.compensation;
+    if s.layers.sheen > 0.0 {
+        let inv_r = 1.0 / max(s.roughness, 0.1);
+        let charlie = (2.0 + inv_r) * pow(max(1.0 - nh * nh, 0.0), 0.5 * inv_r) / (2.0 * PI);
+        let visibility = 0.25 / (nl + s.nv - nl * s.nv);
+        result = result * (1.0 - 0.25 * s.layers.sheen) + s.diffuse * s.layers.sheen * charlie * visibility;
+    }
+    if s.layers.coat > 0.0 {
+        let fc = s.layers.coat * f_schlick_scalar(0.04, 1.0, lh);
+        let coat = d_ggx(nh, s.layers.coat_alpha) * v_smith_ggx_height_correlated(s.nv, nl, s.layers.coat_alpha);
+        result = result * (1.0 - fc) + fc * coat;
+    }
+    return result * nl;
 }
 
-// ------------------------------------------------------------------------------------
-// BRDF Signal - Ray Tracing Step Variant
-// - Returns (diffuse + specular [+ clear coat]) * n_dot_l
-// - Used for calculating the BRDF lighting-only term for the radiance output 
-// ------------------------------------------------------------------------------------
-fn calculate_brdf_lighting_rt(
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
-    light_dir: vec3<f32>,
-    roughness: f32,
-    metallic: f32,
-    reflectance: f32,
-    clear_coat: f32,
-    clear_coat_roughness: f32,
-) -> vec3<f32> {
-    let n_dot_v_raw = dot(normal, view_dir);
-    let n_dot_l_raw = dot(normal, light_dir);
-    if n_dot_v_raw <= 0.0 || n_dot_l_raw <= 0.0 {
-        return vec3<f32>(0.0);
+// Sample the reflected GGX and cosine lobes, reserving part of the cosine proposal for back lighting.
+fn sample_surface(s: PbrSurface, n: vec3<f32>, view: vec3<f32>, xi: vec3<f32>) -> vec4<f32> {
+    let spec_prob = clamp(luminance(s.reflected) + 0.04 * s.layers.coat, 0.02, 0.98);
+    let back_prob = (1.0 - spec_prob) * s.layers.transmission;
+    var direction: vec3<f32>;
+    if xi.z < spec_prob {
+        let h = sample_ggx(n, s.roughness, xi.x, xi.y);
+        direction = reflect(-view, h);
+        if dot(direction, n) <= 0.0 {
+            return vec4<f32>(n, 0.0);
+        }
+    } else {
+        direction = sample_uniform_hemisphere(n, xi.x, xi.y);
+        if xi.z < spec_prob + back_prob {
+            return vec4<f32>(-direction, back_prob * cosine_hemisphere_pdf(n, direction));
+        }
     }
-
-    let halfway = safe_normalize(light_dir + view_dir);
-    let n_dot_v = max(dot(normal, view_dir), 0.0001);
-    let n_dot_l = max(dot(normal, light_dir), 0.0001);
-    let n_dot_h = max(dot(normal, halfway), 0.0001);
-    let v_dot_h = max(dot(view_dir, halfway), 0.0001);
-    let l_dot_h = max(dot(light_dir, halfway), 0.0001);
-
-    let dielectric_f0 = 0.16 * reflectance * reflectance;
-    let f0 = mix(vec3<f32>(dielectric_f0), vec3<f32>(1.0), metallic);
-
-    let f = f_schlick_vec3(f0, 1.0, v_dot_h);
-    let alpha = alpha_from_roughness(roughness);
-    let d = d_ggx(n_dot_h, alpha);
-    let v = v_smith_ggx_height_correlated_fast(n_dot_v, n_dot_l, alpha);
-
-    let specular_brdf = (d * v) * f;
-    let kd = (1.0 - metallic) * (vec3<f32>(1.0) - f);
-    let diffuse_brdf = kd * vec3<f32>(1.0) * (1.0 / PI);
-    let clear_coat_r_clamped = clamp(clear_coat_roughness, 0.089, 1.0);
-    let dc = d_ggx(n_dot_h, clear_coat_r_clamped * clear_coat_r_clamped);
-    let vc = v_kelemen(l_dot_h);
-    let fc = f_schlick_scalar(0.04, 1.0, v_dot_h);
-    let clear_coat_brdf = dc * vc * fc * clear_coat;
-    let clear_coat_energy_loss = fc * clear_coat;
-    let base = (diffuse_brdf + specular_brdf) * (1.0 - clear_coat_energy_loss);
-    let layered = base + clear_coat_brdf;
-
-    return layered * n_dot_l;
+    let pdf = spec_prob * ggx_pdf(n, view, direction, s.roughness) + (1.0 - spec_prob - back_prob) * cosine_hemisphere_pdf(n, direction);
+    return vec4<f32>(direction, pdf);
 }

@@ -27,7 +27,13 @@ const FXAA_EDGE_THRESHOLD = 0.125;
 const FXAA_REDUCE_MIN = 0.0078125;
 const FXAA_REDUCE_MUL = 0.125;
 const FXAA_SPAN_MAX = 8.0;
-const SHARPEN_STRENGTH = 0.03;
+
+struct SpatialResolve {
+    color: vec3<f32>,
+    lower: vec3<f32>,
+    upper: vec3<f32>,
+    limit: f32,
+};
 
 fn clip_aabb(aabb_min: vec3<f32>, aabb_max: vec3<f32>, q: vec4<f32>) -> vec4<f32> {
     let center = 0.5 * (aabb_max + aabb_min);
@@ -113,7 +119,18 @@ fn taa_sample_pair(uv: vec2<f32>, delta: vec2<f32>, feedback: f32) -> vec3<f32> 
     return mix(previous.rgb, current, feedback);
 }
 
-fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: vec2<f32>, feedback: f32) -> vec3<f32> {
+// A thin highlight has support along at least one axis. A lone HDR spike
+// can bleed into adjacent bilinear taps but not both ends of an axis.
+fn highlight_limit(cardinal: vec4<f32>, diagonal: vec4<f32>) -> f32 {
+    let across = max(min(cardinal.xy, cardinal.zw), min(diagonal.xy, diagonal.zw));
+    return 1.75 * max(across.x, across.y) + 0.08;
+}
+
+fn limit_highlight(rgb: vec3<f32>, limit: f32) -> vec3<f32> {
+    return rgb * min(1.0, limit / max(luminance(rgb), FLT_EPSILON));
+}
+
+fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: vec2<f32>, feedback: f32) -> SpatialResolve {
     let inv_resolution = 1.0 / vec2<f32>(f32(resolution.x), f32(resolution.y));
 
     let rgb_nw = taa_sample_pair(uv + vec2<f32>(-1.0, -1.0) * inv_resolution, delta, feedback);
@@ -121,20 +138,31 @@ fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: v
     let rgb_sw = taa_sample_pair(uv + vec2<f32>(-1.0, 1.0) * inv_resolution, delta, feedback);
     let rgb_se = taa_sample_pair(uv + vec2<f32>(1.0, 1.0) * inv_resolution, delta, feedback);
 
-    let luma_m = luminance(rgb_m);
-    let luma_nw = luminance(rgb_nw);
-    let luma_ne = luminance(rgb_ne);
-    let luma_sw = luminance(rgb_sw);
-    let luma_se = luminance(rgb_se);
+    let rgb_n = taa_sample_pair(uv - vec2<f32>(0.0, inv_resolution.y), delta, feedback);
+    let rgb_s = taa_sample_pair(uv + vec2<f32>(0.0, inv_resolution.y), delta, feedback);
+    let rgb_w = taa_sample_pair(uv - vec2<f32>(inv_resolution.x, 0.0), delta, feedback);
+    let rgb_e = taa_sample_pair(uv + vec2<f32>(inv_resolution.x, 0.0), delta, feedback);
 
-    let luma_min = min(luma_m, min(min(luma_nw, luma_ne), min(luma_sw, luma_se)));
-    let luma_max = max(luma_m, max(max(luma_nw, luma_ne), max(luma_sw, luma_se)));
+    let cardinal = vec4<f32>(luminance(rgb_n), luminance(rgb_w), luminance(rgb_s), luminance(rgb_e));
+    let diagonal = vec4<f32>(luminance(rgb_nw), luminance(rgb_ne), luminance(rgb_se), luminance(rgb_sw));
+    let limit = highlight_limit(cardinal, diagonal);
+    let center = limit_highlight(rgb_m, limit);
+    let lower = min(center, min(min(min(rgb_n, rgb_s), min(rgb_w, rgb_e)), min(min(rgb_nw, rgb_ne), min(rgb_sw, rgb_se))));
+    let upper = max(center, max(max(max(rgb_n, rgb_s), max(rgb_w, rgb_e)), max(max(rgb_nw, rgb_ne), max(rgb_sw, rgb_se))));
+    let luma_m = luminance(center);
+    let low = min(cardinal, diagonal);
+    let high = max(cardinal, diagonal);
+    let luma_min = min(luma_m, min(min(low.x, low.y), min(low.z, low.w)));
+    let luma_max = max(luma_m, max(max(high.x, high.y), max(high.z, high.w)));
     let luma_range = luma_max - luma_min;
-
     if luma_range < max(FXAA_EDGE_THRESHOLD_MIN, luma_max * FXAA_EDGE_THRESHOLD) {
-        return rgb_m;
+        return SpatialResolve(center, lower, upper, limit);
     }
 
+    let luma_nw = min(diagonal.x, limit);
+    let luma_ne = min(diagonal.y, limit);
+    let luma_se = min(diagonal.z, limit);
+    let luma_sw = min(diagonal.w, limit);
     var dir = vec2<f32>(
         -((luma_nw + luma_ne) - (luma_sw + luma_se)),
         ((luma_nw + luma_sw) - (luma_ne + luma_se))
@@ -154,15 +182,11 @@ fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: v
     let rgb_b = 0.5 * rgb_a + 0.25 * (taa_sample_pair(uv + dir * -0.5, delta, feedback) + taa_sample_pair(uv + dir * 0.5, delta, feedback));
     let luma_b = luminance(rgb_b);
 
-    return select(rgb_b, rgb_a, luma_b < luma_min || luma_b > luma_max);
-}
-
-fn sharpen_resolve(color: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>) -> vec3<f32> {
-    let inv_resolution = 1.0 / vec2<f32>(f32(resolution.x), f32(resolution.y));
-    let center = sample_current_rgb(uv);
-    let blur = center * 4.0 + sample_current_rgb(uv + vec2<f32>(1.0, 0.0) * inv_resolution) + sample_current_rgb(uv + vec2<f32>(-1.0, 0.0) * inv_resolution) + sample_current_rgb(uv + vec2<f32>(0.0, 1.0) * inv_resolution) + sample_current_rgb(uv + vec2<f32>(0.0, -1.0) * inv_resolution);
-    let detail = center - blur * 0.125;
-    return max(vec3<f32>(0.0), color + detail * SHARPEN_STRENGTH);
+    let directional = select(rgb_b, rgb_a, luma_b < luma_min || luma_b > min(limit, luma_max));
+    let axial_mean = 0.25 * (rgb_n + rgb_s + rgb_w + rgb_e);
+    let subpixel = smoothstep(0.15, 0.75, abs(luminance(axial_mean) - luma_m) / luma_range);
+    let filtered = mix(limit_highlight(directional, limit), limit_highlight(axial_mean, limit), 0.4 * subpixel);
+    return SpatialResolve(filtered, lower, upper, limit);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -190,27 +214,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + previous_jitter_uv, 0.0);
         let center = mix(previous.rgb, current_raw.rgb, base_feedback);
         let filtered = fxaa_resolve(center, current_sample_uv, resolution, previous_jitter_uv - current_jitter_uv, base_feedback);
-        let peak = max(center, filtered);
-        let pair = mix(filtered, center, smoothstep(1.0, 3.0, max(peak.x, max(peak.y, peak.z))));
-        textureStore(output_tex, coord, vec4<f32>(pair, current_raw.a));
+        textureStore(output_tex, coord, vec4<f32>(filtered.color, current_raw.a));
         return;
     }
     let spatial = fxaa_resolve(current_raw.rgb, current_sample_uv, resolution, vec2<f32>(0.0), 1.0);
-    let peak = max(max(spatial, current_raw.rgb), vec3<f32>(0.0));
-    let hdr_edge = smoothstep(1.0, 3.0, max(peak.x, max(peak.y, peak.z)));
-    let current = vec4<f32>(mix(spatial, current_raw.rgb, hdr_edge), current_raw.a);
-
-    var neighborhood_min = current.rgb;
-    var neighborhood_max = current.rgb;
-
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let tap_uv = current_sample_uv + vec2<f32>(f32(x), f32(y)) / vec2<f32>(f32(resolution.x), f32(resolution.y));
-            let tap = sample_current(tap_uv).rgb;
-            neighborhood_min = min(neighborhood_min, tap);
-            neighborhood_max = max(neighborhood_max, tap);
-        }
-    }
+    let current = spatial.color;
 
     let prev_in_bounds = all(prev_gbuffer_uv >= vec2<f32>(0.0)) && all(prev_gbuffer_uv <= vec2<f32>(1.0));
 
@@ -228,15 +236,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let history_available = params.feedback_history_valid.y > 0.5 && prev_in_bounds && position_valid && dot(normal, prev_normal) >= 0.94;
 
     let history = textureSampleLevel(history_color_tex, clamped_sampler, prev_gbuffer_uv, 0.0);
-    let extent = neighborhood_max - neighborhood_min;
+    let extent = spatial.upper - spatial.lower;
     let margin = max(extent * AABB_EXPAND_FACTOR, vec3<f32>(AABB_EXPAND_MIN));
     let clipped_history = clip_aabb(
-        neighborhood_min - margin,
-        neighborhood_max + margin,
+        spatial.lower - margin,
+        spatial.upper + margin,
         history
     );
 
-    let lum_current = luminance(current.rgb);
+    let lum_current = luminance(current);
     let lum_history = luminance(clipped_history.rgb);
     let lum_delta = abs(lum_current - lum_history) / max(max(lum_current, lum_history), 0.00001);
     let velocity_alpha = clamp(2.0 * length(velocity) * VELOCITY_REJECT_SCALE, 0.0, 1.0);
@@ -244,9 +252,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let luminance_alpha = mix(0.5, 1.0, reactive) * smoothstep(0.25, 0.8, lum_delta);
     let feedback = clamp(max(base_feedback, max(velocity_alpha, luminance_alpha)), 0.5, 1.0);
 
-    let resolved = mix(clipped_history.rgb, current.rgb, feedback);
-    let temporal_color = select(current.rgb, resolved, history_available);
-    let output_color = mix(sharpen_resolve(temporal_color, current_sample_uv, resolution), temporal_color, hdr_edge);
+    let resolved = mix(clipped_history.rgb, current, feedback);
+    let temporal_color = select(current, resolved, history_available);
+    let output_color = limit_highlight(temporal_color, spatial.limit);
 
     textureStore(output_tex, coord, vec4<f32>(output_color, current_raw.a));
 }

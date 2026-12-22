@@ -804,6 +804,11 @@ const standard_texture_pool_keys = [
   "emission",
 ];
 
+function layer_code(value, max_code) {
+  if (!Number.isFinite(value)) throw new RangeError("Material layer value must be finite");
+  return Math.round(Math.min(1, Math.max(0, value)) * max_code);
+}
+
 export class StandardMaterial {
   material_id = null;
   material_allocation_index = null;
@@ -959,8 +964,8 @@ export class StandardMaterial {
         0.0, 0.0, 1.0, 1.0,
         // emission_roughness_metallic_tiling: vec4
         0.0, 0.7, 0.3, 1.0,
-        // ao_height_specular: vec4 (ao, height, specular, padding)
-        1.0, 0.0, 0.1, 0.0,
+        // ao_height_specular: vec4 (ao, height, specular, layer bits)
+        1.0, 0.0, 0.5, 0.0,
         // texture flags 1: vec4 (albedo, normal, roughness, metallic)
         0, 0, 0, 0,
         // texture flags 2: vec4 (ao, height, specular, emission)
@@ -1004,7 +1009,7 @@ export class StandardMaterial {
         params.roughness_channel ?? TextureChannel.R
       );
     } else {
-      standard_material.set_roughness(params.roughness || 0.7);
+      standard_material.set_roughness(params.roughness ?? 0.7);
     }
 
     if (params.metallic_texture) {
@@ -1013,7 +1018,7 @@ export class StandardMaterial {
         params.metallic_channel ?? TextureChannel.R
       );
     } else {
-      standard_material.set_metallic(params.metallic || 0.3);
+      standard_material.set_metallic(params.metallic ?? 0.3);
     }
 
     if (params.emission_texture) {
@@ -1028,7 +1033,7 @@ export class StandardMaterial {
     if (params.ao_texture) {
       standard_material.sample_ao(params.ao_texture, params.ao_channel ?? TextureChannel.R);
     } else {
-      standard_material.set_ao(params.ao || 1.0);
+      standard_material.set_ao(params.ao ?? 1.0);
     }
 
     if (params.height_texture) {
@@ -1040,13 +1045,16 @@ export class StandardMaterial {
       standard_material.set_height(params.height || 0.0);
     }
 
+    standard_material.set_layers(params);
     if (params.specular_texture) {
       standard_material.sample_specular(
         params.specular_texture,
         params.specular_channel ?? TextureChannel.R
       );
+    } else if (params.ior != null) {
+      standard_material.set_ior(params.ior);
     } else {
-      standard_material.set_specular(params.specular || 0.1);
+      standard_material.set_specular(params.specular ?? 0.5);
     }
 
     return standard_material;
@@ -1375,6 +1383,33 @@ export class StandardMaterial {
     const offset = this.material_allocation_index * MATERIAL_PARAMS_SIZE;
     params_buffer[offset + texture_handles_offset + 5] = texture.bindless_handle;
     params_buffer[offset + texture_flags2_offset + 1] |= 1;
+    this.mark_params_dirty();
+  }
+
+  set_ior(ior) {
+    if (!Number.isFinite(ior) || ior < 1) throw new RangeError("IOR must be finite and >= 1");
+    this.set_specular((ior - 1) / (0.4 * (ior + 1)));
+  }
+
+  // Matches decode_layers in lighting_common.wgsl. Zero is the ordinary metallic-roughness path.
+  set_layers({
+    clear_coat = 0,
+    clear_coat_roughness = 0.15,
+    anisotropy = 0,
+    sheen = 0,
+    transmission = 0,
+    film_nm = 0,
+  }) {
+    const coat = layer_code(clear_coat, 7);
+    const bits =
+      coat |
+      (coat ? layer_code(clear_coat_roughness, 7) << 3 : 0) |
+      (layer_code(anisotropy, 3) << 6) |
+      (layer_code(sheen, 3) << 8) |
+      (layer_code(transmission, 3) << 10) |
+      (layer_code(film_nm / 600, 3) << 12);
+    const offset = this.material_allocation_index * MATERIAL_PARAMS_SIZE;
+    MaterialAllocationTable.params_data[offset + float_params_offset + 15] = bits;
     this.mark_params_dirty();
   }
 

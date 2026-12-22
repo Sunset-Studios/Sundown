@@ -104,7 +104,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         
         // Sky directly visible - no demodulation needed since primary_albedo is (1,1,1) for sky hits
         let sky_contrib = safe_clamp_vec3_max(sky_radiance, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance       += vec4<f32>(sky_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance           += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -124,11 +124,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit_pos = path_state[pixel_index].origin_tmin.xyz;
     let n = path_state[pixel_index].normal_section_index.xyz;
 
-    let clear_coat = 0.0;
-    let clear_coat_roughness = 0.0;
-    let clamped_roughness = clamp(roughness, 0.001, 1.0);
     let v_dir = -normalize(path_state[pixel_index].direction_tmax.xyz);
-    let n_dot_v = max(dot(v_dir, n), 0.0001);
     
     // ─────────────────────────────────────────────────────────────────────────
     // Emissive Contribution (camera direct hit) - Demodulated
@@ -140,7 +136,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Demodulate: divide by primary albedo since output will multiply it back
         let demod_emissive = demodulate(emissive_radiance, primary_albedo);
         let emissive_contrib = safe_clamp_vec3(demod_emissive * path_state[pixel_index].path_weight.xyz);
-        path_state[pixel_index].accumulated_radiance       += vec4<f32>(emissive_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance           += vec4<f32>(emissive_contrib, 0.0);
     }
     
     // ─────────────────────────────────────────────────────────────────────────
@@ -152,16 +148,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     // BRDF Setup
     // ─────────────────────────────────────────────────────────────────────────
-    let dielectric_f0 = 0.16 * reflectance * reflectance;
-    let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
+    let layers = layer_bits(path_state[pixel_index].normal_section_index.w);
+    let surface = prepare_surface(albedo, vec4<f32>(reflectance, roughness, metallic, 1.0), dot(v_dir, n), layers);
 
-    let f = f_schlick_vec3(f0, 1.0, n_dot_v);
-    let fresnel_luminance = luminance(f);
-
-    // Probability of sampling specular vs diffuse
-    let use_ggx = (roughness < 0.3) || (metallic > 0.5);
-    let specular_prob_if_ggx = clamp(fresnel_luminance, 0.001, 0.99);
-    let specular_prob = select(0.0, specular_prob_if_ggx, use_ggx);
 
     // ─────────────────────────────────────────────────────────────────────────
     // Direct Lighting via NEE (sample one light) - Demodulated
@@ -175,10 +164,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let light_dir = get_light_dir(light, hit_pos);
         let attenuation = get_light_attenuation(light, hit_pos);
 
-        let brdf = calculate_brdf_rt(
-            n, v_dir, light_dir, albedo, roughness, metallic,
-            reflectance, clear_coat, clear_coat_roughness
-        );
+        let brdf = evaluate_surface(surface, n, v_dir, light_dir);
 
         let raw_light_contrib = brdf * light.color.rgb * light.intensity * attenuation * path_state[pixel_index].path_weight.xyz * f32(num_lights);
         // Demodulate: divide by primary albedo since output will multiply it back
@@ -186,7 +172,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let light_contrib = safe_clamp_vec3_max(demod_light_contrib, MAX_NEE_LUMINANCE);
 
         let light_distance = select(1e30, length(light.position.xyz - hit_pos), light.light_type != 0.0);
-        path_state[pixel_index].shadow_origin = vec4<f32>(hit_pos + n * 0.001, 0.0001);
+        path_state[pixel_index].shadow_origin = vec4<f32>(hit_pos + n * sign(dot(n, light_dir)) * 0.001, 0.0001);
         path_state[pixel_index].shadow_direction = vec4<f32>(light_dir, light_distance * 0.999);
         path_state[pixel_index].shadow_radiance = vec4<f32>(light_contrib, 1.0);
     }
@@ -201,33 +187,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     rng = random_seed(rng);
     let r3 = rand_float(rng);
 
-    var next_dir: vec3<f32>;
-    var pdf: f32;
+    let proposal = sample_surface(surface, n, v_dir, vec3<f32>(r1, r2, r3));
+    let next_dir = proposal.xyz;
+    let response = evaluate_surface(surface, n, v_dir, next_dir);
+    let brdf_value = select(vec3<f32>(0.0), response, proposal.w > 0.0);
+    let safe_pdf = max(proposal.w, 1e-12);
 
-    if r3 < specular_prob {
-        // GGX specular sampling
-        let h = sample_ggx(n, clamped_roughness, r1, r2);
-        next_dir = normalize(reflect(-v_dir, h));
-    } else {
-        // Cosine-weighted diffuse sampling
-        next_dir = sample_uniform_hemisphere(n, r1, r2);
-    }
-
-    pdf = brdf_pdf(n, v_dir, next_dir, roughness, specular_prob);
-    
-    // Evaluate BRDF
-    let brdf_value = calculate_brdf_rt(
-        n, v_dir, next_dir, albedo, roughness, metallic,
-        reflectance, clear_coat, clear_coat_roughness
-    );
-    
-    // ─────────────────────────────────────────────────────────────────────────
-    // Update Path Throughput and Spawn Next Ray - Demodulated
-    // ─────────────────────────────────────────────────────────────────────────
-    let safe_pdf = max(pdf, 0.0001);
-    
     // Monte Carlo estimator: (BRDF * cos(theta)) / PDF
-    // Note: calculate_brdf_rt already includes the cosine term
+    // Note: evaluate_surface already includes the cosine term
     // Demodulate: divide BRDF by primary albedo so path_weight doesn't include it
     // This ensures all subsequent bounce contributions are also demodulated
     let demod_brdf = demodulate(brdf_value, primary_albedo);
@@ -235,7 +202,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let new_path_weight = path_state[pixel_index].path_weight.xyz * throughput_update;
 
     path_state[pixel_index].path_weight = vec4<f32>(new_path_weight, 0.0);
-    path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * 0.001, 0.0001);
+    path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * sign(dot(n, next_dir)) * 0.001, 0.0001);
     path_state[pixel_index].direction_tmax = vec4<f32>(next_dir, 1e30);
     path_state[pixel_index].state_u32.x = 1u; // Move to bounce 1
     path_state[pixel_index].state_u32.y = 1u; // Still alive

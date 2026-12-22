@@ -1,4 +1,5 @@
 #include "common.wgsl"
+#include "lighting_common.wgsl"
 #include "reflections/ssr_common.wgsl"
 
 @group(1) @binding(0) var raycast_hit_texture: texture_2d<f32>;
@@ -10,16 +11,6 @@
 @group(1) @binding(6) var gbuffer_albedo: texture_2d<f32>;
 @group(1) @binding(7) var out_resolve: texture_storage_2d<rgba16float, write>;
 
-// Analytic split-sum GGX fit for the receiver, independent of which path supplied radiance.
-fn ssr_brdf(smra: vec4<f32>, albedo: vec3<f32>, n_dot_v: f32) -> vec3<f32> {
-    let f0 = mix(vec3<f32>(0.16 * smra.r * smra.r), albedo, smra.b);
-    let fit = smra.g * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let grazing = min(fit.x * fit.x, exp2(-9.28 * n_dot_v)) * fit.x + fit.y;
-    let scale_bias = vec2<f32>(-1.04, 1.04) * grazing + fit.zw;
-    let directional = 1.0 - smoothstep(0.5, 0.7, smra.g);
-    return saturate(f0 * scale_bias.x + scale_bias.y) * directional;
-}
-
 // Average bounded travel fractions so sky rays cannot dominate nearby hits.
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -30,7 +21,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2<i32>(gid.xy);
     let smra = textureLoad(gbuffer_smra, coord, 0);
     let roughness = clamp(smra.g, 0.0, 1.0);
-    let normal = textureLoad(gbuffer_normal, coord, 0).xyz;
+    let normal_data = textureLoad(gbuffer_normal, coord, 0);
+    let normal = normal_data.xyz;
     let strength = ssr_strength(smra, normal);
     if strength == 0.0 {
         textureStore(out_resolve, coord, vec4<f32>(0.0));
@@ -63,7 +55,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let receiver = ssr_receiver(vec2<u32>(tap), trace_size, resolution);
         let tap_normal = textureLoad(gbuffer_normal, receiver, 0).xyz;
         let tap_depth = textureLoad(depth_texture, receiver, 0).r;
-        let agreement = smoothstep(0.7, 0.96, dot(normal, tap_normal));
+        let agreement = smoothstep(mix(0.92, 0.7, spread), 0.96, dot(normal, tap_normal));
         let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
         let travel = abs(hit.a);
         let ratio = travel / (eye_distance + travel);
@@ -98,6 +90,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let albedo = textureLoad(gbuffer_albedo, coord, 0).rgb;
-    let brdf = ssr_brdf(smra, albedo, saturate(dot(normal, view_dir)));
+    let surface = prepare_surface(albedo, smra, dot(normal, view_dir), layer_bits(normal_data.w));
+    let coat = surface.layers.coat * f_schlick_scalar(0.04, 1.0, surface.nv);
+    let brdf = mix(surface.reflected, vec3<f32>(1.0), coat) * (1.0 - smoothstep(0.5, 0.7, roughness));
     textureStore(out_resolve, coord, vec4<f32>(resolved / total * brdf, ssr_pack_support(strength, hit_ratio / total)));
 }

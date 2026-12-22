@@ -67,7 +67,7 @@ export class ShadowTestScene extends Scene {
     const point_light_fragment_view = EntityManager.get_fragment(point_light_entity, LightFragment);
     point_light_fragment_view.type = LightType.POINT;
     point_light_fragment_view.color = [1, 1, 0];
-    point_light_fragment_view.intensity = 5.0;
+    point_light_fragment_view.intensity = 320.0;
     point_light_fragment_view.position = [0, 20, 0];
     point_light_fragment_view.radius = 20.0;
     point_light_fragment_view.active = true;
@@ -341,7 +341,7 @@ export class ShadowTestScene extends Scene {
 
       p_view.position = [x, y, z];
       p_view.radius = 100.0;
-      p_view.intensity = 15.0 + Math.sin(i * 0.3) * 1.0; // Vary intensity slightly
+      p_view.intensity = (15.0 + Math.sin(i * 0.3)) * 1600.0; // Vary intensity slightly
       p_view.color = point_light_colours[i % point_light_colours.length];
     }
     // ------------------------------------------------------------------------

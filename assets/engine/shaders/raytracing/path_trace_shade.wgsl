@@ -106,7 +106,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     if path_state[pixel_index].state_u32.z == 1u {
         let shadow_contrib = safe_clamp_vec3_max(path_state[pixel_index].shadow_radiance.rgb, MAX_NEE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance               += vec4<f32>(shadow_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance                   += vec4<f32>(shadow_contrib, 0.0);
         path_state[pixel_index].shadow_radiance = vec4<f32>(0.0);
         path_state[pixel_index].state_u32.z = 0u;
     }
@@ -131,7 +131,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         
         // Add sky contribution weighted by path throughput
         let sky_contrib = safe_clamp_vec3_max(sky_radiance * path_state[pixel_index].path_weight.xyz, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance               += vec4<f32>(sky_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance                   += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -229,11 +229,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             n = normalize(tbn * nm);
         }
 
-        let clear_coat = 0.0;
-        let clear_coat_roughness = 0.0;
-        let clamped_roughness = clamp(roughness, 0.001, 1.0);
         let v_dir = -normalize(path_state[pixel_index].direction_tmax.xyz);
-        let n_dot_v = max(dot(v_dir, n), 0.0001);
         
         // Check if this is bounce 0 (first hit in non-gbuffer mode) for demodulation
         let is_bounce_0 = current_bounce == 0u;
@@ -256,7 +252,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 emissive_contribution = demodulate(emissive_contribution, primary_albedo);
             }
 
-            path_state[pixel_index].accumulated_radiance               += vec4<f32>(
+            path_state[pixel_index].accumulated_radiance                   += vec4<f32>(
                 safe_clamp_vec3(emissive_contribution),
                 0.0
             );
@@ -271,17 +267,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // =====================================================================
         // BRDF Setup
         // =====================================================================
-        let dielectric_f0 = 0.16 * reflectance * reflectance;
-        let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
-        
-        // Fresnel at normal incidence for sampling probability
-        let f = f_schlick_vec3(f0, 1.0, n_dot_v);
-        let fresnel_luminance = luminance(f);
-        
-        // Probability of sampling specular vs diffuse
-        let use_ggx = (roughness < 0.3) || (metallic > 0.5);
-        let specular_prob_if_ggx = clamp(fresnel_luminance, 0.001, 0.99);
-        let specular_prob = select(0.0, specular_prob_if_ggx, use_ggx);
+        let layers = u32(material.ao_height_specular.w);
+        let surface = prepare_surface(albedo, vec4<f32>(reflectance, roughness, metallic, 1.0), dot(v_dir, n), layers);
+
 
         // =====================================================================
         // Direct Lighting via Next Event Estimation (NEE) - Demodulated at bounce 0
@@ -297,10 +285,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let attenuation = get_light_attenuation(light, hit_pos);
             
             // Evaluate BRDF for this light direction
-            let brdf = calculate_brdf_rt(
-                n, v_dir, light_dir, albedo, roughness, metallic,
-                reflectance, clear_coat, clear_coat_roughness
-            );
+            let brdf = evaluate_surface(surface, n, v_dir, light_dir);
             
             // Light contribution (multiply by num_lights for unbiased estimator)
             var raw_light_contrib = brdf * light.color.rgb * light.intensity * attenuation * path_state[pixel_index].path_weight.xyz * f32(num_lights);
@@ -313,7 +298,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             
             // Setup shadow ray for visibility test
             let light_distance = select(1e30, length(light.position.xyz - hit_pos), light.light_type != 0.0);
-            path_state[pixel_index].shadow_origin = vec4<f32>(hit_pos + n * 0.001, 0.0001);
+            path_state[pixel_index].shadow_origin = vec4<f32>(hit_pos + n * sign(dot(n, light_dir)) * 0.001, 0.0001);
             path_state[pixel_index].shadow_direction = vec4<f32>(light_dir, light_distance * 0.999);
             path_state[pixel_index].shadow_radiance = vec4<f32>(light_contrib, 1.0);
         }
@@ -328,39 +313,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         rng = random_seed(rng);
         let r3 = rand_float(rng);
 
-        var next_dir: vec3<f32>;
-        var pdf: f32;
-        var brdf_value: vec3<f32>;
+        let proposal = sample_surface(surface, n, v_dir, vec3<f32>(r1, r2, r3));
+        let next_dir = proposal.xyz;
+        let response = evaluate_surface(surface, n, v_dir, next_dir);
+        let brdf_value = select(vec3<f32>(0.0), response, proposal.w > 0.0);
+        let safe_pdf = max(proposal.w, 1e-12);
 
-        let is_specular_lobe = r3 < specular_prob;
-        if is_specular_lobe {
-            // ─────────────────────────────────────────────────────────────────
-            // GGX Specular Sampling
-            // ─────────────────────────────────────────────────────────────────
-            let h = sample_ggx(n, clamped_roughness, r1, r2);
-            next_dir = normalize(reflect(-v_dir, h));
-        } else {
-            // ─────────────────────────────────────────────────────────────────
-            // Cosine-Weighted Diffuse Sampling
-            // ─────────────────────────────────────────────────────────────────
-            next_dir = sample_uniform_hemisphere(n, r1, r2);
-        }
-
-        pdf = brdf_pdf(n, v_dir, next_dir, roughness, specular_prob);
-
-        // Evaluate full BRDF for sampled direction
-        brdf_value = calculate_brdf_rt(
-            n, v_dir, next_dir, albedo, roughness, metallic,
-            reflectance, clear_coat, clear_coat_roughness
-        );
-        
-        // =====================================================================
-        // Update Path Throughput and Spawn Next Ray - Demodulated at bounce 0
-        // =====================================================================
-        let safe_pdf = max(pdf, 0.0001);
-        
         // Monte Carlo estimator: (BRDF * cos(theta)) / PDF
-        // Note: calculate_brdf_rt already includes the cosine term
+        // Note: evaluate_surface already includes the cosine term
         // At bounce 0: demodulate BRDF by primary_albedo so path_weight doesn't include it
         // This ensures all subsequent bounce contributions are also demodulated
         var throughput_brdf = brdf_value;
@@ -377,7 +337,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             path_state[pixel_index].state_u32.y = 0u;
         } else {
             // Spawn next ray
-            path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * 0.001, 0.0001);
+            path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * sign(dot(n, next_dir)) * 0.001, 0.0001);
             path_state[pixel_index].direction_tmax = vec4<f32>(next_dir, 1e30);
             path_state[pixel_index].state_u32.x = path_state[pixel_index].state_u32.x + 1u;
             path_state[pixel_index].state_u32.w = 0xffffffffu; // Mark as needing intersection test

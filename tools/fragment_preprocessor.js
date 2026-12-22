@@ -40,10 +40,14 @@ async function writeFormattedFile(filePath, content) {
   }
 }
 
+const skipped_dirs = new Set([".git", "node_modules", "dist", "out"]);
+
 function search_fragment_files_in_directory(dir, fragment_files) {
   try {
     const files = fs.readdirSync(dir);
     for (const file of files) {
+      if (skipped_dirs.has(file)) continue;
+
       const full_path = path.join(dir, file);
       try {
         const stats = fs.statSync(full_path);

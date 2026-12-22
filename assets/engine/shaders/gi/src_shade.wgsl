@@ -143,8 +143,8 @@ fn src_stabilize(
         }
         let history = textureLoad(history_texture, coord, 0);
         let w = select(0.0, tap_weight, history.w > 0.0);
-        trend                           += src_history_trend(history.w) * w;
-        sum                           += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
+        trend                               += src_history_trend(history.w) * w;
+        sum                               += vec4<f32>(history.rgb, select(history.w, 8.0, history.w >= 7.0)) * w;
         weight = weight + w;
     }
     if weight < 0.24 {
@@ -337,7 +337,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>, lane: u32) -> vec4<f32> {
     }
     let smra = textureLoad(smra_texture, pixel, 0);
     let weight = src_indirect_weight(smra.b, smra.g);
-    let indirect = min(irr * weight, vec3<f32>(65504.0));
+    let indirect = min(irr, vec3<f32>(65504.0));
     let prev_uv = uv + motion.xy * vec2<f32>(-0.5, 0.5);
     let motion_pixels = (prev_uv - uv) * vec2<f32>(size);
     tile_surface[lane] = vec4<f32>(position, weight);

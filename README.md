@@ -82,13 +82,23 @@ and report details.
   meshlet culling, a visibility-buffer deferred renderer, and mesh LOD generation.
 - **Materials and assets:** built-in PBR shaders, custom shader materials,
   pseudo-bindless texture pools and material tables, glTF scene loading, and KTX2
-  texture cooking and streaming.
+  texture cooking and streaming. `StandardMaterial.create("paint", { metallic: 0,
+  roughness: 0.35, ior: 1.5, clear_coat: 1, clear_coat_roughness: 0.15 })`
+  enables a dielectric coat. The default IOR is 1.5 (specular 0.5). Use
+  `set_ior()` or `set_layers()` to update a material. `set_layers` replaces
+  all layers: coat controls have eight levels; world-space `anisotropy`, cloth
+  `sheen` and thin-sheet `transmission` have four levels from 0 to 1. `film_nm`
+  approximates interference at 0 (off), 200, 400 or 600 nm. These are shading
+  effects, not transparency or refractive rays. SSR shares one base roughness.
 - **Lighting and ray tracing:** Adaptive Sparse Virtual Shadow Maps (AS-VSM),
   Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
   baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,
   dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
   ray casting. Set `renderer.gi.enabled=true` to use the default strategy
-  (`renderer.gi.strategy=rtgi`).
+  (`renderer.gi.strategy=rtgi`). Point and spot intensity uses inverse-square
+  falloff (bounded at 0.1 world units); radius controls the smooth cutoff,
+  with nonpositive values meaning unlimited reach. To match an older light
+  at half its radius, multiply intensity by `0.16 * radius * radius`.
   RTGI covers each 2×2 tile in two frames. Nearby receivers share emissive
   triangle candidates and test visibility independently, with extra samples
   for bright emitters and newly exposed receivers. Multiple importance

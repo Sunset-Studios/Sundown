@@ -771,6 +771,38 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   assert.equal(result[6], 0);
 });
 
+test("TAA limits isolated spikes without clipping axial or diagonal highlights", () => {
+  const taa = readFileSync(
+    new URL("../../assets/engine/shaders/effects/taa_resolve.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${taa}
+    fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_highlights() {
+      let dark = vec4<f32>(0.0);
+      let spike = vec3<f32>(100.0, 50.0, 0.0);
+      let isolated = highlight_limit(vec4<f32>(20.0, 20.0, 0.0, 0.0), dark);
+      let filtered = limit_highlight(spike, isolated);
+      result[0] = filtered.x;
+      result[1] = filtered.y;
+      let axial = highlight_limit(vec4<f32>(100.0, 0.0, 100.0, 0.0), dark);
+      let diagonal = highlight_limit(dark, vec4<f32>(0.0, 100.0, 0.0, 100.0));
+      result[2] = limit_highlight(spike, axial).x;
+      result[3] = limit_highlight(spike, diagonal).x;
+    }
+  `;
+  const result = new Float32Array(4);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_highlights", 1, {
+    0: { 0: result },
+  });
+  assert.ok(result[0] > 0 && result[0] < 0.1);
+  assert.equal(result[1], result[0] / 2);
+  assert.equal(result[2], 100);
+  assert.equal(result[3], 100);
+});
+
 test("TAA reprojects opposite jitter phases to the previous raw lighting sample", () => {
   const taa = readFileSync(
     new URL("../../assets/engine/shaders/effects/taa_resolve.wgsl", import.meta.url),

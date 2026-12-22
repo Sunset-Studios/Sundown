@@ -245,6 +245,7 @@ fn resolve_fragment(
         f_out.normal = vec4<f32>(safe_normalize(tbn_matrix * normal_sample), 1.0);
     }
 
+    f_out.normal.w = unpack2x16float(0x3c00u + u32(material.ao_height_specular.w)).x;
     f_out.albedo = albedo;
     f_out.smra = vec4<f32>(specular, roughness, metallic, ao);
     f_out.motion_emissive.a = emissive;

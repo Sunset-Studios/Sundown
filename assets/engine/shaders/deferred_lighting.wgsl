@@ -108,23 +108,21 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     let tex_motion = textureLoad(motion_emissive_texture, pixel, 0);
     var emissive = tex_motion.w;
 
-    var tex_normal = textureSample(normal_texture, global_sampler, uv);
+    var tex_normal = textureLoad(normal_texture, pixel, 0);
     var normal = tex_normal.xyz;
     var normal_length = length(normal);
     let normalized_normal = normal / max(normal_length, 1e-6);
-    var deferred_standard_lighting = tex_normal.w;
+    let lit = tex_normal.w > 0.0 && normal_length > 0.0;
 
-    var tex_smra = textureSample(smra_texture, global_sampler, uv);
-    var reflectance = tex_smra.r;
+    let tex_smra = textureLoad(smra_texture, pixel, 0);
     var roughness = tex_smra.g;
-    var metallic = tex_smra.b;
     let material_ao = tex_smra.a;
     var ao = material_ao;
+    var bent_normal = normalized_normal;
 
 #if AO_ENABLED
-    ao = textureSample(ao_texture, non_filtering_sampler, uv).r;
-    //let bent_normal = textureSample(bent_normal_texture, non_filtering_sampler, uv).xyz;
-    //normalized_normal = normalize(bent_normal);
+    ao *= textureSample(ao_texture, non_filtering_sampler, uv).r;
+    bent_normal = textureSample(bent_normal_texture, non_filtering_sampler, uv).xyz;
 #endif
 
     let view_index = u32(frame_info.view_index);
@@ -137,35 +135,45 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     var position4 = vec4<f32>(position, 1.0);
     var view_dir = normalize(view_buffer[view_index].view_position.xyz - position);
 
-    let unlit = min(1u, u32(normal_length <= 0.0) + u32(1.0 - deferred_standard_lighting));
+    let projection = view_buffer[view_index].projection_matrix;
+    let depth_scale = max(1e-6, select(abs(depth + projection[2].z), abs(projection[2].z), abs(projection[3].w) >= 0.5));
+    let variance = specular_variance(dpdxFine(normalized_normal), dpdxFine(depth), depth_scale) + specular_variance(dpdyFine(normalized_normal), dpdyFine(depth), depth_scale);
 
-    var color = f32(unlit) * tex_sky.rgb * mix(vec3<f32>(1.0), albedo, tex_albedo.a);
-
-    let ambient = vec3<f32>(0.2 * (1.0 - metallic) * f32(1u - unlit));
+    if !lit {
+        return FragmentOutput(vec4<f32>(tex_sky.rgb * mix(vec3<f32>(1.0), albedo, tex_albedo.a) + emissive * albedo, 1.0));
+    }
+    var color = emissive * albedo;
+    let surface = prepare_surface(albedo, tex_smra, dot(normalized_normal, view_dir), layer_bits(tex_normal.w));
+    let direct_surface = filter_direct_specular(surface, variance);
+    let ambient = vec3<f32>(0.2);
     var diffuse_ao = ao;
     var gi_indirect_diffuse = ambient;
     var gi_indirect_specular = vec3<f32>(0.0);
 #if GI_ENABLED
-    gi_indirect_specular = textureSample(gi_indirect_specular_texture, global_sampler, uv).rgb;
+    gi_indirect_specular = textureSampleLevel(gi_indirect_specular_texture, global_sampler, uv, 0.0).rgb;
   #if GI_INCLUDES_AO
     // RTGI alpha counts supported samples. A measured black surface is not a missing estimate.
     let irradiance = textureLoad(gi_indirect_diffuse_texture, pixel, 0);
     gi_indirect_diffuse = select(ambient, irradiance.rgb, irradiance.a > 0.0);
     diffuse_ao = select(ao, material_ao, irradiance.a > 0.0);
   #else
-    let irradiance = textureSample(gi_indirect_diffuse_texture, global_sampler, uv);
+    let irradiance = textureSampleLevel(gi_indirect_diffuse_texture, global_sampler, uv, 0.0);
     gi_indirect_diffuse = irradiance.rgb;
   #endif
 #endif
 
     // Only use split GI as *indirect* when doing classic deferred direct lighting.
-    let num_lights = dense_lights_buffer.header.light_count * (1u - unlit);
+    let num_lights = dense_lights_buffer.header.light_count;
     for (var light_index = 0u; light_index < num_lights; light_index++) {
         var light = dense_lights_buffer.lights[light_index];
         let light_view_index = u32(light.view_index);
         let light_shadow_index = u32(light.shadow_index);
         let light_dir = get_light_dir(light, position);
 
+        let attenuation = get_light_attenuation(light, position);
+        if attenuation <= 0.0 || (surface.layers.transmission == 0.0 && dot(normalized_normal, light_dir) <= 0.0) {
+            continue;
+        }
         var shadow_factor = 0.0;
 #if SHADOWS_ENABLED
         if (light.shadow_casting > 0.0 && light.shadow_index >= 0.0 && light.view_index >= 0.0) {
@@ -174,40 +182,17 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
         }
 #endif
 
-        color += calculate_direct_brdf(
-            light,
-            normalized_normal,
-            view_dir,
-            light_dir,
-            position,
-            albedo,
-            roughness,
-            metallic,
-            reflectance,
-            0.0, // clear coat
-            0.0, // clear coat roughness 
-            shadow_factor,
-        );
+        let response = evaluate_surface(direct_surface, normalized_normal, view_dir, light_dir);
+        color += response * light.color.rgb * (light.intensity * attenuation * (1.0 - shadow_factor));
     }
 
-    color += calculate_indirect_brdf(
-        normalized_normal,
-        view_dir,
-        albedo,
-        roughness,
-        metallic,
-        reflectance,
-        diffuse_ao,
-        ao,
-        gi_indirect_diffuse,
-        vec3<f32>(0.01, 0.01, 0.01),
-        vec2<f32>(1.0, 1.0),
-    );
-
-    // Add indirect specular term after direct lighting evaluation.
-    color += gi_indirect_specular;
-
-    color += (emissive * albedo);
-
-    return FragmentOutput(vec4<f32>(vec4<f32>(color, 1.0)));
+    let broad = smoothstep(0.5, 0.7, roughness);
+    let diffuse = surface.diffuse * (1.0 - surface.reflected);
+    let reflection = reflect(-view_dir, normalized_normal);
+    let horizon = saturate(1.0 + dot(reflection, bent_normal));
+    let specular_ao = compute_specular_occlusion(ao, surface.nv, roughness) * horizon * horizon;
+    let coat = surface.layers.coat * f_schlick_scalar(0.04, 1.0, surface.nv);
+    color += (1.0 - coat) * (diffuse + broad * surface.reflected) * gi_indirect_diffuse * diffuse_ao;
+    color += gi_indirect_specular * specular_ao;
+    return FragmentOutput(vec4<f32>(color, 1.0));
 }
