@@ -942,7 +942,6 @@ export class DeferredShadingStrategy {
           image_extent.width,
           image_extent.height,
           post_lighting_image_desc,
-          prev_lighting,
           main_motion_emissive_image,
           main_depth_image,
           prev_depth_image,

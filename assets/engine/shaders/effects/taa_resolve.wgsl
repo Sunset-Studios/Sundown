@@ -21,7 +21,6 @@ const AABB_EXPAND_FACTOR = 0.12;
 const AABB_EXPAND_MIN = 0.01;
 const POSITION_REJECT_MIN = 0.025;
 const POSITION_REJECT_DISTANCE_SCALE = 0.002;
-const VELOCITY_REJECT_SCALE = 10.0;
 const EDGE_THRESHOLD_MIN = 0.025;
 const EDGE_THRESHOLD = 0.08;
 
@@ -54,9 +53,13 @@ fn sample_current_rgb(uv: vec2<f32>) -> vec3<f32> {
     return sample_current(uv).rgb;
 }
 
-// prev_lighting stores the previous jittered input, not the unjittered resolve.
-fn taa_history_uv(current_sample_uv: vec2<f32>, motion: vec2<f32>) -> vec2<f32> {
+// Motion includes both projection offsets. Only the G-buffer remains jittered.
+fn taa_previous_sample_uv(current_sample_uv: vec2<f32>, motion: vec2<f32>) -> vec2<f32> {
     return current_sample_uv + motion * vec2<f32>(-0.5, 0.5);
+}
+
+fn taa_history_uv(uv: vec2<f32>, motion: vec2<f32>, jitter_delta_ndc: vec2<f32>) -> vec2<f32> {
+    return uv - ndc_jitter_to_uv(motion - jitter_delta_ndc);
 }
 
 // Select a real foreground velocity instead of interpolating motion across a silhouette.
@@ -81,39 +84,6 @@ fn taa_foreground(coord: vec2<i32>, jitter: vec2<f32>, resolution: vec2<u32>) ->
 fn taa_static_view(view: u32) -> bool {
     let v = view_buffer[view];
     return all(v.view_matrix[0] == v.prev_view_matrix[0]) && all(v.view_matrix[1] == v.prev_view_matrix[1]) && all(v.view_matrix[2] == v.prev_view_matrix[2]) && all(v.view_matrix[3] == v.prev_view_matrix[3]) && all(v.projection_matrix[0] == v.prev_projection_matrix[0]) && all(v.projection_matrix[1] == v.prev_projection_matrix[1]) && all(v.projection_matrix[2].zw == v.prev_projection_matrix[2].zw) && all(v.projection_matrix[3] == v.prev_projection_matrix[3]);
-}
-
-// Opposite jitter phases may cover different layers at the center. Require
-// depth overlap somewhere in their bilinear footprints before pairing them.
-fn taa_shared_coverage(coord: vec2<i32>, jitter: vec2<f32>, resolution: vec2<u32>) -> bool {
-    let direction = vec2<i32>(sign(jitter));
-    let last = vec2<i32>(resolution) - 1;
-    var lower = vec2<f32>(1.0);
-    var upper = vec2<f32>(0.0);
-    for (var i = 0; i < 4; i++) {
-        let step_xy = direction * vec2<i32>(i & 1, i >> 1);
-        let depths = vec2<f32>(
-            textureLoad(depth_tex, clamp(coord + step_xy, vec2<i32>(0), last), 0).r,
-            textureLoad(prev_depth_tex, clamp(coord - step_xy, vec2<i32>(0), last), 0).r
-        );
-        lower = min(lower, depths);
-        upper = max(upper, depths);
-        let tolerance = max(2.4e-7, (1.0 - min(depths.x, depths.y)) * POSITION_REJECT_DISTANCE_SCALE);
-        if max(lower.x, lower.y) <= min(upper.x, upper.y) + tolerance {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Filter matched jitter phases along the same edge. Moving views use current lighting only.
-fn taa_sample_pair(uv: vec2<f32>, delta: vec2<f32>, feedback: f32) -> vec3<f32> {
-    let current = sample_current_rgb(uv);
-    if feedback >= 1.0 {
-        return current;
-    }
-    let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + delta, 0.0);
-    return mix(previous.rgb, current, feedback);
 }
 
 // A thin highlight has support along at least one axis. A lone HDR spike
@@ -143,18 +113,18 @@ fn silhouette_axis(uv: vec2<f32>, resolution: vec2<u32>) -> vec2<f32> {
     return vec2<f32>(vec2<bool>(horizontal > threshold, vertical > threshold));
 }
 
-fn spatial_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: vec2<f32>, feedback: f32) -> SpatialResolve {
+fn spatial_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>) -> SpatialResolve {
     let inv_resolution = 1.0 / vec2<f32>(f32(resolution.x), f32(resolution.y));
 
-    let rgb_nw = taa_sample_pair(uv + vec2<f32>(-1.0, -1.0) * inv_resolution, delta, feedback);
-    let rgb_ne = taa_sample_pair(uv + vec2<f32>(1.0, -1.0) * inv_resolution, delta, feedback);
-    let rgb_sw = taa_sample_pair(uv + vec2<f32>(-1.0, 1.0) * inv_resolution, delta, feedback);
-    let rgb_se = taa_sample_pair(uv + vec2<f32>(1.0, 1.0) * inv_resolution, delta, feedback);
+    let rgb_nw = sample_current_rgb(uv + vec2<f32>(-1.0, -1.0) * inv_resolution);
+    let rgb_ne = sample_current_rgb(uv + vec2<f32>(1.0, -1.0) * inv_resolution);
+    let rgb_sw = sample_current_rgb(uv + vec2<f32>(-1.0, 1.0) * inv_resolution);
+    let rgb_se = sample_current_rgb(uv + vec2<f32>(1.0, 1.0) * inv_resolution);
 
-    let rgb_n = taa_sample_pair(uv - vec2<f32>(0.0, inv_resolution.y), delta, feedback);
-    let rgb_s = taa_sample_pair(uv + vec2<f32>(0.0, inv_resolution.y), delta, feedback);
-    let rgb_w = taa_sample_pair(uv - vec2<f32>(inv_resolution.x, 0.0), delta, feedback);
-    let rgb_e = taa_sample_pair(uv + vec2<f32>(inv_resolution.x, 0.0), delta, feedback);
+    let rgb_n = sample_current_rgb(uv - vec2<f32>(0.0, inv_resolution.y));
+    let rgb_s = sample_current_rgb(uv + vec2<f32>(0.0, inv_resolution.y));
+    let rgb_w = sample_current_rgb(uv - vec2<f32>(inv_resolution.x, 0.0));
+    let rgb_e = sample_current_rgb(uv + vec2<f32>(inv_resolution.x, 0.0));
 
     let cardinal = vec4<f32>(luminance(rgb_n), luminance(rgb_w), luminance(rgb_s), luminance(rgb_e));
     let diagonal = vec4<f32>(luminance(rgb_nw), luminance(rgb_ne), luminance(rgb_se), luminance(rgb_sw));
@@ -177,7 +147,7 @@ fn spatial_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta
     let axis = silhouette_axis(uv, resolution);
     if any(axis > vec2<f32>(0.0)) {
         let offset = 2.0 * axis * inv_resolution;
-        let outer = taa_sample_pair(uv - offset, delta, feedback) + taa_sample_pair(uv + offset, delta, feedback);
+        let outer = sample_current_rgb(uv - offset) + sample_current_rgb(uv + offset);
         let inner = select(rgb_w + rgb_e, rgb_n + rgb_s, axis.y > 0.0);
         let aligned = (6.0 * center + 4.0 * inner + outer) / 16.0;
         return SpatialResolve(limit_highlight(clamp(aligned, lower, upper), limit), lower, upper, limit);
@@ -202,6 +172,36 @@ fn spatial_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta
     return SpatialResolve(filtered, lower, upper, limit);
 }
 
+// Stationary silhouettes can change both depth and brightness across jitter phases.
+fn taa_feedback(base_feedback: f32, stable: bool, speed: f32, current: vec3<f32>, history: vec3<f32>, extent: vec3<f32>) -> f32 {
+    if stable {
+        return base_feedback;
+    }
+
+    let lum_current = luminance(current);
+    let lum_history = luminance(history);
+    let contrast = luminance(extent);
+    let change = abs(lum_current - lum_history) / max(max(lum_current, lum_history) + contrast, 0.00001);
+    let reactive = smoothstep(0.3, 0.8, change);
+    let motion_weight = 0.35 * smoothstep(0.0, 12.0, speed);
+    return max(base_feedback, max(motion_weight, reactive));
+}
+
+fn taa_surface_matches(foreground: vec2<i32>, depth: f32, motion: vec2<f32>, resolution: vec2<u32>, view_index: u32) -> bool {
+    let foreground_uv = coord_to_uv(foreground, resolution);
+    let prev_coord = uv_to_coord(taa_previous_sample_uv(foreground_uv, motion), resolution);
+    let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
+    let current_world_position = reconstruct_world_position(foreground_uv, depth, view_index);
+    let previous_world_position = reconstruct_prev_world_position(coord_to_uv(prev_coord, resolution), prev_depth, view_index);
+    let view_distance = distance(view_buffer[view_index].view_position.xyz, current_world_position);
+    let position_threshold = max(POSITION_REJECT_MIN, view_distance * POSITION_REJECT_DISTANCE_SCALE);
+    let position_valid = depth < 1.0 && prev_depth < 1.0 && distance(current_world_position, previous_world_position) <= position_threshold;
+
+    let normal = textureLoad(normal_tex, foreground, 0).xyz;
+    let prev_normal = textureLoad(prev_normal_tex, prev_coord, 0).xyz;
+    return position_valid && dot(normal, prev_normal) >= 0.94;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let resolution = textureDimensions(current_color_tex);
@@ -212,62 +212,40 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let uv = coord_to_uv(coord, resolution);
     let current_jitter_uv = ndc_jitter_to_uv(params.current_jitter_ndc);
-    let previous_jitter_uv = ndc_jitter_to_uv(params.previous_jitter_ndc);
     let current_sample_uv = uv + current_jitter_uv;
     let current_raw = sample_current(current_sample_uv);
     let view_index = u32(frame_info.view_index);
     let foreground = taa_foreground(coord, current_jitter_uv, resolution);
     let motion = textureLoad(motion_tex, foreground, 0).xy;
-    let prev_gbuffer_uv = taa_history_uv(current_sample_uv, motion);
-    let velocity = prev_gbuffer_uv - (uv + previous_jitter_uv);
     let depth = textureLoad(depth_tex, foreground, 0).r;
-    let base_feedback = clamp(params.feedback_history_valid.x, 0.5, 1.0);
-    let still = length(velocity * vec2<f32>(resolution)) < 0.025 || depth >= 1.0;
-    if params.feedback_history_valid.y > 0.5 && still && taa_static_view(view_index) && taa_shared_coverage(coord, current_jitter_uv, resolution) {
-        let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + previous_jitter_uv, 0.0);
-        let center = mix(previous.rgb, current_raw.rgb, base_feedback);
-        let filtered = spatial_resolve(center, current_sample_uv, resolution, previous_jitter_uv - current_jitter_uv, base_feedback);
-        textureStore(output_tex, coord, vec4<f32>(filtered.color, current_raw.a));
+    let history_uv = taa_history_uv(uv, motion, params.current_jitter_ndc - params.previous_jitter_ndc);
+    let speed = length((history_uv - uv) * vec2<f32>(resolution));
+    let spatial = spatial_resolve(current_raw.rgb, current_sample_uv, resolution);
+    var current = spatial.color;
+    let valid = params.feedback_history_valid.y > 0.5;
+    let base_feedback = params.feedback_history_valid.x;
+    let stable = valid && (speed < 0.05 || depth >= 1.0) && taa_static_view(view_index);
+    let in_bounds = all(history_uv >= vec2<f32>(0.0)) && all(history_uv <= vec2<f32>(1.0));
+    if !stable && (!valid || !in_bounds || !taa_surface_matches(foreground, depth, motion, resolution, view_index)) {
+        textureStore(output_tex, coord, vec4<f32>(current, current_raw.a));
         return;
     }
-    let spatial = spatial_resolve(current_raw.rgb, current_sample_uv, resolution, vec2<f32>(0.0), 1.0);
-    let current = spatial.color;
 
-    let prev_in_bounds = all(prev_gbuffer_uv >= vec2<f32>(0.0)) && all(prev_gbuffer_uv <= vec2<f32>(1.0));
-
-    let foreground_uv = coord_to_uv(foreground, resolution);
-    let prev_coord = uv_to_coord(taa_history_uv(foreground_uv, motion), resolution);
-    let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
-    let current_world_position = reconstruct_world_position(foreground_uv, depth, view_index);
-    let previous_world_position = reconstruct_prev_world_position(coord_to_uv(prev_coord, resolution), prev_depth, view_index);
-    let view_distance = distance(view_buffer[view_index].view_position.xyz, current_world_position);
-    let position_threshold = max(POSITION_REJECT_MIN, view_distance * POSITION_REJECT_DISTANCE_SCALE);
-    let position_valid = depth < 1.0 && prev_depth < 1.0 && distance(current_world_position, previous_world_position) <= position_threshold;
-
-    let normal = textureLoad(normal_tex, foreground, 0).xyz;
-    let prev_normal = textureLoad(prev_normal_tex, prev_coord, 0).xyz;
-    let history_available = params.feedback_history_valid.y > 0.5 && prev_in_bounds && position_valid && dot(normal, prev_normal) >= 0.94;
-
-    let history = textureSampleLevel(history_color_tex, clamped_sampler, prev_gbuffer_uv, 0.0);
+    var history: vec4<f32>;
+    if stable {
+        history = textureLoad(history_color_tex, coord, 0);
+        current = limit_highlight(current_raw.rgb, spatial.limit);
+    } else {
+        history = textureSampleLevel(history_color_tex, clamped_sampler, history_uv, 0.0);
+    }
+    if any(bitcast<vec3<u32>>(abs(history.rgb)) >= vec3<u32>(0x7f800000u)) {
+        textureStore(output_tex, coord, vec4<f32>(current, current_raw.a));
+        return;
+    }
     let extent = spatial.upper - spatial.lower;
     let margin = max(extent * AABB_EXPAND_FACTOR, vec3<f32>(AABB_EXPAND_MIN));
-    let clipped_history = clip_aabb(
-        spatial.lower - margin,
-        spatial.upper + margin,
-        history
-    );
-
-    let lum_current = luminance(current);
-    let lum_history = luminance(clipped_history.rgb);
-    let lum_delta = abs(lum_current - lum_history) / max(max(lum_current, lum_history), 0.00001);
-    let velocity_alpha = clamp(2.0 * length(velocity) * VELOCITY_REJECT_SCALE, 0.0, 1.0);
-    let reactive = smoothstep(1.0, 4.0, max(lum_current, lum_history));
-    let luminance_alpha = mix(0.5, 1.0, reactive) * smoothstep(0.25, 0.8, lum_delta);
-    let feedback = clamp(max(base_feedback, max(velocity_alpha, luminance_alpha)), 0.5, 1.0);
-
-    let resolved = mix(clipped_history.rgb, current, feedback);
-    let temporal_color = select(current, resolved, history_available);
-    let output_color = limit_highlight(temporal_color, spatial.limit);
-
-    textureStore(output_tex, coord, vec4<f32>(output_color, current_raw.a));
+    let clipped = clip_aabb(spatial.lower - margin, spatial.upper + margin, history);
+    let feedback = taa_feedback(base_feedback, stable, speed, current, clipped.rgb, extent);
+    let resolved = mix(clipped.rgb, current, feedback);
+    textureStore(output_tex, coord, vec4<f32>(resolved, current_raw.a));
 }

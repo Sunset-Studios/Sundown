@@ -21,22 +21,28 @@ const taa_output_image_config = {
   force: false,
 };
 
+// Keep a stable output binding for downstream passes and leave SSR's jittered lighting intact.
+const taa_history_image_config = {
+  ...taa_output_image_config,
+  name: "taa_history",
+  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+};
+
 const taa_params_config = {
   name: "taa_params",
-  data: [0.0, 0.0, 0.0, 0.0, 0.5, 0.0],
+  data: [0.0, 0.0, 0.0, 0.0, 0.1, 0.0],
   usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
 };
 
 export class TemporalAntiAliasing {
   output_image = null;
-  history_valid = false;
+  history_frames = 0;
 
   add_passes(
     render_graph,
     width,
     height,
     current_color,
-    history_color,
     motion_texture,
     depth_texture,
     prev_depth_texture,
@@ -45,7 +51,7 @@ export class TemporalAntiAliasing {
     force_recreate = false
   ) {
     if (force_recreate) {
-      this.history_valid = false;
+      this.history_frames = 0;
     }
 
     taa_output_image_config.width = width;
@@ -53,11 +59,16 @@ export class TemporalAntiAliasing {
     taa_output_image_config.force = force_recreate;
     this.output_image = render_graph.create_image(taa_output_image_config);
 
+    taa_history_image_config.width = width;
+    taa_history_image_config.height = height;
+    taa_history_image_config.force = force_recreate;
+    const history_color = render_graph.create_image(taa_history_image_config);
+
     const params = render_graph.create_buffer({
       ...taa_params_config,
       force: force_recreate,
     });
-    const history_valid = this.history_valid;
+    const history_frames = this.history_frames;
 
     render_graph.add_pass(
       "taa_resolve",
@@ -90,18 +101,30 @@ export class TemporalAntiAliasing {
           current_jitter[1],
           previous_jitter[0],
           previous_jitter[1],
-          Renderer.get().get_taa_feedback(),
-          history_valid ? 1.0 : 0.0,
+          Math.max(Renderer.get().get_taa_feedback(), 1 / (history_frames + 1)),
+          history_frames > 0 ? 1.0 : 0.0,
         ]);
 
         pass.dispatch(Math.ceil(width / 8), Math.ceil(height / 8), 1);
       }
     );
 
-    this.history_valid = true;
+    const output = this.output_image;
+    render_graph.add_pass(
+      "copy_taa_history",
+      RenderPassFlags.GraphLocal,
+      { inputs: [output], outputs: [history_color] },
+      (graph, frame_data, encoder) => {
+        graph
+          .get_physical_image(history_color)
+          .copy_texture(encoder, graph.get_physical_image(output));
+      }
+    );
+
+    this.history_frames++;
   }
 
   reset_history() {
-    this.history_valid = false;
+    this.history_frames = 0;
   }
 }

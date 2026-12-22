@@ -115,9 +115,9 @@ export const engine_cvar_config = Object.freeze({
     {
       name: EngineCVars.Renderer.TAAFeedback,
       type: CVarType.Number,
-      default_value: 0.5,
-      validate: (value) => value >= 0.5 && value <= 1.0,
-      description: "Controls the current-frame blend for the two-frame TAA resolve.",
+      default_value: 0.1,
+      validate: (value) => value >= 0.05 && value <= 1.0,
+      description: "Minimum current-frame weight for temporal anti-aliasing.",
     },
     {
       name: EngineCVars.Renderer.DebugDraw,

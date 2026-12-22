@@ -10,11 +10,18 @@ import { radians } from "../utility/math.js";
 
 const view_buffer_name = "view_buffer";
 const frame_info_buffer_name = "frame_info_buffer";
-const temporal_jitter_sample_count = 2;
+// Eight stratified subpixel positions in sixteenths of a pixel, ordered in balanced pairs.
 const temporal_jitter_sample_offsets = [
-  [-0.25, 0.25],
-  [0.25, -0.25],
+  [-3, 1],
+  [3, -1],
+  [1, 5],
+  [-1, -5],
+  [-7, -3],
+  [7, 3],
+  [5, -7],
+  [-5, 7],
 ];
+const temporal_jitter_sample_count = temporal_jitter_sample_offsets.length;
 
 function apply_projection_jitter(projection_matrix, jitter_ndc) {
   for (let col = 0; col < 4; col++) {
@@ -488,12 +495,11 @@ export class SharedViewBuffer {
     }
 
     const sample_index =
-      ((Math.floor(frame_index) % temporal_jitter_sample_count) +
-        temporal_jitter_sample_count) %
+      ((Math.floor(frame_index) % temporal_jitter_sample_count) + temporal_jitter_sample_count) %
       temporal_jitter_sample_count;
     const sample_offset = temporal_jitter_sample_offsets[sample_index];
-    const jitter_x = sample_offset[0] * 2.0 / Math.max(1.0, resolution[0]);
-    const jitter_y = sample_offset[1] * 2.0 / Math.max(1.0, resolution[1]);
+    const jitter_x = (sample_offset[0] * 0.125) / Math.max(1.0, resolution[0]);
+    const jitter_y = (sample_offset[1] * 0.125) / Math.max(1.0, resolution[1]);
     return vec2.fromValues(jitter_x, jitter_y);
   }
 
