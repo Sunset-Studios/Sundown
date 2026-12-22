@@ -123,8 +123,13 @@ and report details.
 - **Reflections:** With `renderer.reflections.enabled=true`, screen-space
   reflections run first. RTGI fills misses with BVH-traced hits, including
   offscreen geometry. Rays that miss both sample the skybox or analytic sky.
-  All three sources share a denoiser that uses ray distance and estimated
-  surface curvature to correct camera parallax and shortens history on moving surfaces.
+  Mirrors (roughness up to 0.05) trace at full resolution. Rougher
+  surfaces share one ray per 2x2 block. The full-resolution hit buffer costs
+  about 12 MiB more at 1080p than a half-resolution buffer.
+  All three sources share a denoiser that filters glossy reflections more
+  widely than mirrors. It uses ray distance and estimated curvature to correct
+  parallax, checks history against the reflecting plane, and caps accumulation
+  at eight frames (two on moving surfaces).
   Use `gi_reflections` to inspect the combined result.
 - **Simulation and UI:** modular simulation layers, the TypedArray-backed Solar
   archetype/chunk ECS, context-based input, immediate-mode screen-space and

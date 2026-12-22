@@ -5,9 +5,6 @@ import {
   RTGI_PIXEL_BATCH_SIZE,
 } from "../global_illumination/radiance_caches/surface_cache.js";
 
-// Trace resolution scale (0.25 = quarter-res, ~4x faster raycast; 0.5 = half-res, better quality).
-const SSR_TRACE_RESOLUTION_SCALE = 0.5;
-
 const ssr_raycast_shader_setup = {
   pipeline_shaders: {
     compute: { path: "reflections/ssr.wgsl" },
@@ -115,16 +112,14 @@ export class SSR {
     force_recreate = false,
     rtgi = null
   ) {
-    const trace_width = Math.max(1, Math.ceil(width * SSR_TRACE_RESOLUTION_SCALE));
-    const trace_height = Math.max(1, Math.ceil(height * SSR_TRACE_RESOLUTION_SCALE));
     const ping_pong_frame = Renderer.get().get_buffered_frame_number();
 
     ssr_output_image_config.width = width;
     ssr_output_image_config.height = height;
     ssr_output_image_config.force = force_recreate;
 
-    ssr_raycast_image_config.width = trace_width;
-    ssr_raycast_image_config.height = trace_height;
+    ssr_raycast_image_config.width = width;
+    ssr_raycast_image_config.height = height;
     ssr_raycast_image_config.force = force_recreate;
 
     ssr_resolve_image_config.width = width;
@@ -143,7 +138,7 @@ export class SSR {
     const history = ping_pong_frame === 0 ? temporal : output;
 
     if (rtgi) {
-      const count = trace_width * trace_height;
+      const count = width * height;
       for (let index = 0, start = 0; start < count; index++, start += RTGI_PIXEL_BATCH_SIZE) {
         const batch = (this.batches[index] ??= new ReflectionBatch(index, start));
         batch.set_size(Math.min(count - start, RTGI_PIXEL_BATCH_SIZE));
@@ -160,7 +155,7 @@ export class SSR {
         },
         (g, fd) => {
           const pass = g.get_physical_pass(fd.current_pass);
-          pass.dispatch(Math.ceil(trace_width / 8), Math.ceil(trace_height / 8), 1);
+          pass.dispatch(Math.ceil(width / 8), Math.ceil(height / 8), 1);
         }
       );
     }

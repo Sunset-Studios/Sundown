@@ -29,10 +29,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let trace_size = textureDimensions(raycast_hit_texture);
+    let mirror = roughness <= SSR_MIRROR_ROUGHNESS;
     let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(resolution);
     let spread = smoothstep(0.0, 0.3, roughness);
-    let grid = uv * vec2<f32>(trace_size) - mix(ssr_receiver_offset(), vec2<f32>(0.5), spread);
+    let phase = 0.25 + 0.5 * vec2<f32>(ssr_glossy_phase());
+    let grid = (vec2<f32>(gid.xy) + 0.5) * 0.5 - mix(phase, vec2<f32>(0.5), spread);
     let depth = textureLoad(depth_texture, coord, 0).r;
     let view_index = u32(frame_info.view_index);
     let position = reconstruct_world_position(uv, depth, view_index);
@@ -45,25 +46,31 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_mip = f32(textureNumLevels(lighting_history_texture) - 1u);
     var resolved = vec3<f32>(0.0);
     var total = 0.0;
-    for (var i = 0u; i < 4u; i++) {
+    for (var i = 0u; i < select(4u, 1u, mirror); i++) {
+        var receiver = coord;
+        var weight = 1.0;
         let corner = vec2<i32>(i32(i & 1u), i32(i >> 1u));
-        let tap = clamp(vec2<i32>(floor(grid)) + corner, vec2<i32>(0), vec2<i32>(trace_size) - 1);
-        let hit = textureLoad(raycast_hit_texture, tap, 0);
+        if !mirror {
+            let cell = clamp(vec2<i32>(floor(grid)) + corner, vec2<i32>(0), vec2<i32>((resolution - 1u) / 2u));
+            receiver = vec2<i32>(ssr_glossy_receiver(vec2<u32>(cell), resolution));
+        }
+        let hit = textureLoad(raycast_hit_texture, receiver, 0);
         if hit.a == 0.0 {
             continue;
         }
-        let receiver = ssr_receiver(vec2<u32>(tap), trace_size, resolution);
-        let tap_normal = textureLoad(gbuffer_normal, receiver, 0).xyz;
-        let tap_depth = textureLoad(depth_texture, receiver, 0).r;
-        let agreement = smoothstep(mix(0.92, 0.7, spread), 0.96, dot(normal, tap_normal));
-        let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
         let travel = abs(hit.a);
         let ratio = travel / (eye_distance + travel);
-        let bilinear = 1.0 - abs(fract(grid) - vec2<f32>(corner));
-        let kernel = mix(bilinear, vec2<f32>(0.5), spread * smoothstep(0.0, 0.1, ratio));
-        let weight = kernel.x * kernel.y * agreement * proximity;
-        if weight == 0.0 {
-            continue;
+        if !mirror {
+            let tap_normal = textureLoad(gbuffer_normal, receiver, 0).xyz;
+            let tap_depth = textureLoad(depth_texture, receiver, 0).r;
+            let agreement = smoothstep(mix(0.92, 0.7, spread), 0.96, dot(normal, tap_normal));
+            let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
+            let bilinear = 1.0 - abs(fract(grid) - vec2<f32>(corner));
+            let kernel = mix(bilinear, vec2<f32>(0.5), spread * smoothstep(0.0, 0.1, ratio));
+            weight = kernel.x * kernel.y * agreement * proximity;
+            if weight == 0.0 {
+                continue;
+            }
         }
 
         var color = hit.rgb;

@@ -1,13 +1,13 @@
-// Cycle through all four quadrants of each trace cell, including at odd resolutions.
-fn ssr_receiver_offset() -> vec2<f32> {
+const SSR_MIRROR_ROUGHNESS = 0.05;
+
+// Only glossy receivers share a ray across a 2x2 block. Clamp partial edge blocks.
+fn ssr_glossy_phase() -> vec2<u32> {
     let frame = u32(frame_info.frame_index);
-    let phase = vec2<u32>(frame & 1u, (frame >> 1u) & 1u);
-    return 0.25 + 0.5 * vec2<f32>(phase);
+    return vec2<u32>(frame & 1u, (frame >> 1u) & 1u);
 }
 
-fn ssr_receiver(cell: vec2<u32>, trace_size: vec2<u32>, resolution: vec2<u32>) -> vec2<i32> {
-    let offset = ssr_receiver_offset();
-    return uv_to_coord((vec2<f32>(cell) + offset) / vec2<f32>(trace_size), resolution);
+fn ssr_glossy_receiver(cell: vec2<u32>, resolution: vec2<u32>) -> vec2<u32> {
+    return min(cell * 2u + ssr_glossy_phase(), resolution - 1u);
 }
 
 fn ssr_strength(smra: vec4<f32>, normal: vec3<f32>) -> f32 {
