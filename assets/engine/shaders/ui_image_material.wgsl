@@ -5,7 +5,7 @@
 #define CUSTOM_RASTER_FRAGMENT_MASK
 #define CUSTOM_FORWARD_FRAGMENT
 #define CUSTOM_RESOLVE_FRAGMENT
-#define CUSTOM_RESOLVE_WORLD_POSITION
+#define CUSTOM_RESOLVE_LOCAL_POSITION
 
 #include "visibility/visibility_draw_base.wgsl"
 
@@ -102,12 +102,8 @@ fn forward_fragment(
 #endif
 
 #if MESHLET_RESOLVE_PASS
-fn resolve_world_position(
-    decoded: DecodedVertex,
-    entity_id: u32,
-    entity_transform: EntityTransform
-) -> vec4<f32> {
-    return ui_3d_world_position(decoded.uv, entity_id, entity_transform);
+fn resolve_local_position(decoded: DecodedVertex, entity_id: u32) -> vec4<f32> {
+    return ui_3d_local_position(decoded.uv, entity_id);
 }
 
 fn resolve_fragment(

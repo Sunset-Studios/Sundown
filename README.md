@@ -78,6 +78,9 @@ and report details.
 
 - **WebGPU rendering:** GPU resource abstractions, a render graph for graphics and
   compute passes, a compute task queue, and a configurable post-processing stack.
+- **Temporal anti-aliasing:** Enabled by default. Eight jitter positions and
+  reprojected history smooth distant edges. Raise `renderer.taa.feedback` from
+  `0.1` toward `1` to favor current detail over temporal stability.
 - **Spatial upscaling:** By default, scenes render at two-thirds resolution per axis
   (1280x720 for a 1920x1080 canvas). A seven-tap presentation filter samples along
   edges, smooths low-contrast noise and limits sharpening to the local color range.

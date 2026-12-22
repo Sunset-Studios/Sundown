@@ -803,7 +803,33 @@ test("TAA limits isolated spikes without clipping axial or diagonal highlights",
   assert.equal(result[3], 100);
 });
 
-test("TAA reprojects opposite jitter phases to the previous raw lighting sample", () => {
+test("TAA preserves stationary edge history through brightness changes", () => {
+  const taa = readFileSync(
+    new URL("../../assets/engine/shaders/effects/taa_resolve.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${taa}
+    fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_feedback() {
+      let lit = vec3<f32>(1.0);
+      let dark = vec3<f32>(0.0);
+      result[0] = taa_feedback(0.1, true, 0.0, lit, dark, lit);
+      result[1] = taa_feedback(0.1, false, 2.0, lit, dark, lit);
+      result[2] = taa_feedback(0.5, true, 0.0, dark, lit, lit);
+    }
+  `;
+  const result = new Float32Array(3);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_feedback", 1, {
+    0: { 0: result },
+  });
+  assert.equal(result[0], Math.fround(0.1));
+  assert.ok(result[1] > result[0]);
+  assert.equal(result[2], 0.5);
+});
+
+test("TAA removes unequal jitter from resolved history but not previous G-buffer coordinates", () => {
   const taa = readFileSync(
     new URL("../../assets/engine/shaders/effects/taa_resolve.wgsl", import.meta.url),
     "utf8"
@@ -813,18 +839,21 @@ test("TAA reprojects opposite jitter phases to the previous raw lighting sample"
     @group(0) @binding(0) var<storage, read_write> result: array<vec2<f32>>;
     @compute @workgroup_size(1) fn check_uv() {
       let jitter = vec2<f32>(0.001, -0.002);
-      let uv = vec2<f32>(0.5) + ndc_jitter_to_uv(jitter);
-      result[0] = taa_history_uv(uv, 2.0 * jitter);
-      result[1] = taa_history_uv(uv, 2.0 * jitter + vec2<f32>(0.1, 0.2));
+      let delta = jitter - vec2<f32>(0.003, 0.004);
+      let motion = delta + vec2<f32>(0.1, 0.2);
+      let uv = vec2<f32>(0.5);
+      result[0] = taa_history_uv(uv, delta, delta);
+      result[1] = taa_history_uv(uv, motion, delta);
+      result[2] = taa_previous_sample_uv(uv + ndc_jitter_to_uv(jitter), motion);
     }
   `;
-  const result = new Float32Array(4);
+  const result = new Float32Array(6);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_uv", 1, {
     0: { 0: result },
   });
   assert.deepEqual(
     Array.from(result, (v) => Math.round(v * 10000)),
-    [4995, 4990, 4495, 5990]
+    [5000, 5000, 4500, 6000, 4515, 5980]
   );
 });
 

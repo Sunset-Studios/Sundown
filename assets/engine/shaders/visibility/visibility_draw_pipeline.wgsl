@@ -298,6 +298,14 @@ fn fs(input: ResolveVertexOutput) -> ResolveFragmentOutput {
 }
 
 #ifndef CUSTOM_RESOLVE_VISIBILITY_FRAGMENT
+fn resolve_vertex(vertex: Vertex, entity_id: u32) -> DecodedVertex {
+    var decoded = decode_vertex(vertex);
+#if CUSTOM_RESOLVE_LOCAL_POSITION
+    decoded.position = resolve_local_position(decoded, entity_id);
+#endif
+    return decoded;
+}
+
 fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOutput {
     let resolution = vec2<u32>(u32(frame_info.resolution.x), u32(frame_info.resolution.y));
     let pixel_coord = uv_to_coord(input.uv, resolution);
@@ -326,9 +334,9 @@ fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOut
     let global_index1 = meshlet_vertices[meshlet.vertex_offset + local_index1];
     let global_index2 = meshlet_vertices[meshlet.vertex_offset + local_index2];
 
-    let decoded0 = decode_vertex(vertex_buffer[global_index0]);
-    let decoded1 = decode_vertex(vertex_buffer[global_index1]);
-    let decoded2 = decode_vertex(vertex_buffer[global_index2]);
+    let decoded0 = resolve_vertex(vertex_buffer[global_index0], entity_id);
+    let decoded1 = resolve_vertex(vertex_buffer[global_index1], entity_id);
+    let decoded2 = resolve_vertex(vertex_buffer[global_index2], entity_id);
 
     let section_index = u32(max(decoded0.section_index, 0.0));
     let entity_transform = entity_transforms[entity_id];
