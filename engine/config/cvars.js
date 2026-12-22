@@ -15,6 +15,7 @@ export const EngineCVars = Object.freeze({
     SceneVoxelizerEnabled: "renderer.scene_voxelizer.enabled",
     GIEnabled: "renderer.gi.enabled",
     GIStrategy: "renderer.gi.strategy",
+    SSSEnabled: "renderer.sss.enabled",
     AOEnabled: "renderer.ao.enabled",
     AOStrategy: "renderer.ao.strategy",
     ReflectionsEnabled: "renderer.reflections.enabled",
@@ -74,6 +75,12 @@ export const engine_cvar_config = Object.freeze({
         svlm: GIStrategyType.SVLM,
       },
       description: "Selects the global illumination strategy.",
+    },
+    {
+      name: EngineCVars.Renderer.SSSEnabled,
+      type: CVarType.Boolean,
+      default_value: false,
+      description: "Enables deferred subsurface diffusion for tagged materials.",
     },
     {
       name: EngineCVars.Renderer.AOEnabled,

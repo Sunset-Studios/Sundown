@@ -591,6 +591,14 @@ export class Renderer {
     return CVarSystem.get(EngineCVars.Renderer.TAAFeedback, 0.1);
   }
 
+  is_sss_enabled() {
+    return CVarSystem.get(EngineCVars.Renderer.SSSEnabled, false);
+  }
+
+  set_sss_enabled(enabled) {
+    CVarSystem.set(EngineCVars.Renderer.SSSEnabled, enabled);
+  }
+
   /**
    * Check if AO is enabled
    * @returns {boolean} - True if AO is enabled, false otherwise
@@ -968,6 +976,11 @@ export class Renderer {
     );
     this.cvar_unsubscribers.push(
       CVarSystem.subscribe(EngineCVars.Renderer.GIEnabled, () => {
+        refresh_renderer();
+      })
+    );
+    this.cvar_unsubscribers.push(
+      CVarSystem.subscribe(EngineCVars.Renderer.SSSEnabled, () => {
         refresh_renderer();
       })
     );

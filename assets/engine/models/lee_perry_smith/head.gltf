@@ -1,0 +1,148 @@
+{
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5123,
+      "count": 53052,
+      "max": [
+        9278
+      ],
+      "min": [
+        0
+      ],
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 9279,
+      "max": [
+        4.276320934295654,
+        3.9725468158721924,
+        2.5903584957122803
+      ],
+      "min": [
+        -4.276320934295654,
+        -3.9725465774536133,
+        -2.5903775691986084
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 9279,
+      "max": [
+        0.999908447265625,
+        0.9993896484375,
+        0.999786376953125
+      ],
+      "min": [
+        -0.999603271484375,
+        -0.999847412109375,
+        -0.99993896484375
+      ],
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5126,
+      "count": 9279,
+      "max": [
+        0.9949300289154053,
+        0.9975799918174744
+      ],
+      "min": [
+        0.005049999803304672,
+        0.009069979190826416
+      ],
+      "type": "VEC2"
+    }
+  ],
+  "asset": {
+    "generator": "Khronos Blender glTF 2.0 exporter",
+    "version": "2.0",
+    "copyright": "Copyright I-R Entertainment Ltd. Scan by Lee Perry-Smith, CC BY 3.0"
+  },
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteLength": 106104,
+      "byteOffset": 0,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteLength": 111348,
+      "byteOffset": 106104,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 111348,
+      "byteOffset": 217452,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteLength": 74232,
+      "byteOffset": 328800,
+      "target": 34962
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 403032,
+      "uri": "head.bin"
+    }
+  ],
+  "materials": [
+    {
+      "name": "Material.002",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.665386974811554,
+          0.6653873324394226,
+          0.8227859139442444,
+          1.0
+        ],
+        "metallicFactor": 0.0
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "LeePerrySmith",
+      "primitives": [
+        {
+          "attributes": {
+            "NORMAL": 2,
+            "POSITION": 1,
+            "TEXCOORD_0": 3
+          },
+          "indices": 0,
+          "material": 0
+        }
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "name": "LeePerrySmith",
+      "scale": [
+        1.0,
+        1.0000001192092896,
+        1.0000001192092896
+      ]
+    }
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ]
+}

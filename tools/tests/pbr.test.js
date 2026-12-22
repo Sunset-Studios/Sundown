@@ -85,3 +85,22 @@ test("specular AA preserves local detail but rejects silhouette and depth jumps"
   assert.ok(Math.abs(detail - 0.04) < 1e-6);
   assert.deepEqual([edge, depth, distant], [0, 0, 0]);
 });
+
+test("subsurface tags leave the BRDF intact and metals have no scattering lobe", () => {
+  const axis = "vec3<f32>(0.0, 0.0, 1.0)";
+  const lobes = (metal, tag) =>
+    `evaluate_lobes(prepare_surface(vec3<f32>(0.6), vec4<f32>(0.5, 0.4, ${metal}, 1.0), 1.0, ${tag}u), ${axis}, ${axis}, ${axis})`;
+  const [diffuse, specular, tagged_diffuse, tagged_specular, metallic, highlight] = run_shader([
+    `${lobes(0, 0)}.diffuse.x`,
+    `${lobes(0, 0)}.specular.x`,
+    `${lobes(0, 56)}.diffuse.x`,
+    `${lobes(0, 56)}.specular.x`,
+    `${lobes(1, 56)}.diffuse.x`,
+    `${lobes(1, 56)}.specular.x`,
+  ]);
+  assert.ok(Math.abs(diffuse - (0.6 * 0.96) / Math.PI) < 1e-6);
+  assert.ok(specular > 0 && highlight > specular);
+  assert.equal(tagged_diffuse, diffuse);
+  assert.equal(tagged_specular, specular);
+  assert.equal(metallic, 0);
+});

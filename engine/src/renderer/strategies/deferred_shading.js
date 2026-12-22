@@ -869,6 +869,7 @@ export class DeferredShadingStrategy {
         dense_lights,
         gi_enabled,
         gi_includes_ao: gi_strategy_type === GIStrategyType.RTGI,
+        sss_enabled: renderer.is_sss_enabled(),
         gi_direct_texture: this.gi.final_gi_texture_direct,
         gi_diffuse_texture: this.gi.final_gi_texture_indirect_diffuse,
         gi_specular_texture,

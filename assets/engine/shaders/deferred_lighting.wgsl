@@ -66,9 +66,18 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
 };
 
+// Negative alpha marks diffuse pixels for in-place replacement after diffusion.
+// Other pixels already contain final lighting and require no resolve or copy.
+#if SSS_ENABLED
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    @location(1) sharp: vec4<f32>,
+};
+#else
 struct FragmentOutput {
     @location(0) color: vec4<f32>,
 };
+#endif
 
 // ------------------------------------------------------------------------------------
 // Helper Functions
@@ -139,11 +148,17 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     let depth_scale = max(1e-6, select(abs(depth + projection[2].z), abs(projection[2].z), abs(projection[3].w) >= 0.5));
     let variance = specular_variance(dpdxFine(normalized_normal), dpdxFine(depth), depth_scale) + specular_variance(dpdyFine(normalized_normal), dpdyFine(depth), depth_scale);
 
+    var output: FragmentOutput;
     if !lit {
-        return FragmentOutput(vec4<f32>(tex_sky.rgb * mix(vec3<f32>(1.0), albedo, tex_albedo.a) + emissive * albedo, 1.0));
+        output.color = vec4<f32>(tex_sky.rgb * mix(vec3<f32>(1.0), albedo, tex_albedo.a) + emissive * albedo, 1.0);
+        return output;
     }
     var color = emissive * albedo;
-    let surface = prepare_surface(albedo, tex_smra, dot(normalized_normal, view_dir), layer_bits(tex_normal.w));
+    let bits = layer_bits(tex_normal.w);
+    let surface = prepare_surface(albedo, tex_smra, dot(normalized_normal, view_dir), bits);
+#if SSS_ENABLED
+    var scattered = vec3<f32>(0.0);
+#endif
     let direct_surface = filter_direct_specular(surface, variance);
     let ambient = vec3<f32>(0.2);
     var diffuse_ao = ao;
@@ -182,8 +197,14 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
         }
 #endif
 
-        let response = evaluate_surface(direct_surface, normalized_normal, view_dir, light_dir);
-        color += response * light.color.rgb * (light.intensity * attenuation * (1.0 - shadow_factor));
+        let radiance = light.color.rgb * (light.intensity * attenuation * (1.0 - shadow_factor));
+#if SSS_ENABLED
+        let response = evaluate_lobes(direct_surface, normalized_normal, view_dir, light_dir);
+        scattered += response.diffuse * radiance;
+        color += response.specular * radiance;
+#else
+        color += evaluate_surface(direct_surface, normalized_normal, view_dir, light_dir) * radiance;
+#endif
     }
 
     let broad = smoothstep(0.5, 0.7, roughness);
@@ -192,7 +213,23 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     let horizon = saturate(1.0 + dot(reflection, bent_normal));
     let specular_ao = compute_specular_occlusion(ao, surface.nv, roughness) * horizon * horizon;
     let coat = surface.layers.coat * f_schlick_scalar(0.04, 1.0, surface.nv);
-    color += (1.0 - coat) * (diffuse + broad * surface.reflected) * gi_indirect_diffuse * diffuse_ao;
+    let indirect = (1.0 - coat) * gi_indirect_diffuse * diffuse_ao;
+#if SSS_ENABLED
+    scattered += diffuse * indirect;
+    color += broad * surface.reflected * indirect;
+    if ((bits & 7u) == 0u && (bits & 56u) != 0u && tex_smra.b < 1.0) {
+        let view_depth = abs((view_buffer[view_index].view_matrix * position4).z);
+        output.color = vec4<f32>(scattered, -min(view_depth, 65504.0));
+        let inv_radius = f32(128u >> ((bits >> 3u) & 7u));
+        output.sharp = vec4<f32>(color + gi_indirect_specular * specular_ao, inv_radius);
+        return output;
+    } else {
+        color += scattered;
+    }
+#else
+    color += (diffuse + broad * surface.reflected) * indirect;
+#endif
     color += gi_indirect_specular * specular_ao;
-    return FragmentOutput(vec4<f32>(color, 1.0));
+    output.color = vec4<f32>(color, 1.0);
+    return output;
 }
