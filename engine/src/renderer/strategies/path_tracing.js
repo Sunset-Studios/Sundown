@@ -32,7 +32,6 @@ import {
   load_op_load,
   load_op_clear,
 } from "../../utility/config_permutations.js";
-import { draw_quad } from "../draw_helpers.js";
 
 // Specialized renderer components
 import { PathTracer } from "../raytracing/path_tracer.js";
@@ -77,13 +76,6 @@ const path_trace_composite_shader_setup = {
   },
 };
 
-const fullscreen_shader_setup = {
-  pipeline_shaders: {
-    vertex: { path: "fullscreen.wgsl" },
-    fragment: { path: "fullscreen.wgsl" },
-  },
-};
-
 const clear_dirty_flags_shader_setup = {
   pipeline_shaders: {
     compute: {
@@ -105,7 +97,6 @@ const swapchain_name = "swapchain";
 const clear_g_buffer_pass_name = "clear_g_buffer";
 const skybox_pass_name = "skybox_pass";
 const reset_g_buffer_targets_pass_name = "reset_g_buffer_targets";
-const fullscreen_present_pass_name = "fullscreen_present_pass";
 const compact_lights_pass_name = "compact_lights";
 
 /**
@@ -186,7 +177,7 @@ export class PathTracingStrategy {
       const draw_count = RenderTaskQueue.get_total_draw_count();
       const meshlet_draw_count = RenderTaskQueue.get_total_meshlet_count();
       const visibility_shader_buckets = RenderTaskQueue.get_visibility_all_buckets();
-      const image_extent = renderer.get_canvas_resolution();
+      const image_extent = renderer.render_resolution;
       const depth_prepass_enabled = renderer.is_depth_prepass_enabled();
 
       if (this.force_recreate) {
@@ -616,20 +607,12 @@ export class PathTracingStrategy {
 
         const rg_output_image = render_graph.register_image(swapchain_image.config.name);
 
-        render_graph.add_pass(
-          fullscreen_present_pass_name,
-          RenderPassFlags.Graphics | RenderPassFlags.Present,
-          {
-            inputs: [post_processed_image],
-            outputs: [rg_output_image],
-            shader_setup: fullscreen_shader_setup,
-          },
-          (graph, frame_data) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
-            draw_quad(pass);
-          }
+        renderer.add_present_passes(
+          render_graph,
+          post_processed_image,
+          rg_output_image,
+          this.force_recreate
         );
-
       }
 
       // ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -685,7 +668,7 @@ export class PathTracingStrategy {
   _recreate_persistent_resources(render_graph) {
     this.force_recreate = true;
 
-    const image_extent = Renderer.get().get_canvas_resolution();
+    const image_extent = Renderer.get().render_resolution;
 
     main_depth_image2_config.width = image_extent.width;
     main_depth_image2_config.height = image_extent.height;

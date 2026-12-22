@@ -958,7 +958,7 @@ export class AdaptiveSparseVirtualShadowMaps {
     motion_emissive_texture
   ) {
     const renderer = Renderer.get();
-    const image_extent = renderer.get_canvas_resolution();
+    const image_extent = renderer.render_resolution;
     // Debug AS-VSM views
     if (debug_view === DebugDrawType.ASVSM_ShadowAtlas) {
       debug_shadow_atlas_config.width = image_extent.width;

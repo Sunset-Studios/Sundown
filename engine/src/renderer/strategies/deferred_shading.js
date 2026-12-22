@@ -102,13 +102,6 @@ const transparency_composite_shader_setup = {
   attachment_blend: src_alpha_one_minus_src_alpha_blend_config,
 };
 
-const fullscreen_shader_setup = {
-  pipeline_shaders: {
-    vertex: { path: "fullscreen.wgsl" },
-    fragment: { path: "fullscreen.wgsl" },
-  },
-};
-
 const clear_dirty_flags_shader_setup = {
   pipeline_shaders: {
     compute: {
@@ -122,7 +115,6 @@ const clear_g_buffer_pass_name = "clear_g_buffer";
 const skydome_pass_name = "skydome_pass";
 const transparency_composite_pass_name = "transparency_composite";
 const reset_g_buffer_targets_pass_name = "reset_g_buffer_targets";
-const fullscreen_present_pass_name = "fullscreen_present_pass";
 
 // Debug shader setups for AS-VSM debug views
 export class DeferredShadingStrategy {
@@ -247,7 +239,7 @@ export class DeferredShadingStrategy {
       const visibility_shader_buckets = RenderTaskQueue.get_visibility_shader_buckets();
       const visibility_forward_buckets = RenderTaskQueue.get_visibility_forward_buckets();
       const debug_view = renderer.get_debug_draw_type();
-      const image_extent = renderer.get_canvas_resolution();
+      const image_extent = renderer.render_resolution;
 
       const shadows_enabled = renderer.is_shadows_enabled();
       const gi_enabled = renderer.is_gi_enabled();
@@ -1053,18 +1045,11 @@ export class DeferredShadingStrategy {
 
         const rg_output_image = render_graph.register_image(swapchain_image.config.name);
 
-        render_graph.add_pass(
-          fullscreen_present_pass_name,
-          RenderPassFlags.Graphics | RenderPassFlags.Present,
-          {
-            inputs: [post_processed_image],
-            outputs: [rg_output_image],
-            shader_setup: fullscreen_shader_setup,
-          },
-          (graph, frame_data) => {
-            const pass = graph.get_physical_pass(frame_data.current_pass);
-            draw_quad(pass);
-          }
+        renderer.add_present_passes(
+          render_graph,
+          post_processed_image,
+          rg_output_image,
+          this.force_recreate
         );
       }
 
@@ -1142,7 +1127,7 @@ export class DeferredShadingStrategy {
   _recreate_persistent_resources(render_graph) {
     this.force_recreate = true;
 
-    const image_extent = Renderer.get().get_canvas_resolution();
+    const image_extent = Renderer.get().render_resolution;
 
     prev_lighting_image_config.mip_levels = Math.max(
       1,
