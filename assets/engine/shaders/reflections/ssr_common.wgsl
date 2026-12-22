@@ -28,3 +28,9 @@ fn ssr_unpack_strength(support: f32) -> f32 {
 fn ssr_unpack_parallax(support: f32) -> f32 {
     return f32(u32(max(support - 1.0, 0.0)) & 63u) / 63.0;
 }
+
+// Perspective depth minus its asymptote is proportional to inverse camera distance.
+fn ssr_depth_tolerance(depth: f32, projection: mat4x4<f32>) -> f32 {
+    let relative = 0.03 * abs(depth + projection[2].z);
+    return select(max(relative, 1e-6), 0.03 * abs(projection[2].z), abs(projection[3].w) >= 0.5);
+}

@@ -51,6 +51,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let eye_distance = max(length(to_eye), 1e-5);
     let view_dir = to_eye / eye_distance;
     let projection = view_buffer[view_index].projection_matrix;
+    let tolerance = ssr_depth_tolerance(depth, projection);
     let pixel_angle = vec2<f32>(2.0, -2.0) / (vec2<f32>(resolution) * vec2<f32>(projection[0].x, projection[1].y));
     var normal_slope = 0.0;
     var baseline = 0.0;
@@ -70,11 +71,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let tap_normal = textureLoad(gbuffer_normal, receiver, 0).xyz;
         let tap_depth = textureLoad(depth_texture, receiver, 0).r;
         let agreement = smoothstep(0.7, 0.96, dot(normal, tap_normal));
-        let proximity = 1.0 - smoothstep(0.001, 0.005, abs(depth - tap_depth));
+        let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
         let delta = vec2<f32>(receiver - coord) * pixel_angle;
         let bend = (view_buffer[view_index].view_matrix * vec4<f32>(tap_normal - normal, 0.0)).xy;
-        normal_slope   += agreement * proximity * dot(bend, delta);
-        baseline   += agreement * proximity * dot(delta, delta);
+        normal_slope     += agreement * proximity * dot(bend, delta);
+        baseline     += agreement * proximity * dot(delta, delta);
         let bilinear = 1.0 - abs(fract(grid) - vec2<f32>(corner));
         let kernel = mix(bilinear, vec2<f32>(0.5), spread);
         let weight = kernel.x * kernel.y * agreement * proximity;

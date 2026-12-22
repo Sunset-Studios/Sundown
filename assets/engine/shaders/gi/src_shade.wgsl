@@ -66,9 +66,9 @@ fn src_accumulate(history: vec3<f32>, current: vec3<f32>, count: f32, speed: f32
     let trust = smoothstep(4.0, 7.0, count) * smoothstep(0.0, 0.2, length(current) / signal);
     let gain = mix(1.0, inverseSqrt(1.0 + excess * excess), trust);
     let settled = smoothstep(5.0, 7.0, count) * (1.0 - smoothstep(0.16, 0.4, ratio));
-    let damping = 1.0 - mix(0.85, 0.7, speed) * settled * (1.0 - smoothstep(0.08, 0.45, trend * change));
+    let damping = 1.0 - mix(0.85, 0.7, speed) * settled * (1.0 - smoothstep(0.25, 0.6, trend * change));
     let response = mix(damping * gain / count, 0.25, agreement * trust * (1.0 - smoothstep(1.0, 2.0, ratio)));
-    let next_trend = mix(trend, change, 0.3);
+    let next_trend = mix(trend, change, 0.21);
     let retained = mix(count, min(4.0, count), smoothstep(1.0, 1.5, ratio) * trust);
     let confidence = select(min(retained, 6.99), 7.5 + 0.5 * next_trend, retained >= 7.0);
     return vec4<f32>(mix(history, current, response), confidence);

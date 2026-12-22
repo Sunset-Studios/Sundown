@@ -16,15 +16,6 @@ fn ssr_radiance_weight(color: vec3<f32>, threshold: f32) -> f32 {
     return threshold / max(threshold, luminance(color));
 }
 
-// Five rotations cycle independently of the four half-resolution receiver phases.
-fn ssr_kernel_basis(roughness: f32) -> mat2x2<f32> {
-    let spread = smoothstep(0.04, 0.5, roughness);
-    let phase = f32(u32(frame_info.frame_index) % 5u) - 2.0;
-    let angle = phase * 0.31415927 * smoothstep(0.0, 0.4, spread);
-    let axis = vec2<f32>(cos(angle), sin(angle)) * (1.0 + 3.0 * spread);
-    return mat2x2<f32>(axis, vec2<f32>(-axis.y, axis.x));
-}
-
 // Project both endpoints so the mirrored hit can be formed in homogeneous coordinates.
 fn ssr_previous_clip(point: vec3<f32>, view_index: u32) -> vec4<f32> {
     let previous = view_buffer[view_index].prev_view_matrix * vec4<f32>(point, 1.0);
@@ -81,14 +72,17 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prev_depth = textureLoad(prev_depth_texture, prev_coord, 0).r;
     let history = textureLoad(history_texture_prev, prev_coord, 0);
     let inside = all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0));
-    let depth_error = abs(receiver_clip.z / max(receiver_clip.w, 1e-5) - prev_depth);
+    let expected_depth = receiver_clip.z / max(receiver_clip.w, 1e-5);
+    let depth_error = abs(expected_depth - prev_depth) / ssr_depth_tolerance(expected_depth, prev_projection);
+    let tolerance = ssr_depth_tolerance(depth, projection);
     let alignment = dot(normal, prev_normal);
     let normal_change = 1.0 - smoothstep(mix(0.985, 0.88, blur), 0.999, alignment);
     let reactive = max(dynamic, normal_change);
-    let compatible = image_clip.w > 0.0 && prev_depth < 1.0 && alignment > mix(0.96, 0.85, blur) && depth_error < 0.003;
-    let valid = inside && compatible && history.a > 0.0 && abs(history.a - strength) < 0.2;
+    let compatible = image_clip.w > 0.0 && prev_depth < 1.0 && alignment > mix(0.96, 0.85, blur) && depth_error < 1.0;
+    let strength_error = abs(ssr_unpack_strength(history.a) - strength);
+    let valid = inside && compatible && history.a > 0.0 && strength_error < 0.2;
     let threshold = max(4.0, select(0.0, 3.0 * luminance(history.rgb) * (1.0 - reactive), valid));
-    let basis = ssr_kernel_basis(roughness);
+    let radius = select(1, 2, roughness >= 0.25);
     let center_weight = select(0.0, ssr_radiance_weight(current.rgb, threshold), current.a > 0.0);
     var sum = current.rgb * center_weight;
     var second = sum * current.rgb;
@@ -98,8 +92,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             if x == 0 && y == 0 {
                 continue;
             }
-            let offset = round(basis * vec2<f32>(f32(x), f32(y)));
-            let tap = coord + vec2<i32>(offset);
+            let tap = coord + vec2<i32>(x, y) * radius;
             if any(vec2<u32>(tap) >= resolution) {
                 continue;
             }
@@ -110,8 +103,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let tap_normal = textureLoad(normal_texture, tap, 0).xyz;
             let tap_depth = textureLoad(depth_texture, tap, 0).r;
             let agreement = smoothstep(0.85, 0.98, dot(normal, tap_normal));
-            let proximity = 1.0 - smoothstep(0.001, 0.005, abs(depth - tap_depth));
-            let kernel = select(0.85, 0.72, x != 0 && y != 0);
+            let proximity = 1.0 - smoothstep(0.25 * tolerance, tolerance, abs(depth - tap_depth));
+            let kernel = select(0.75, 0.5625, x != 0 && y != 0);
             let similarity = 1.0 - smoothstep(0.05, 0.3, abs(ssr_unpack_strength(value.a) - strength));
             let weight = kernel * agreement * proximity * similarity * ssr_radiance_weight(value.rgb, threshold);
             sum = sum + value.rgb * weight;
@@ -132,11 +125,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stable = blur * (1.0 - moving);
     let extent = (1.5 + 2.0 * stable - 0.75 * reactive) * sigma + 0.015 + 0.04 * stable * abs(mean);
     let clipped = clamp(history.rgb, mean - extent, mean + extent);
-    let stationary = mix(0.05, 0.02, blur);
+    let stationary = mix(0.04, 0.0125, blur);
     let camera_response = mix(stationary, 0.95 - 0.75 * blur, moving);
     let response = mix(camera_response, 0.85 - 0.25 * blur, reactive);
-    let confidence = (1.0 - moving) * (1.0 - smoothstep(0.001, 0.003, depth_error)) * (1.0 - smoothstep(0.05, 0.2, abs(history.a - strength)));
+    let confidence = (1.0 - moving) * (1.0 - smoothstep(0.25, 1.0, depth_error)) * (1.0 - smoothstep(0.05, 0.2, strength_error));
     let retained = mix(clipped, history.rgb, confidence);
-    let result = mix(retained, spatial, select(1.0, response, valid));
-    textureStore(out_temporal, coord, vec4<f32>(result, strength));
+    // History reuses the six parallax bits for count minus one, leaving the strength tag intact.
+    let previous_count = f32(u32(max(history.a - 1.0, 0.0)) & 63u) + 1.0;
+    let count = select(1.0, min(previous_count + 1.0, round(mix(64.0, 2.0, moving))), valid);
+    let result = mix(retained, spatial, max(1.0 / count, response));
+    let support = round(saturate(strength) * 31.0) * 64.0 + count;
+    textureStore(out_temporal, coord, vec4<f32>(result, support));
 }

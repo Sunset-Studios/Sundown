@@ -148,7 +148,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let history_max = min(1.0, max(ao_max, current_ao + clamp_extent));
 
     let motion = textureLoad(motion_tex, coord, 0).xy;
-    let prev_uv = uv + vec2<f32>(-0.5 * motion.x, 0.5 * motion.y);
+    let projection = view_buffer[view_index].projection_matrix;
+    let jitter_delta = (view_buffer[view_index].prev_projection_matrix[2].xy - projection[2].xy) * vec2<f32>(0.5, -0.5) * projection[2].w;
+    let offset = vec2<f32>(-0.5, 0.5) * motion;
+    let still = length((offset - jitter_delta) * vec2<f32>(full_resolution)) < 0.05;
+    let prev_uv = uv + offset * select(1.0, 0.375, still);
     let prev_in_bounds = all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0));
     let prev_coord = uv_to_coord(prev_uv, full_resolution);
     let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
@@ -171,9 +175,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let history_available = settings.history_valid > 0.5 && surface_history_valid;
     let history_raw = sample_history_bilinear(prev_uv, full_resolution);
-    let history_clamped = clamp(history_raw, history_min, history_max);
+    let margin = select(0.0, 0.15, still);
+    let history_clamped = clamp(history_raw, history_min - margin, history_max + margin);
     let velocity_response = clamp(length(motion) * VELOCITY_RESPONSE_SCALE, 0.0, 1.0);
-    let response = max(clamp(settings.temporal_response, 0.01, 1.0), velocity_response);
+    let response = max(clamp(settings.temporal_response * select(1.0, 0.5, still), 0.01, 1.0), velocity_response);
     let temporal_ao = mix(history_clamped, current_ao, response);
     let resolved_ao = select(current_ao, temporal_ao, history_available);
 

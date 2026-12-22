@@ -383,7 +383,9 @@ fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOut
         world_position2.xyz,
         bary
     ), 1.0);
-    let prev_world_position = entity_transform.prev_transform * vec4<f32>(prev_local_position, 1.0);
+    let previous = entity_transform.prev_transform * vec4<f32>(prev_local_position, 1.0);
+    // Chunk uploads can clear previous transforms. Keep camera motion for those rows.
+    let prev_world_position = select(world_position, previous, previous.w != 0.0);
 
     let view_proj = view_buffer[view_index].view_projection_matrix;
     let prev_view_proj = view_buffer[view_index].prev_projection_matrix * view_buffer[view_index].prev_view_matrix;
