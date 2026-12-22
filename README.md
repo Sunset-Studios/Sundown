@@ -101,6 +101,15 @@ and report details.
   `sheen` and thin-sheet `transmission` have four levels from 0 to 1. `film_nm`
   approximates interference at 0 (off), 200, 400 or 600 nm. These are shading
   effects, not transparency or refractive rays. SSR shares one base roughness.
+- **Subsurface scattering:** enable `renderer.sss.enabled` and use
+  `StandardMaterial.create("wax", { metallic: 0, subsurface_radius: 0.25 })`.
+  The deferred renderer diffuses direct and indirect diffuse light in screen
+  space, keeping highlights and emission sharp. Radius is in world units,
+  rounded to powers of two from 1/64 to 1 (0 disables it; 32-pixel limit).
+  Use opaque materials without clear coat. Full-resolution compute diffusion
+  runs only on 32×32 tiles with visible scattering. SSS and its two extra HDR
+  targets are off by default. Open `?scene=SSSTestScene` to compare PBR (left)
+  and wax (right) on the [Lee Perry-Smith scan](assets/engine/models/lee_perry_smith/README.md).
 - **Lighting and ray tracing:** Adaptive Sparse Virtual Shadow Maps (AS-VSM),
   Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
   baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,

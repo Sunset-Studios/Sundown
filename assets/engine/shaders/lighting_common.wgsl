@@ -426,12 +426,17 @@ fn anisotropic_dv(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: vec3
     return d * visibility;
 }
 
+struct SurfaceLobes {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+};
+
 // Includes the projected cosine. Thin transmission uses back lighting, not refraction.
-fn evaluate_surface(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
-    if s.nv <= 0.0 { return vec3<f32>(0.0); }
+fn evaluate_lobes(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>) -> SurfaceLobes {
+    if s.nv <= 0.0 { return SurfaceLobes(); }
     let nl = dot(normal, light);
     if nl <= 0.0 {
-        return s.diffuse * (1.0 - s.reflected) * s.layers.transmission * (-nl / PI);
+        return SurfaceLobes(s.diffuse * (1.0 - s.reflected) * s.layers.transmission * (-nl / PI), vec3<f32>(0.0));
     }
     let h = safe_normalize(light + view);
     let nh = saturate(dot(normal, h));
@@ -445,20 +450,27 @@ fn evaluate_surface(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: ve
         let smith_light = sqrt(nl * nl * (1.0 - a2) + a2);
         dv = d_ggx(nh, s.alpha) * 0.5 / (nl * s.smith_view + s.nv * smith_light);
     }
-    let diffuse = s.diffuse * (1.0 - s.layers.transmission) * (1.0 - f) * fd_burley(s.nv, nl, lh, s.roughness);
-    var result = diffuse + dv * f * s.compensation;
+    var diffuse = s.diffuse * (1.0 - s.layers.transmission) * (1.0 - f) * fd_burley(s.nv, nl, lh, s.roughness);
+    var specular = dv * f * s.compensation;
     if s.layers.sheen > 0.0 {
         let inv_r = 1.0 / max(s.roughness, 0.1);
         let charlie = (2.0 + inv_r) * pow(max(1.0 - nh * nh, 0.0), 0.5 * inv_r) / (2.0 * PI);
         let visibility = 0.25 / (nl + s.nv - nl * s.nv);
-        result = result * (1.0 - 0.25 * s.layers.sheen) + s.diffuse * s.layers.sheen * charlie * visibility;
+        diffuse = diffuse * 1.0 - 0.25 * s.layers.sheen;
+        specular = specular * (1.0 - 0.25 * s.layers.sheen) + s.diffuse * s.layers.sheen * charlie * visibility;
     }
     if s.layers.coat > 0.0 {
         let fc = s.layers.coat * f_schlick_scalar(0.04, 1.0, lh);
         let coat = d_ggx(nh, s.layers.coat_alpha) * v_smith_ggx_height_correlated(s.nv, nl, s.layers.coat_alpha);
-        result = result * (1.0 - fc) + fc * coat;
+        diffuse = diffuse * 1.0 - fc;
+        specular = specular * (1.0 - fc) + fc * coat;
     }
-    return result * nl;
+    return SurfaceLobes(diffuse * nl, specular * nl);
+}
+
+fn evaluate_surface(s: PbrSurface, normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
+    let lobes = evaluate_lobes(s, normal, view, light);
+    return lobes.diffuse + lobes.specular;
 }
 
 // Sample the reflected GGX and cosine lobes, reserving part of the cosine proposal for back lighting.

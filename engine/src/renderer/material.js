@@ -1399,11 +1399,23 @@ export class StandardMaterial {
     sheen = 0,
     transmission = 0,
     film_nm = 0,
+    subsurface_radius = 0,
   }) {
     const coat = layer_code(clear_coat, 7);
+    if (!Number.isFinite(subsurface_radius) || subsurface_radius < 0) {
+      throw new RangeError("Subsurface radius must be finite and nonnegative");
+    }
+    if (coat && subsurface_radius > 0) {
+      throw new RangeError("Subsurface scattering and clear coat share a layer slot");
+    }
+    // With no coat, repurpose its roughness bits for seven octave-spaced world radii.
+    const radius =
+      subsurface_radius === 0
+        ? 0
+        : Math.min(7, Math.max(1, Math.round(Math.log2(subsurface_radius)) + 7));
     const bits =
       coat |
-      (coat ? layer_code(clear_coat_roughness, 7) << 3 : 0) |
+      ((coat ? layer_code(clear_coat_roughness, 7) : radius) << 3) |
       (layer_code(anisotropy, 3) << 6) |
       (layer_code(sheen, 3) << 8) |
       (layer_code(transmission, 3) << 10) |

@@ -11,6 +11,7 @@ import { StandardMaterial } from "../../engine/src/renderer/material.js";
 import { Mesh } from "../../engine/src/renderer/mesh.js";
 import { SharedEnvironmentData, SharedViewBuffer } from "../../engine/src/core/shared_data.js";
 import { spawn_mesh_entity, delete_entity } from "../../engine/src/core/ecs/entity_utils.js";
+import { Renderer } from "../../engine/src/renderer/renderer.js";
 import { TextureChannel } from "../../engine/src/renderer/renderer_types.js";
 
 export class GITestScene extends Scene {
@@ -19,6 +20,9 @@ export class GITestScene extends Scene {
 
   init(parent_context) {
     super.init(parent_context);
+    const renderer = Renderer.get();
+    this.previous_sss = renderer.is_sss_enabled();
+    renderer.set_sss_enabled(true);
 
     // Mesh.cube() spans [-1, 1], so final dimensions are 2 * scale.
     // Keep Cornell boxes around 3.5m interior size (target: 3-4m).
@@ -120,30 +124,44 @@ export class GITestScene extends Scene {
     metallic_floor_material.sample_metallic(floor_arm_metallic, TextureChannel.B);
     metallic_floor_material.set_tiling(250.0);
 
-    // materials
-    const wall_material = StandardMaterial.create("testgym_wall_material");
+    const cornell_surface = { subsurface_radius: 0.25 };
+    const wall_material = StandardMaterial.create("testgym_wall_material", cornell_surface);
     const wall_material_id = wall_material.material_id;
     wall_material.set_albedo([1, 1, 1, 1]);
     wall_material.set_roughness(0.8);
     wall_material.set_metallic(0.01);
 
-    const red_material = StandardMaterial.create("testgym_red_material");
+    const red_material = StandardMaterial.create("testgym_red_material", cornell_surface);
     const red_material_id = red_material.material_id;
     red_material.set_albedo([1, 0.2, 0.2, 1]);
     red_material.set_metallic(0.01);
     red_material.set_roughness(0.8);
 
-    const blue_material = StandardMaterial.create("testgym_blue_material");
+    const blue_material = StandardMaterial.create("testgym_blue_material", cornell_surface);
     const blue_material_id = blue_material.material_id;
     blue_material.set_albedo([0.2, 0.2, 1, 1]);
     blue_material.set_metallic(0.01);
     blue_material.set_roughness(0.8);
 
-    const gray_material = StandardMaterial.create("testgym_gray_material");
+    const gray_material = StandardMaterial.create("testgym_gray_material", cornell_surface);
     const gray_material_id = gray_material.material_id;
     gray_material.set_albedo([0.5, 0.5, 0.5, 1]);
     gray_material.set_metallic(0.01);
     gray_material.set_roughness(0.8);
+
+    const sphere_surface = { ...cornell_surface, metallic: 0, roughness: 0.37, ior: 1.43 };
+    const blue_sphere = StandardMaterial.create("testgym_blue_sphere", {
+      ...sphere_surface,
+      albedo: [0.2, 0.2, 1, 1],
+    });
+    const magenta_sphere = StandardMaterial.create("testgym_magenta_sphere", {
+      ...sphere_surface,
+      albedo: [1, 0, 1, 1],
+    });
+    const orange_sphere = StandardMaterial.create("testgym_orange_sphere", {
+      ...sphere_surface,
+      albedo: [1, 0.5, 0, 1],
+    });
 
     // White emissive material for ceiling lights
     const emissive_white_material = StandardMaterial.create("testgym_emissive_white_material");
@@ -247,7 +265,7 @@ export class GITestScene extends Scene {
           mesh: sphere_mesh,
           position: [-0.2, scene_y_offset + 0.35, 0.85],
           scale: [0.35, 0.35, 0.35],
-          material_id: blue_material_id,
+          material_id: blue_sphere.material_id,
         },
       ];
       for (const item of building_data) {
@@ -265,13 +283,19 @@ export class GITestScene extends Scene {
     {
       const offset_x = -box_spacing;
 
-      const left_wall_material_second = StandardMaterial.create("testgym_left_material_second");
+      const left_wall_material_second = StandardMaterial.create(
+        "testgym_left_material_second",
+        cornell_surface
+      );
       const left_wall_material_second_id = left_wall_material_second.material_id;
       left_wall_material_second.set_albedo([0, 1, 0, 1]);
       left_wall_material_second.set_emission(ambient_emissive);
       left_wall_material_second.set_metallic(0.9);
 
-      const right_wall_material_second = StandardMaterial.create("testgym_right_material_second");
+      const right_wall_material_second = StandardMaterial.create(
+        "testgym_right_material_second",
+        cornell_surface
+      );
       const right_wall_material_second_id = right_wall_material_second.material_id;
       right_wall_material_second.set_albedo([1, 0, 1, 1]);
       right_wall_material_second.set_emission(ambient_emissive);
@@ -344,7 +368,7 @@ export class GITestScene extends Scene {
           mesh: sphere_mesh,
           position: [offset_x + 0.55, scene_y_offset + 0.3, 0.75],
           scale: [0.3, 0.3, 0.3],
-          material_id: right_wall_material_second_id,
+          material_id: magenta_sphere.material_id,
         },
       ];
       for (const item of building_data_second) {
@@ -362,13 +386,19 @@ export class GITestScene extends Scene {
     {
       const offset_x = box_spacing;
 
-      const left_wall_material_third = StandardMaterial.create("testgym_left_material_third");
+      const left_wall_material_third = StandardMaterial.create(
+        "testgym_left_material_third",
+        cornell_surface
+      );
       const left_wall_material_third_id = left_wall_material_third.material_id;
       left_wall_material_third.set_albedo([1, 0.5, 0, 1]);
       left_wall_material_third.set_emission(ambient_emissive);
       left_wall_material_third.set_metallic(0.9);
 
-      const right_wall_material_third = StandardMaterial.create("testgym_right_material_third");
+      const right_wall_material_third = StandardMaterial.create(
+        "testgym_right_material_third",
+        cornell_surface
+      );
       const right_wall_material_third_id = right_wall_material_third.material_id;
       right_wall_material_third.set_albedo([0.5, 0, 0.5, 0.3]);
       right_wall_material_third.set_emission(ambient_emissive);
@@ -434,7 +464,7 @@ export class GITestScene extends Scene {
           mesh: sphere_mesh,
           position: [offset_x - 0.6, scene_y_offset + 0.4, -0.6],
           scale: [0.4, 0.4, 0.4],
-          material_id: left_wall_material_third_id,
+          material_id: orange_sphere.material_id,
         },
         {
           mesh: cube_mesh,
@@ -466,6 +496,7 @@ export class GITestScene extends Scene {
   }
 
   cleanup() {
+    Renderer.get().set_sss_enabled(this.previous_sss);
     for (const e of this.entities) {
       delete_entity(e);
     }

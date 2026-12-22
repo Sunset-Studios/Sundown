@@ -13,6 +13,7 @@ export const sample_scenes = [
   { id: "GLTFModelScene", load: () => import("./gltf_model_scene.js") },
   { id: "TexturesScene", load: () => import("./textures_scene.js") },
   { id: "GITestScene", load: () => import("./gi_test_scene.js") },
+  { id: "SSSTestScene", load: () => import("./sss_test_scene.js") },
   { id: "ShadowTestScene", load: () => import("./shadow_test_scene.js") },
   { id: "UI3DTestScene", load: () => import("./ui_3d_test_scene.js") },
   { id: "SponzaScene", load: () => import("./sponza_scene.js") },
