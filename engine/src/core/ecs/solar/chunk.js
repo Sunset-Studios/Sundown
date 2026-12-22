@@ -47,6 +47,7 @@ export class Chunk {
    * @type {Chunk[]}
    */
   static all_chunks = [];
+  static occupancy_revision = 0;
 
   /**
    * Creates a new chunk with the specified fragments and capacity.
@@ -72,6 +73,7 @@ export class Chunk {
   }
 
   destroy() {
+    Chunk.occupancy_revision++;
     Chunk.all_chunks[this.chunk_index] = null;
     Chunk.free_chunk_indices.push(this.chunk_index);
     this.buffer = null;
@@ -97,7 +99,12 @@ export class Chunk {
         const allocated_row_index = range_start;
         this.free_ranges[range_index] += requested_row_count;
         this.free_ranges[range_index + 1] -= requested_row_count;
-        this.available_rows = clamp(this.available_rows - requested_row_count, 0, DEFAULT_CHUNK_CAPACITY);
+        if (this.is_empty()) Chunk.occupancy_revision++;
+        this.available_rows = clamp(
+          this.available_rows - requested_row_count,
+          0,
+          DEFAULT_CHUNK_CAPACITY
+        );
         if (this.free_ranges[range_index + 1] === 0) this.free_ranges.splice(range_index, 2);
         return allocated_row_index;
       }
@@ -117,8 +124,13 @@ export class Chunk {
       field.view.fill(field.value, released_row_index * field.elements, end * field.elements);
     }
 
-    this.available_rows = clamp(this.available_rows + released_row_count, 0, DEFAULT_CHUNK_CAPACITY);
+    this.available_rows = clamp(
+      this.available_rows + released_row_count,
+      0,
+      DEFAULT_CHUNK_CAPACITY
+    );
     if (this.is_empty()) {
+      Chunk.occupancy_revision++;
       this.free_ranges.length = 2;
       this.free_ranges[0] = 0;
       this.free_ranges[1] = DEFAULT_CHUNK_CAPACITY;
@@ -168,7 +180,7 @@ export class Chunk {
 
     let dest_row_index = 0;
     // walk old rows, copy any used blocks
-    for (let src_row_index = 0; src_row_index < DEFAULT_CHUNK_CAPACITY; ) {
+    for (let src_row_index = 0; src_row_index < DEFAULT_CHUNK_CAPACITY;) {
       const block_count = old_icnt_meta[src_row_index];
       if (!block_count) {
         src_row_index++;
@@ -221,14 +233,14 @@ export class Chunk {
   mark_dirty(buffer_name = null) {
     Chunk.dirty.add(this);
     this.dirty = true;
-    
+
     if (buffer_name) {
       this.dirty_buffers.add(buffer_name);
     } else {
       this._mark_all_buffers_dirty();
     }
   }
-  
+
   /**
    * Clears the dirty flag for this chunk. Called after flushing.
    */
@@ -268,14 +280,14 @@ export class Chunk {
     for (let i = 0; i < this.fragments.length; i++) {
       const fragment = this.fragments[i];
       if (!fragment) continue;
-      
+
       // Mark combined buffers
       if (fragment.gpu_buffers) {
         for (const [buffer_key, cfg] of Object.entries(fragment.gpu_buffers)) {
           this.dirty_buffers.add(buffer_key);
         }
       }
-      
+
       // Mark individual field buffers
       for (const [field_name, spec] of Object.entries(fragment.fields)) {
         this.dirty_buffers.add(field_name);
@@ -306,7 +318,7 @@ export class Chunk {
 
     // 2. allocate a shared buffer for this chunk
     this.buffer =
-      (USE_SHARED_ARRAY_BUFFER && typeof SharedArrayBuffer === "function")
+      USE_SHARED_ARRAY_BUFFER && typeof SharedArrayBuffer === "function"
         ? new SharedArrayBuffer(total_byte_count)
         : new ArrayBuffer(total_byte_count);
 

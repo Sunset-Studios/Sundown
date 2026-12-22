@@ -113,6 +113,7 @@ export class DeferredDebugPipeline {
 
     let max_nodes_debug = BVH.bvh_size;
     if (debug_view === DebugDrawType.BLAS_Bounds) {
+      if (draw_count === 0) return;
       max_nodes_debug = MeshBLAS.bounds_size;
     }
 
@@ -138,6 +139,14 @@ export class DeferredDebugPipeline {
         }
       );
     } else if (debug_view === DebugDrawType.BLAS_Bounds) {
+      const visible_instances = culling_pipeline.add_debug_frustum_passes(
+        render_graph,
+        draw_count,
+        current_view,
+        aabb_bounds,
+        object_instances,
+        entity_index_lookup
+      );
       const directory_buffer_size = blas_gpu_data.directory_buffer.config.size;
       const directory_entry_size = 6;
       const mesh_count = Math.floor(directory_buffer_size / (directory_entry_size * 4));
@@ -173,7 +182,7 @@ export class DeferredDebugPipeline {
             closest_entities_per_mesh_buf,
             closest_distances_per_mesh_buf,
             object_instances,
-            culling_pipeline.get_frustum_visibility_buffer(current_view, 0),
+            visible_instances,
             entity_transforms,
             mesh_asset_ids_buffer,
             entity_index_lookup,
@@ -319,11 +328,7 @@ export class DeferredDebugPipeline {
         },
         (graph, frame_data) => {
           const pass = graph.get_physical_pass(frame_data.current_pass);
-          pass.dispatch(
-            Math.ceil(image_extent.width / 8),
-            Math.ceil(image_extent.height / 8),
-            1
-          );
+          pass.dispatch(Math.ceil(image_extent.width / 8), Math.ceil(image_extent.height / 8), 1);
         }
       );
     }
@@ -636,9 +641,7 @@ export class DeferredDebugPipeline {
           0,
           image_extent.width,
           image_extent.height,
-          scene_voxelizer_debug_image
-            ? DebugDrawType.SceneVoxelization
-            : DebugDrawType.None
+          scene_voxelizer_debug_image ? DebugDrawType.SceneVoxelization : DebugDrawType.None
         );
         break;
       case DebugDrawType.BVH_Ray_Cost:

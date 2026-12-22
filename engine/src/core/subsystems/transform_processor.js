@@ -1,6 +1,7 @@
 import { mat4, quat, vec3 } from "gl-matrix";
 import { SimulationLayer } from "../simulation_layer.js";
 import { EntityManager } from "../ecs/entity.js";
+import { ChunkDispatch } from "../ecs/solar/chunk_dispatch.js";
 import { FragmentGpuBuffer } from "../ecs/solar/memory.js";
 import { ComputeTaskQueue } from "../../renderer/task_queues/compute_task_queue.js";
 import { TransformFragment } from "../ecs/fragments/transform_fragment.js";
@@ -21,21 +22,17 @@ const transform_processing_task_name = "transform_processing";
 const transform_processing_wgsl_path = "system_compute/transform_processing.wgsl";
 const compact_transforms_buffer_name = "compact_transforms";
 const compact_transform_processing_task_name = "compact_transform_processing";
-const compact_transform_processing_wgsl_path =
-  "system_compute/compact_transform_processing.wgsl";
-const compact_transform_float_stride = 32;
-const compact_transform_workgroup_size = 128;
+const compact_transform_processing_wgsl_path = "system_compute/compact_transform_processing.wgsl";
+const compact_transform_float_stride = 24;
 const transform_relevant_flag_mask =
-  EntityFlags.IGNORE_PARENT_SCALE |
-  EntityFlags.IGNORE_PARENT_ROTATION |
-  EntityFlags.INTERACTIVE;
+  EntityFlags.IGNORE_PARENT_SCALE | EntityFlags.IGNORE_PARENT_ROTATION | EntityFlags.INTERACTIVE;
 
 export class TransformProcessor extends SimulationLayer {
   static compact_transforms_gpu_buffer = null;
 
   transform_processing_input_lists = [];
   transform_processing_output_lists = [];
-  compact_transform_processing_inputs = new Array(2);
+  compact_transform_processing_inputs = new Array(3);
   compact_transform_processing_outputs = new Array(1);
 
   #dirty_root_entities = new Set();
@@ -168,10 +165,7 @@ export class TransformProcessor extends SimulationLayer {
       TransformFragment,
       rotation_buffer_name
     );
-    const scales = EntityManager.get_fragment_gpu_buffer(
-      TransformFragment,
-      scale_buffer_name
-    );
+    const scales = EntityManager.get_fragment_gpu_buffer(TransformFragment, scale_buffer_name);
     const transforms = EntityManager.get_fragment_gpu_buffer(
       TransformFragment,
       transform_buffer_name
@@ -227,6 +221,9 @@ export class TransformProcessor extends SimulationLayer {
       );
     }
 
+    const occupied = ChunkDispatch.occupied.update();
+    if (!occupied.count) return;
+    this.compact_transform_processing_inputs[2] = occupied.buffer;
     this.compact_transform_processing_inputs[0] = transforms.buffer;
     this.compact_transform_processing_inputs[1] = compact_transforms;
     this.compact_transform_processing_outputs[0] = compact_transforms;
@@ -236,10 +233,7 @@ export class TransformProcessor extends SimulationLayer {
       compact_transform_processing_wgsl_path,
       this.compact_transform_processing_inputs,
       this.compact_transform_processing_outputs,
-      Math.max(
-        1,
-        Math.ceil(EntityManager.get_max_rows() / compact_transform_workgroup_size)
-      )
+      occupied.count
     );
   }
 
@@ -285,10 +279,7 @@ export class TransformProcessor extends SimulationLayer {
 
       if (!world_transform_dirty && has_cached_transform) {
         return {
-          transform: transform_views.transforms.subarray(
-            transform_offset,
-            transform_offset + 16
-          ),
+          transform: transform_views.transforms.subarray(transform_offset, transform_offset + 16),
           dirty: false,
         };
       }
@@ -348,9 +339,7 @@ export class TransformProcessor extends SimulationLayer {
         const has_cached_transform = transforms[transform_offset + 15] === 1.0;
         const local_transform_dirty = (flag & EntityFlags.TRANSFORM_DIRTY) !== 0;
         const world_transform_dirty =
-          parent_dirty ||
-          local_transform_dirty ||
-          (interactive && !has_cached_transform);
+          parent_dirty || local_transform_dirty || (interactive && !has_cached_transform);
         const needs_cpu_write = interactive && world_transform_dirty;
 
         if (!interactive || world_transform_dirty) {
@@ -449,17 +438,13 @@ export class TransformProcessor extends SimulationLayer {
     this.#dirty_root_entities.add(entity);
     this.#mark_entity_transform_dirty(
       entity,
-      (changed_mask &
-        (EntityFlags.IGNORE_PARENT_SCALE | EntityFlags.IGNORE_PARENT_ROTATION)) !==
-      0
+      (changed_mask & (EntityFlags.IGNORE_PARENT_SCALE | EntityFlags.IGNORE_PARENT_ROTATION)) !== 0
     );
   }
 
   #mark_entity_transform_dirty(entity, mark_moved = false) {
     const dirty_mask =
-      EntityFlags.DIRTY |
-      EntityFlags.TRANSFORM_DIRTY |
-      (mark_moved ? EntityFlags.MOVED : 0);
+      EntityFlags.DIRTY | EntityFlags.TRANSFORM_DIRTY | (mark_moved ? EntityFlags.MOVED : 0);
 
     for (let i = 0; i < entity.segments.length; i++) {
       const segment = entity.segments[i];

@@ -10,7 +10,7 @@ struct MeshletRecord {
 };
 
 struct MeshletDrawCommand {
-    vertex_count: u32,
+    vertex_count: atomic<u32>,
     instance_count: atomic<u32>,
     first_vertex: u32,
     first_instance: u32,

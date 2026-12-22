@@ -147,7 +147,9 @@ and report details.
   archetype/chunk ECS, context-based input, immediate-mode screen-space and
   world-space UI, and MSDF text.
 - **Developer tools:** starter app scaffolding, GPU timing and memory views, BVH and
-  mesh LOD inspection, and a WGSL formatter.
+  mesh LOD inspection, and a WGSL formatter. GPU frame span runs from the earliest
+  timed pass start to the latest end. Filtered pass sums can overlap and are not
+  frame durations.
 - **Smoke testing:** application-owned scene catalogs, isolated Electron runs or
   optional in-process scene switching, asset and GPU-frame readiness checks, and
   per-scene runtime diagnostics in `diagnostics.json`.

@@ -1,4 +1,5 @@
 // Core imports
+import { ChunkDispatch } from "../../core/ecs/solar/chunk_dispatch.js";
 import { global_dispatcher } from "../../core/dispatcher.js";
 import { EntityManager } from "../../core/ecs/entity.js";
 import { FragmentGpuBuffer } from "../../core/ecs/solar/memory.js";
@@ -48,9 +49,7 @@ const main_depth_image2_config = {
   width: 0,
   height: 0,
   usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.COPY_DST,
+    GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   force: false,
 };
 
@@ -101,7 +100,7 @@ const compact_lights_pass_name = "compact_lights";
 
 /**
  * Hybrid Path Tracing Rendering Strategy
- * 
+ *
  * Combines rasterization for the first hit (G-buffer) with path tracing for bounces:
  * - Frustum and occlusion culling for efficient scene traversal
  * - G-buffer generation via rasterization (fast first hit)
@@ -141,10 +140,7 @@ export class PathTracingStrategy {
   }
 
   draw(render_graph) {
-    profile_scope(
-      path_tracing_profile_scope_name,
-      this._draw_internal.bind(this, render_graph)
-    );
+    profile_scope(path_tracing_profile_scope_name, this._draw_internal.bind(this, render_graph));
   }
 
   refresh(render_graph, reinit = false) {
@@ -187,11 +183,15 @@ export class PathTracingStrategy {
       // ┌─────────────────────────────────────────────────────────────────────────────┐
       // │ 📋 Register Core Entity & Transform Buffers                                │
       // └─────────────────────────────────────────────────────────────────────────────┘
+      const occupied = ChunkDispatch.occupied.update();
+      const occupied_bases = render_graph.register_buffer(occupied.name);
       const entity_flags_buffer = FragmentGpuBuffer.entity_flags_buffer;
       const entity_flags = render_graph.register_buffer(entity_flags_buffer.buffer.config.name);
 
       const entity_index_map_buffer = FragmentGpuBuffer.entity_index_map_buffer;
-      const entity_index_lookup = render_graph.register_buffer(entity_index_map_buffer.buffer.config.name);
+      const entity_index_lookup = render_graph.register_buffer(
+        entity_index_map_buffer.buffer.config.name
+      );
 
       const transforms_buffer = EntityManager.get_fragment_gpu_buffer(
         TransformFragment,
@@ -206,9 +206,7 @@ export class PathTracingStrategy {
       const aabb_bounds = render_graph.register_buffer(bounds_buffer.buffer.config.name);
 
       const aabb_gpu_data = BVH.to_gpu_data();
-      const tlas_bvh_info = render_graph.register_buffer(
-        aabb_gpu_data.bvh_info_buffer.config.name
-      );
+      const tlas_bvh_info = render_graph.register_buffer(aabb_gpu_data.bvh_info_buffer.config.name);
 
       const blas_gpu_data = MeshBLAS.to_gpu_data();
       const blas_bvh2_nodes = render_graph.register_buffer(
@@ -245,6 +243,8 @@ export class PathTracingStrategy {
         LightFragment,
         light_fragment_name
       );
+      const light_chunks = ChunkDispatch.lights.update(LightFragment);
+      const light_bases = render_graph.register_buffer(light_chunks.name);
       const lights = render_graph.register_buffer(light_fragment_buffer.buffer.config.name);
 
       // The Light payload follows immediately after the header.
@@ -255,11 +255,8 @@ export class PathTracingStrategy {
       // │ 🖼️  Create G-Buffer & Main Render Targets                                  │
       // └─────────────────────────────────────────────────────────────────────────────┘
       const { main_hzb_image } = this.culling_pipeline.register_targets(render_graph);
-      const {
-        visibility_entity_image,
-        visibility_surface_image,
-        visibility_bucket_image,
-      } = this.visibility_buffer_pipeline.register_targets(render_graph);
+      const { visibility_entity_image, visibility_surface_image, visibility_bucket_image } =
+        this.visibility_buffer_pipeline.register_targets(render_graph);
       let {
         main_albedo_image,
         main_smra_image,
@@ -273,22 +270,9 @@ export class PathTracingStrategy {
         include_prev_depth: true,
       });
 
-      this.culling_pipeline.register_views(render_graph, {
-        draw_count,
-        main_hzb_image,
-        aabb_bounds,
-        object_instances,
-        entity_index_lookup,
-      });
-
       // ═══════════════════════════════════════════════════════════════════════════════
       // 🎨 RENDERING PIPELINE BEGINS
       // ═══════════════════════════════════════════════════════════════════════════════
-
-      // ┌─────────────────────────────────────────────────────────────────────────────┐
-      // │ 🧹 PASS: Init Views                                                         │
-      // └─────────────────────────────────────────────────────────────────────────────┘
-      this.culling_pipeline.add_init_view_passes(render_graph, draw_count);
 
       // ┌─────────────────────────────────────────────────────────────────────────────┐
       // │ 🧹 PASS: Clear G-Buffer Targets                                            │
@@ -318,7 +302,7 @@ export class PathTracingStrategy {
           RenderPassFlags.Compute,
           {
             shader_setup: compact_lights_shader_setup,
-            inputs: [lights, dense_lights],
+            inputs: [lights, dense_lights, light_bases],
             outputs: [dense_lights],
           },
           (graph, frame_data) => {
@@ -326,8 +310,7 @@ export class PathTracingStrategy {
             // Reset light counters to zero (header u32[4])
             const dense_lights_buf = graph.get_physical_buffer(dense_lights);
             dense_lights_buf.write_raw(new Uint32Array([0, 0, 0, 0]), 0);
-            const max_light_count = EntityManager.get_max_rows();
-            pass.dispatch((max_light_count + 128 - 1) / 128, 1, 1);
+            pass.dispatch(light_chunks.count, 1, 1);
           }
         );
       }
@@ -520,11 +503,11 @@ export class PathTracingStrategy {
           meshlet_buffer,
           meshlet_vertex_buffer,
           meshlet_triangle_buffer,
-          main_depth_image,    // G-buffer depth
-          main_normal_image,   // G-buffer normal
-          main_albedo_image,   // G-buffer albedo
-          main_smra_image,     // G-buffer SMRA
-          main_motion_emissive_image,   // G-buffer motion and emissive
+          main_depth_image, // G-buffer depth
+          main_normal_image, // G-buffer normal
+          main_albedo_image, // G-buffer albedo
+          main_smra_image, // G-buffer SMRA
+          main_motion_emissive_image, // G-buffer motion and emissive
           entity_index_lookup,
           this.force_recreate,
           this.max_accumulation_frames
@@ -551,17 +534,18 @@ export class PathTracingStrategy {
           "path_trace_composite",
           RenderPassFlags.Compute,
           {
-            inputs: [skybox_image, this.path_tracer.output_texture, main_normal_image, composited_image],
+            inputs: [
+              skybox_image,
+              this.path_tracer.output_texture,
+              main_normal_image,
+              composited_image,
+            ],
             outputs: [composited_image],
             shader_setup: path_trace_composite_shader_setup,
           },
           (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            pass.dispatch(
-              Math.ceil(image_extent.width / 8),
-              Math.ceil(image_extent.height / 8),
-              1
-            );
+            pass.dispatch(Math.ceil(image_extent.width / 8), Math.ceil(image_extent.height / 8), 1);
           }
         );
       }
@@ -641,13 +625,13 @@ export class PathTracingStrategy {
           "clear_dirty_flags",
           RenderPassFlags.Compute,
           {
-            inputs: [entity_flags],
+            inputs: [entity_flags, occupied_bases],
             outputs: [entity_flags],
             shader_setup: clear_dirty_flags_shader_setup,
           },
           (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            pass.dispatch(Math.ceil(EntityManager.get_max_rows() / 128), 1, 1);
+            pass.dispatch(occupied.count, 1, 1);
           }
         );
       }
@@ -677,6 +661,9 @@ export class PathTracingStrategy {
     this.prev_depth_image = Texture.create(main_depth_image2_config);
 
     this.culling_pipeline.recreate_persistent_resources(image_extent, this.force_recreate);
-    this.visibility_buffer_pipeline.recreate_persistent_resources(image_extent, this.force_recreate);
+    this.visibility_buffer_pipeline.recreate_persistent_resources(
+      image_extent,
+      this.force_recreate
+    );
   }
 }

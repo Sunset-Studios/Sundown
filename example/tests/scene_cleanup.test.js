@@ -24,6 +24,7 @@ const stubs = new Map([
       return {
         config: { ...config, size: config.raw_data?.byteLength ?? config.size * 4 },
         writes: [],
+        resize(count) { this.config.size = Math.max(this.config.size, count * 4); },
         write_raw(data, offset) { this.writes.push({data: data.slice(), offset}); }
       };
     }
@@ -46,7 +47,10 @@ const stubs = new Map([
     static finalize_prepared_gltf_mesh() {}
   }`,
   ],
-  ["mesh_data.js", "export class MeshData { static get_index_by_name_hash() { return 7; } }"],
+  [
+    "mesh_data.js",
+    "export const vertex_stride = 32; export class MeshData { static get_index_by_name_hash() { return 7; } }",
+  ],
   ["render_task_queue.js", "export class RenderTaskQueue { static mark_meshes_dirty() {} }"],
   [
     "gltf_loader.js",
@@ -269,6 +273,10 @@ test("late GPU completions cannot discard streamed transforms or restore flags o
   );
   assert.equal(FragmentGpuBuffer.entity_flags_buffer.cpu_readback, false);
   assert.equal(EntityManager.get_entity_flags(root) & EntityFlags.INTERACTIVE, 0);
+  const compact = ComputeTaskQueue.tasks.find(
+    (task) => task.name === "compact_transform_processing"
+  );
+  assert.ok(compact.inputs[2].config.size >= compact.count * 4);
   const child_task = ComputeTaskQueue.tasks.find((task) => task.name === "transform_processing1");
   assert.equal(child_task.count, 9);
   assert.equal(child_task.inputs[0], positions);
