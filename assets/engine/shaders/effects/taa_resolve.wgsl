@@ -22,11 +22,8 @@ const AABB_EXPAND_MIN = 0.01;
 const POSITION_REJECT_MIN = 0.025;
 const POSITION_REJECT_DISTANCE_SCALE = 0.002;
 const VELOCITY_REJECT_SCALE = 10.0;
-const FXAA_EDGE_THRESHOLD_MIN = 0.0312;
-const FXAA_EDGE_THRESHOLD = 0.125;
-const FXAA_REDUCE_MIN = 0.0078125;
-const FXAA_REDUCE_MUL = 0.125;
-const FXAA_SPAN_MAX = 8.0;
+const EDGE_THRESHOLD_MIN = 0.025;
+const EDGE_THRESHOLD = 0.08;
 
 struct SpatialResolve {
     color: vec3<f32>,
@@ -130,7 +127,23 @@ fn limit_highlight(rgb: vec3<f32>, limit: f32) -> vec3<f32> {
     return rgb * min(1.0, limit / max(luminance(rgb), FLT_EPSILON));
 }
 
-fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: vec2<f32>, feedback: f32) -> SpatialResolve {
+// Opposite sides of the footprint must agree on a depth break. A corner
+// or diagonal has no reliable axis and stays on the local Sobel path.
+fn silhouette_axis(uv: vec2<f32>, resolution: vec2<u32>) -> vec2<f32> {
+    let coord = uv_to_coord(uv, resolution);
+    let lo = max(coord - 1, vec2<i32>(0));
+    let hi = min(coord + 1, vec2<i32>(resolution) - 1);
+    let nw = textureLoad(depth_tex, lo, 0).r;
+    let ne = textureLoad(depth_tex, vec2<i32>(hi.x, lo.y), 0).r;
+    let sw = textureLoad(depth_tex, vec2<i32>(lo.x, hi.y), 0).r;
+    let se = textureLoad(depth_tex, hi, 0).r;
+    let threshold = max(2.4e-7, 0.1 * (1.0 - min(min(nw, ne), min(sw, se))));
+    let vertical = max(min(nw, sw) - max(ne, se), min(ne, se) - max(nw, sw));
+    let horizontal = max(min(nw, ne) - max(sw, se), min(sw, se) - max(nw, ne));
+    return vec2<f32>(vec2<bool>(horizontal > threshold, vertical > threshold));
+}
+
+fn spatial_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: vec2<f32>, feedback: f32) -> SpatialResolve {
     let inv_resolution = 1.0 / vec2<f32>(f32(resolution.x), f32(resolution.y));
 
     let rgb_nw = taa_sample_pair(uv + vec2<f32>(-1.0, -1.0) * inv_resolution, delta, feedback);
@@ -149,43 +162,43 @@ fn fxaa_resolve(rgb_m: vec3<f32>, uv: vec2<f32>, resolution: vec2<u32>, delta: v
     let center = limit_highlight(rgb_m, limit);
     let lower = min(center, min(min(min(rgb_n, rgb_s), min(rgb_w, rgb_e)), min(min(rgb_nw, rgb_ne), min(rgb_sw, rgb_se))));
     let upper = max(center, max(max(max(rgb_n, rgb_s), max(rgb_w, rgb_e)), max(max(rgb_nw, rgb_ne), max(rgb_sw, rgb_se))));
-    let luma_m = luminance(center);
-    let low = min(cardinal, diagonal);
-    let high = max(cardinal, diagonal);
+    let luma_m = sqrt(max(luminance(center), 0.0));
+    let axial = sqrt(clamp(cardinal, vec4<f32>(0.0), vec4<f32>(limit)));
+    let corners = sqrt(clamp(diagonal, vec4<f32>(0.0), vec4<f32>(limit)));
+    let low = min(axial, corners);
+    let high = max(axial, corners);
     let luma_min = min(luma_m, min(min(low.x, low.y), min(low.z, low.w)));
     let luma_max = max(luma_m, max(max(high.x, high.y), max(high.z, high.w)));
     let luma_range = luma_max - luma_min;
-    if luma_range < max(FXAA_EDGE_THRESHOLD_MIN, luma_max * FXAA_EDGE_THRESHOLD) {
+    if luma_range < max(EDGE_THRESHOLD_MIN, luma_max * EDGE_THRESHOLD) {
         return SpatialResolve(center, lower, upper, limit);
     }
 
-    let luma_nw = min(diagonal.x, limit);
-    let luma_ne = min(diagonal.y, limit);
-    let luma_se = min(diagonal.z, limit);
-    let luma_sw = min(diagonal.w, limit);
-    var dir = vec2<f32>(
-        -((luma_nw + luma_ne) - (luma_sw + luma_se)),
-        ((luma_nw + luma_sw) - (luma_ne + luma_se))
-    );
-    let dir_reduce = max(
-        (luma_nw + luma_ne + luma_sw + luma_se) * (0.25 * FXAA_REDUCE_MUL),
-        FXAA_REDUCE_MIN
-    );
-    let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
-    dir = clamp(
-        dir * rcp_dir_min,
-        vec2<f32>(-FXAA_SPAN_MAX),
-        vec2<f32>(FXAA_SPAN_MAX)
-    ) * inv_resolution;
+    let axis = silhouette_axis(uv, resolution);
+    if any(axis > vec2<f32>(0.0)) {
+        let offset = 2.0 * axis * inv_resolution;
+        let outer = taa_sample_pair(uv - offset, delta, feedback) + taa_sample_pair(uv + offset, delta, feedback);
+        let inner = select(rgb_w + rgb_e, rgb_n + rgb_s, axis.y > 0.0);
+        let aligned = (6.0 * center + 4.0 * inner + outer) / 16.0;
+        return SpatialResolve(limit_highlight(clamp(aligned, lower, upper), limit), lower, upper, limit);
+    }
 
-    let rgb_a = 0.5 * (taa_sample_pair(uv + dir * (1.0 / 3.0 - 0.5), delta, feedback) + taa_sample_pair(uv + dir * (2.0 / 3.0 - 0.5), delta, feedback));
-    let rgb_b = 0.5 * rgb_a + 0.25 * (taa_sample_pair(uv + dir * -0.5, delta, feedback) + taa_sample_pair(uv + dir * 0.5, delta, feedback));
-    let luma_b = luminance(rgb_b);
+    let gradient = vec2<f32>(
+        2.0 * (axial.w - axial.y) + (corners.y - corners.x) + (corners.z - corners.w),
+        2.0 * (axial.z - axial.x) + (corners.w - corners.x) + (corners.z - corners.y)
+    );
+    let strength = max(abs(gradient.x), abs(gradient.y));
+    let slope = min(abs(gradient.x), abs(gradient.y)) / max(strength, FLT_EPSILON);
+    let along_axis = select(rgb_w + rgb_e, rgb_n + rgb_s, abs(gradient.x) > abs(gradient.y));
+    let along_diagonal = select(rgb_ne + rgb_sw, rgb_nw + rgb_se, gradient.x * gradient.y < 0.0);
+    let tangent = 0.5 * mix(along_axis, along_diagonal, slope);
+    let coherence = smoothstep(0.5, 2.0, strength / luma_range);
+    let directional = mix(center, limit_highlight(tangent, limit), 0.55 * coherence);
 
-    let directional = select(rgb_b, rgb_a, luma_b < luma_min || luma_b > min(limit, luma_max));
     let axial_mean = 0.25 * (rgb_n + rgb_s + rgb_w + rgb_e);
-    let subpixel = smoothstep(0.15, 0.75, abs(luminance(axial_mean) - luma_m) / luma_range);
-    let filtered = mix(limit_highlight(directional, limit), limit_highlight(axial_mean, limit), 0.4 * subpixel);
+    let contrast = abs(dot(axial, vec4<f32>(0.25)) - luma_m) / luma_range;
+    let subpixel = smoothstep(0.2, 0.8, contrast);
+    let filtered = mix(directional, limit_highlight(axial_mean, limit), 0.5 * subpixel);
     return SpatialResolve(filtered, lower, upper, limit);
 }
 
@@ -213,11 +226,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if params.feedback_history_valid.y > 0.5 && still && taa_static_view(view_index) && taa_shared_coverage(coord, current_jitter_uv, resolution) {
         let previous = textureSampleLevel(history_color_tex, clamped_sampler, uv + previous_jitter_uv, 0.0);
         let center = mix(previous.rgb, current_raw.rgb, base_feedback);
-        let filtered = fxaa_resolve(center, current_sample_uv, resolution, previous_jitter_uv - current_jitter_uv, base_feedback);
+        let filtered = spatial_resolve(center, current_sample_uv, resolution, previous_jitter_uv - current_jitter_uv, base_feedback);
         textureStore(output_tex, coord, vec4<f32>(filtered.color, current_raw.a));
         return;
     }
-    let spatial = fxaa_resolve(current_raw.rgb, current_sample_uv, resolution, vec2<f32>(0.0), 1.0);
+    let spatial = spatial_resolve(current_raw.rgb, current_sample_uv, resolution, vec2<f32>(0.0), 1.0);
     let current = spatial.color;
 
     let prev_in_bounds = all(prev_gbuffer_uv >= vec2<f32>(0.0)) && all(prev_gbuffer_uv <= vec2<f32>(1.0));
