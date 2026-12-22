@@ -1,5 +1,3 @@
-diagnostic(off,subgroup_uniformity);
-
 #include "common.wgsl"
 #include "acceleration_common.wgsl"
 
@@ -35,21 +33,21 @@ struct IndexPair {
 @group(1) @binding(7) var<storage, read> entity_index_lookup: array<u32>;
 
 fn is_tlas_build_leaf(bound: AABB) -> bool {
-    if (counters.is_blas != 0u) {
+    if counters.is_blas != 0u {
         return is_leaf(bound);
     }
 
-    if (!is_leaf(bound)) {
+    if !is_leaf(bound) {
         return false;
     }
 
     let entity_row = u32(-bound.max.w - 1.0);
-    if (entity_row >= arrayLength(&entity_index_lookup)) {
+    if entity_row >= arrayLength(&entity_index_lookup) {
         return false;
     }
 
     let entity_resolved = entity_index_lookup[entity_row];
-    if (entity_resolved == INVALID_IDX || entity_resolved >= arrayLength(&entity_flags)) {
+    if entity_resolved == INVALID_IDX || entity_resolved >= arrayLength(&entity_flags) {
         return false;
     }
 
@@ -60,38 +58,22 @@ fn is_tlas_build_leaf(bound: AABB) -> bool {
 // HPLOC Kernels 
 //------------------------------------------------------------------------------
 
+// Reduce both counters per subgroup. Sparse leaves require the highest valid
+// slot plus one, not the number of leaves, as the first internal node index.
 @compute @workgroup_size(HPLOC_WAVE_SIZE)
-fn initialize_leaf_clusters(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_id) local_id: vec3<u32>,
-    @builtin(subgroup_invocation_id)  subgroup_id: u32,
-    @builtin(subgroup_size) subgroup_size: u32
-) {
+fn initialize_leaf_clusters(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prim_idx = gid.x;
-    
-    if (
-        prim_idx < arrayLength(&parent_idx) &&
-        prim_idx < arrayLength(&index_pairs) &&
-        counters.prim_base + prim_idx < arrayLength(&bounds)
-    ) {
-        let lane = subgroup_id;
-        let warp_ctx = make_warp_ctx(local_id.x, lane, subgroup_size);
-
-        // 1) Warp-aggregate the increment amount
-        let base = counters.prim_base;
-        let is_valid_leaf = select(0u, 1u, is_tlas_build_leaf(bounds[base + prim_idx]));
-        let warp_sum = warp_reduce_add_u32(warp_ctx, is_valid_leaf);
-        // 2) One atomicAdd per warp
-        if (is_warp_leader(warp_ctx)) {
-            atomicAdd(&counters.leaf_count, warp_sum);
-        }
-        if (is_valid_leaf == 1u) {
-            atomicMax(&counters.bvh2_count, prim_idx + 1u);
-        }
-
-        // parent_idx is set to INVALID_IDX because this leaf is not attached to a parent yet
+    var valid_leaf = false;
+    if prim_idx < arrayLength(&parent_idx) && prim_idx < arrayLength(&index_pairs) && counters.prim_base + prim_idx < arrayLength(&bounds) {
+        valid_leaf = is_tlas_build_leaf(bounds[counters.prim_base + prim_idx]);
         parent_idx[prim_idx] = INVALID_IDX;
-        index_pairs[prim_idx].hi = INVALID_IDX;
-        index_pairs[prim_idx].lo = INVALID_IDX;
+        index_pairs[prim_idx] = IndexPair(INVALID_IDX, INVALID_IDX);
+    }
+
+    let count = subgroupAdd(select(0u, 1u, valid_leaf));
+    let end_slot = subgroupMax(select(0u, prim_idx + 1u, valid_leaf));
+    if subgroupElect() && count > 0u {
+        atomicAdd(&counters.leaf_count, count);
+        atomicMax(&counters.bvh2_count, end_slot);
     }
 }

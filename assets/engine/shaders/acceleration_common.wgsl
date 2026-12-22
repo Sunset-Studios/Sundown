@@ -93,7 +93,7 @@ fn transform_aabb(node: AABB, transform: mat4x4<f32>) -> AABB {
     // Find actual min/max from all transformed corners
     var result_min = corner_0;
     var result_max = corner_0;
-    
+
     result_min = min(result_min, corner_1);
     result_max = max(result_max, corner_1);
     result_min = min(result_min, corner_2);
@@ -171,13 +171,13 @@ fn merge_aabbs(a_min: vec3<f32>, a_max: vec3<f32>, b_min: vec3<f32>, b_max: vec3
 
 // Intersection with a triangle
 fn intersect_triangle(ray: ptr<function, Ray>, v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>) -> vec4<f32> {
-    let dir  = (*ray).direction_and_tmax.xyz;
+    let dir = (*ray).direction_and_tmax.xyz;
     let orig = (*ray).origin_and_tmin.xyz;
 
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let pvec = cross(dir, e2);
-    let det  = dot(e1, pvec);
+    let det = dot(e1, pvec);
     let tvec = orig - v0;
     let qvec = cross(tvec, e1);
 
@@ -189,13 +189,9 @@ fn intersect_triangle(ray: ptr<function, Ray>, v0: vec3<f32>, v1: vec3<f32>, v2:
     let u_scaled = dot(tvec, pvec) * det_sign;
     let v_scaled = dot(dir, qvec) * det_sign;
     let t_scaled = dot(e2, qvec) * det_sign;
-    let valid = det_abs > 0.00001
-        && t_scaled > 0.0001 * det_abs
-        && u_scaled > 0.0
-        && v_scaled > 0.0
-        && u_scaled + v_scaled < det_abs;
+    let valid = det_abs > 0.00001 && t_scaled > 0.0001 * det_abs && u_scaled > 0.0 && v_scaled > 0.0 && u_scaled + v_scaled < det_abs;
 
-    if (!valid) {
+    if !valid {
         return vec4<f32>(-1.0, 0.0, 0.0, 0.0);
     }
     let inverse_determinant = 1.0 / det_abs;
@@ -229,13 +225,7 @@ fn intersect_triangle_front_face(
     let v_scaled = dot(direction, q_vector);
     let t_scaled = dot(edge_2, q_vector);
 
-    if (
-        determinant <= 0.00001 ||
-        t_scaled <= 0.0001 * determinant ||
-        u_scaled <= 0.0 ||
-        v_scaled <= 0.0 ||
-        u_scaled + v_scaled >= determinant
-    ) {
+    if determinant <= 0.00001 || t_scaled <= 0.0001 * determinant || u_scaled <= 0.0 || v_scaled <= 0.0 || u_scaled + v_scaled >= determinant {
         return vec4<f32>(-1.0, 0.0, 0.0, 0.0);
     }
     let inverse_determinant = 1.0 / determinant;
@@ -270,19 +260,12 @@ fn intersect_triangle_any(
     let v_scaled = dot(direction, q_vector) * determinant_sign;
     let t_scaled = dot(edge_2, q_vector) * determinant_sign;
 
-    if (
-        determinant_absolute <= 0.00001 ||
-        t_scaled <= 0.0001 * determinant_absolute ||
-        u_scaled <= 0.0 ||
-        v_scaled <= 0.0 ||
-        u_scaled + v_scaled >= determinant_absolute
-    ) {
+    if determinant_absolute <= 0.00001 || t_scaled <= 0.0001 * determinant_absolute || u_scaled <= 0.0 || v_scaled <= 0.0 || u_scaled + v_scaled >= determinant_absolute {
         return false;
     }
     let inverse_determinant = 1.0 / determinant_absolute;
     let t_hit = t_scaled * inverse_determinant;
-    return t_hit >= (*ray).origin_and_tmin.w &&
-        t_hit < (*ray).direction_and_tmax.w;
+    return t_hit >= (*ray).origin_and_tmin.w && t_hit < (*ray).direction_and_tmax.w;
 }
 
 fn build_local_ray(
@@ -325,6 +308,10 @@ fn build_local_ray(
     return ray_local;
 }
 
+fn instance_translation(instance_transform: RayInstanceTransform) -> vec3<f32> {
+    return vec3<f32>(instance_transform.world_to_local0.w, instance_transform.world_to_local1.w, instance_transform.world_to_local2.w);
+}
+
 fn build_local_ray_from_instance(
     ray_world: ptr<function, Ray>,
     instance_transform: RayInstanceTransform
@@ -335,7 +322,7 @@ fn build_local_ray_from_instance(
     let t_col0 = instance_transform.world_to_local0.xyz;
     let t_col1 = instance_transform.world_to_local1.xyz;
     let t_col2 = instance_transform.world_to_local2.xyz;
-    let trans = instance_transform.local_to_world3.xyz;
+    let trans = instance_translation(instance_transform);
     let ro_rel = ro_world - trans;
 
     let rd_local = vec3<f32>(
@@ -368,10 +355,7 @@ fn transform_local_point_from_instance(
     point_local: vec3<f32>
 ) -> vec3<f32> {
     return
-        instance_transform.local_to_world0.xyz * point_local.x +
-        instance_transform.local_to_world1.xyz * point_local.y +
-        instance_transform.local_to_world2.xyz * point_local.z +
-        instance_transform.local_to_world3.xyz;
+        instance_transform.local_to_world0.xyz * point_local.x + instance_transform.local_to_world1.xyz * point_local.y + instance_transform.local_to_world2.xyz * point_local.z + instance_translation(instance_transform);
 }
 
 fn transform_local_direction_from_instance(
@@ -379,7 +363,5 @@ fn transform_local_direction_from_instance(
     direction_local: vec3<f32>
 ) -> vec3<f32> {
     return
-        instance_transform.world_to_local0.xyz * direction_local.x +
-        instance_transform.world_to_local1.xyz * direction_local.y +
-        instance_transform.world_to_local2.xyz * direction_local.z;
+        instance_transform.world_to_local0.xyz * direction_local.x + instance_transform.world_to_local1.xyz * direction_local.y + instance_transform.world_to_local2.xyz * direction_local.z;
 }

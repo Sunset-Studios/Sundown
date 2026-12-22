@@ -1223,3 +1223,86 @@ for (const n of ["src_init_c0", "src_init_parent"]) {
     assert.equal(actual.index, 0);
   });
 }
+
+test("GPU timestamps follow submitted pass labels and measure overlapping intervals once", async () => {
+  const { GPUTimeQuery } = await import("../../engine/src/renderer/query.js");
+  const timestamps = new BigInt64Array([2000000n, 6000000n, 1000000n, 4000000n]);
+  const slot = {
+    names: ["lighting", "trace"],
+    count: 2,
+    serial: 1,
+    buffer: {
+      mapAsync() {},
+      getMappedRange() {
+        return timestamps.buffer;
+      },
+      unmap() {},
+    },
+  };
+  class Queries extends GPUTimeQuery {
+    static current = slot;
+    static latest_results = new BigInt64Array(4);
+    static latest_names = [];
+  }
+  const { GPUMapMode } = globalThis;
+  try {
+    globalThis.GPUMapMode = { READ: 1 };
+    const pending = Queries.read();
+    Queries.current = { names: ["next scene"] };
+    await pending;
+    assert.equal(Queries.span_ms, 5);
+    assert.deepEqual(Queries.latest_names, slot.names);
+    assert.deepEqual(Queries.latest_results, timestamps);
+  } finally {
+    if (GPUMapMode === undefined) delete globalThis.GPUMapMode;
+    else globalThis.GPUMapMode = GPUMapMode;
+  }
+});
+
+test("sparse GPU workgroups retain row addresses across empty chunks and scene reuse", async () => {
+  const { Chunk } = await import("../../engine/src/core/ecs/solar/chunk.js");
+  const { DEFAULT_CHUNK_CAPACITY } = await import("../../engine/src/core/ecs/solar/types.js");
+  const source = readFileSync(
+    new URL("../../engine/src/core/ecs/solar/chunk_dispatch.js", import.meta.url),
+    "utf8"
+  );
+  const ChunkDispatch = runInNewContext(
+    source.replace(/^import .*$/gm, "").replace("export class", "class") + "\nChunkDispatch",
+    { Chunk, DEFAULT_CHUNK_CAPACITY }
+  );
+  const occupied = ChunkDispatch.occupied;
+  const lights = ChunkDispatch.lights;
+  const light = { id: 1 };
+  const first = new Chunk([]);
+  const second = new Chunk([]);
+  second.fragment_views[light.id] = {};
+  const uploads = [];
+  occupied.buffer = lights.buffer = {
+    resize() {},
+    write_raw(data, offset, count) {
+      uploads.push(Array.from(data.slice(0, count)));
+    },
+  };
+  try {
+    first.claim_rows();
+    second.claim_rows();
+    assert.equal(occupied.update().count, 4);
+    assert.equal(lights.update(light).count, 2);
+    first.free_rows(0, 1);
+    assert.equal(occupied.update().count, 2);
+    occupied.update();
+    second.free_rows(0, 1);
+    assert.equal(occupied.update().count, 0);
+    first.claim_rows();
+    assert.equal(occupied.update().count, 2);
+    assert.deepEqual(uploads, [
+      [0, 128, 256, 384],
+      [256, 384],
+      [256, 384],
+      [0, 128],
+    ]);
+  } finally {
+    first.destroy();
+    second.destroy();
+  }
+});

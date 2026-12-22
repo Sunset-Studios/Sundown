@@ -139,6 +139,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    atomicMax(&out_draw_command[0].vertex_count, meshlet.triangle_count * 3u);
     let append_index = atomicAdd(&out_draw_command[0].instance_count, 1u);
     out_visible_meshlets[append_index] = vec4<u32>(
         visible_entry.xy, entity_resolved, object_instances[object_instance_index].flags

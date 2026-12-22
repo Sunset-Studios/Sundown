@@ -1,9 +1,6 @@
-import { Renderer } from "../renderer/renderer.js";
 import { DevConsoleTool } from "./dev_console_tool.js";
 import { button, input, label, panel, UIContext } from "../ui/2d/immediate.js";
 import { GPUTimeQuery } from "../renderer/query.js";
-import { ResourceCache } from "../renderer/resource_cache.js";
-import { CacheTypes } from "../renderer/renderer_types.js";
 import { RollingAverage } from "../utility/rolling_average.js";
 import { InputProvider } from "../input/input_provider.js";
 import { InputKey } from "../input/input_types.js";
@@ -45,6 +42,8 @@ function fuzzy_matches(value, filter_tokens) {
 export class GPUTimerView extends DevConsoleTool {
   is_open = false;
   pass_averages = new Map();
+  span_average = new RollingAverage(30);
+  last_serial = 0;
   sort_by_time = false;
   filter_value = "";
   filter_tokens = [];
@@ -331,33 +330,22 @@ export class GPUTimerView extends DevConsoleTool {
 
   collect_pass_entries(results) {
     const pass_entries = [];
-    const resolved_passes = Renderer.get().render_graph.get_resolved_non_culled_passes();
+    const pass_count = GPUTimeQuery.latest_count;
+    const new_sample = this.last_serial !== GPUTimeQuery.latest_serial;
+    if (new_sample) {
+      this.span_average.add_sample(GPUTimeQuery.span_ms);
+      this.last_serial = GPUTimeQuery.latest_serial;
+    }
 
-    for (let i = 0; i < resolved_passes.length; i++) {
-      const pass_id = resolved_passes[i];
-      const pass = ResourceCache.get().fetch(CacheTypes.PASS, pass_id);
-      if (!pass) continue;
-
-      const pass_timer_idx1 = pass.timer_query_indices[0];
-      const pass_timer_idx2 = pass.timer_query_indices[1];
-      const have_indices =
-        pass_timer_idx1 !== undefined &&
-        pass_timer_idx2 !== undefined &&
-        pass_timer_idx1 < results.length &&
-        pass_timer_idx2 < results.length &&
-        results[pass_timer_idx1] !== undefined &&
-        results[pass_timer_idx2] !== undefined;
-
-      const result_ns = have_indices ? results[pass_timer_idx2] - results[pass_timer_idx1] : 0n;
-      const result_ms = Number(result_ns) / 1e6;
-      const pass_name = pass.config.name;
-
+    for (let i = 0; i < pass_count; i++) {
+      const pass_name = GPUTimeQuery.latest_names[i];
+      const result_ms = Number(results[i * 2 + 1] - results[i * 2]) / 1e6;
       let average = this.pass_averages.get(pass_name);
       if (!average) {
         average = new RollingAverage(30);
         this.pass_averages.set(pass_name, average);
       }
-      average.add_sample(result_ms);
+      if (new_sample) average.add_sample(result_ms);
 
       const average_ms = average.get_average();
       if (fuzzy_matches(pass_name, this.filter_tokens)) {
@@ -365,7 +353,7 @@ export class GPUTimerView extends DevConsoleTool {
       }
     }
 
-    return { pass_entries, pass_count: resolved_passes.length };
+    return { pass_entries, pass_count };
   }
 
   render() {
@@ -377,16 +365,17 @@ export class GPUTimerView extends DevConsoleTool {
 
     this.sync_filter(filter_state?.value ?? "");
 
-    const results = GPUTimeQuery.get_results() || [];
+    const results = GPUTimeQuery.get_results();
     const { pass_entries, pass_count } = this.collect_pass_entries(results);
 
     if (this.sort_by_time) {
       pass_entries.sort((a, b) => b.average_ms - a.average_ms);
     }
 
-    let total_ms = 0;
-    for (let i = 0; i < pass_entries.length; i++) {
-      total_ms += pass_entries[i].average_ms;
+    let total_ms = this.span_average.get_average();
+    if (this.filter_tokens.length) {
+      total_ms = 0;
+      for (let i = 0; i < pass_entries.length; i++) total_ms += pass_entries[i].average_ms;
     }
 
     panel(this.container_config, () => {
@@ -423,7 +412,7 @@ export class GPUTimerView extends DevConsoleTool {
 
         panel(this.summary_panel_config, () => {
           label(
-            this.filter_tokens.length > 0 ? "FILTERED GPU TOTAL" : "TOTAL GPU TIME",
+            this.filter_tokens.length > 0 ? "FILTERED PASS SUM" : "GPU FRAME SPAN",
             this.total_label_config
           );
           label(`${total_ms.toFixed(3)} ms`, this.total_time_label_config);

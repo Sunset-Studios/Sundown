@@ -40,7 +40,7 @@ const compute_shadow_dirty_meshlet_compact_shader_setup = {
   },
 };
 
-const meshlet_draw_args_reset_data = new Uint32Array([124 * 3, 0, 0, 0]);
+const meshlet_draw_args_reset_data = new Uint32Array(4);
 
 function should_force_buffer_resize(buffer_name, required_size, force_recreate) {
   const existing_buffer = ResourceCache.get().fetch(CacheTypes.BUFFER, Name.from(buffer_name));

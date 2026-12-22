@@ -96,15 +96,14 @@ struct EntityTransform {
     prev_transform: mat4x4<f32>,
 };
 
+// The inverse basis and world translation share three vec4s for the traversal hot path.
 struct RayInstanceTransform {
-    local_to_world0: vec4<f32>,
-    local_to_world1: vec4<f32>,
-    local_to_world2: vec4<f32>,
-    local_to_world3: vec4<f32>,
     world_to_local0: vec4<f32>,
     world_to_local1: vec4<f32>,
     world_to_local2: vec4<f32>,
-    world_to_local3: vec4<f32>,
+    local_to_world0: vec4<f32>,
+    local_to_world1: vec4<f32>,
+    local_to_world2: vec4<f32>,
 };
 
 struct ObjectInstance {

@@ -123,6 +123,27 @@ export class CullingPipeline {
     };
   }
 
+  // Raster and shadow draws consume meshlet lists directly. Only BLAS bounds
+  // needs a separate instance list, and only for the camera's first clipmap.
+  add_debug_frustum_passes(
+    render_graph,
+    draw_count,
+    current_view,
+    aabb_bounds,
+    object_instances,
+    entity_index_lookup
+  ) {
+    const culler = this.frustum_culler;
+    culler.additional_data.aabb_bounds = aabb_bounds;
+    culler.additional_data.object_instances = object_instances;
+    culler.additional_data.entity_index_lookup = entity_index_lookup;
+    culler.register_view(render_graph, draw_count, current_view, 0);
+    culler.init_views(render_graph, draw_count);
+    culler.init_visibility(render_graph, draw_count);
+    culler.submit_cull(render_graph, draw_count);
+    return culler.get_visibility_buffer(current_view, 0);
+  }
+
   register_views(
     render_graph,
     { draw_count, main_hzb_image, aabb_bounds, object_instances, entity_index_lookup }
@@ -147,12 +168,7 @@ export class CullingPipeline {
       for (let clipmap_index = 0; clipmap_index < clipmap_count; ++clipmap_index) {
         this.frustum_culler.register_view(render_graph, draw_count, view_index, clipmap_index);
         if (occlusion_enabled) {
-          this.occlusion_culler.register_view(
-            render_graph,
-            draw_count,
-            view_index,
-            clipmap_index
-          );
+          this.occlusion_culler.register_view(render_graph, draw_count, view_index, clipmap_index);
         }
       }
     }
@@ -201,9 +217,6 @@ export class CullingPipeline {
     });
 
     if (draw_count > 0) {
-      this.frustum_culler.init_visibility(render_graph, draw_count);
-      this.occlusion_culler.init_visibility(render_graph, draw_count);
-
       render_graph.add_pass(
         `init_meshlet_draw_args_view_${current_view}`,
         RenderPassFlags.GraphLocal,
@@ -232,7 +245,13 @@ export class CullingPipeline {
         );
       }
 
-      this.frustum_culler.submit_cull(render_graph, draw_count);
+      if (this.frustum_culler.registered_views.length > 0) {
+        this.frustum_culler.init_visibility(render_graph, draw_count);
+        this.frustum_culler.submit_cull(render_graph, draw_count);
+      }
+      if (this.occlusion_culler.registered_views.length > 0) {
+        this.occlusion_culler.init_visibility(render_graph, draw_count);
+      }
 
       render_graph.add_pass(
         `init_meshlet_params_view_${current_view}`,
@@ -328,7 +347,7 @@ export class CullingPipeline {
       prev_depth_image,
     });
 
-    if (draw_count > 0) {
+    if (draw_count > 0 && this.occlusion_culler.registered_views.length > 0) {
       this.occlusion_culler.submit_cull(render_graph, draw_count);
     }
 
@@ -402,10 +421,10 @@ export class CullingPipeline {
     );
     const frustum_meshlet_list_force =
       force_recreate ||
-      ((existing_frustum_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size);
+      (existing_frustum_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size;
     const occlusion_meshlet_list_force =
       force_recreate ||
-      ((existing_occlusion_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size);
+      (existing_occlusion_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size;
 
     return {
       meshlet_list_capacity,

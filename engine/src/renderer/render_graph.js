@@ -1116,6 +1116,7 @@ export class RenderGraph {
       this._reset_pass_cache_bind_groups();
 
       CommandQueue.submit(encoder, this._execute_post_render_callbacks);
+      if (__DEV__) void GPUTimeQuery.read();
     });
   }
 
@@ -1181,9 +1182,6 @@ export class RenderGraph {
   async _execute_post_render_callbacks() {
     for (let i = 0; i < this.post_render_callbacks.length; i++) {
       await this.post_render_callbacks[i]();
-    }
-    if (__DEV__) {
-      await GPUTimeQuery.read();
     }
   }
 

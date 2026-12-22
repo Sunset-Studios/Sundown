@@ -1,4 +1,5 @@
 // Core imports
+import { ChunkDispatch } from "../../core/ecs/solar/chunk_dispatch.js";
 import { global_dispatcher } from "../../core/dispatcher.js";
 import { EntityManager } from "../../core/ecs/entity.js";
 import { FragmentGpuBuffer } from "../../core/ecs/solar/memory.js";
@@ -261,6 +262,8 @@ export class DeferredShadingStrategy {
       // ┌─────────────────────────────────────────────────────────────────────────────┐
       // │ 📋 Register Core Entity & Transform Buffers                                │
       // └─────────────────────────────────────────────────────────────────────────────┘
+      const occupied = ChunkDispatch.occupied.update();
+      const occupied_bases = render_graph.register_buffer(occupied.name);
       const entity_flags_buffer = FragmentGpuBuffer.entity_flags_buffer;
       const entity_flags = render_graph.register_buffer(entity_flags_buffer.buffer.config.name);
 
@@ -360,20 +363,12 @@ export class DeferredShadingStrategy {
         force_recreate: this.force_recreate,
         include_prev_depth: true,
         include_prev_normal: true,
-        include_transparency_accum: true,
+        include_transparency_accum: visibility_forward_buckets.length > 0,
       });
 
       let skybox_image = null;
       let post_lighting_image_desc = null;
       let scene_voxelizer_debug_image = null;
-
-      this.culling_pipeline.register_views(render_graph, {
-        draw_count,
-        main_hzb_image,
-        aabb_bounds,
-        object_instances,
-        entity_index_lookup,
-      });
 
       // ═══════════════════════════════════════════════════════════════════════════════
       // 🎨 RENDERING PIPELINE BEGINS
@@ -397,12 +392,6 @@ export class DeferredShadingStrategy {
           force_recreate: this.force_recreate,
         });
       }
-
-      // ┌─────────────────────────────────────────────────────────────────────────────┐
-      // │ 🧹 PASS: Init Views                                                         │
-      // │    Initialize all views to a clean slate                                    │
-      // └─────────────────────────────────────────────────────────────────────────────┘
-      this.culling_pipeline.add_init_view_passes(render_graph, draw_count);
 
       // ┌─────────────────────────────────────────────────────────────────────────────┐
       // │ 🧹 PASS: Clear G-Buffer Targets                                            │
@@ -433,6 +422,7 @@ export class DeferredShadingStrategy {
         render_graph,
         {
           lights,
+          occupied_bases,
           light_capacity: light_fragment_buffer.buffer.config.size / 4,
           max_emissive_lights: Math.max(
             this.svlm.config.max_emissive_lights,
@@ -622,9 +612,7 @@ export class DeferredShadingStrategy {
               meshlet_triangle_buffer,
             ],
             outputs: [
-              bucket.family === MaterialFamilyType.Transparent
-                ? main_transparency_accum_image
-                : main_albedo_image,
+              main_albedo_image,
               main_smra_image,
               main_normal_image,
               main_motion_emissive_image,
@@ -681,19 +669,21 @@ export class DeferredShadingStrategy {
       // │ 🌊 PASS: Transparency Composite                                            │
       // │    Blend transparent objects using weighted-blended order-independent     │
       // └─────────────────────────────────────────────────────────────────────────────┘
-      render_graph.add_pass(
-        transparency_composite_pass_name,
-        RenderPassFlags.Graphics,
-        {
-          inputs: [main_transparency_accum_image],
-          outputs: [main_albedo_image],
-          shader_setup: transparency_composite_shader_setup,
-        },
-        (graph, frame_data) => {
-          const pass = graph.get_physical_pass(frame_data.current_pass);
-          draw_quad(pass);
-        }
-      );
+      if (main_transparency_accum_image) {
+        render_graph.add_pass(
+          transparency_composite_pass_name,
+          RenderPassFlags.Graphics,
+          {
+            inputs: [main_transparency_accum_image],
+            outputs: [main_albedo_image],
+            shader_setup: transparency_composite_shader_setup,
+          },
+          (graph, frame_data) => {
+            const pass = graph.get_physical_pass(frame_data.current_pass);
+            draw_quad(pass);
+          }
+        );
+      }
 
       if (__DEV__) {
         // ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -1082,13 +1072,13 @@ export class DeferredShadingStrategy {
           "clear_dirty_flags",
           RenderPassFlags.Compute,
           {
-            inputs: [entity_flags],
+            inputs: [entity_flags, occupied_bases],
             outputs: [entity_flags],
             shader_setup: clear_dirty_flags_shader_setup,
           },
           (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            pass.dispatch(Math.ceil(EntityManager.get_max_rows() / 128), 1, 1);
+            pass.dispatch(occupied.count, 1, 1);
           }
         );
       }

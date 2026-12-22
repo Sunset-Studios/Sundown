@@ -12,9 +12,7 @@ const visibility_entity_image_config = {
   width: 0,
   height: 0,
   usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.COPY_SRC,
+    GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
   clear_value: { r: 0xffffffff, g: 0, b: 0, a: 0 },
   force: false,
 };
@@ -25,9 +23,7 @@ const visibility_surface_image_config = {
   width: 0,
   height: 0,
   usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.COPY_SRC,
+    GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
   force: false,
 };
 
@@ -37,9 +33,7 @@ const visibility_bucket_image_config = {
   width: 0,
   height: 0,
   usage:
-    GPUTextureUsage.RENDER_ATTACHMENT |
-    GPUTextureUsage.TEXTURE_BINDING |
-    GPUTextureUsage.COPY_SRC,
+    GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
   force: false,
 };
 
@@ -59,7 +53,7 @@ const meshlet_stats_capture_shader_setup = {
   },
 };
 
-const meshlet_draw_args_reset_data = new Uint32Array([124 * 3, 0, 0, 0]);
+const meshlet_draw_args_reset_data = new Uint32Array(4);
 
 function read_meshlet_draw_args(buffer_name) {
   const buffer = ResourceCache.get().fetch(CacheTypes.BUFFER, Name.from(buffer_name));
@@ -177,9 +171,7 @@ export class VisibilityBufferPipeline {
         RenderPassFlags.GraphLocal,
         {},
         (graph, frame_data) => {
-          graph
-            .get_physical_buffer(resources.draw_args)
-            .write(meshlet_draw_args_reset_data);
+          graph.get_physical_buffer(resources.draw_args).write(meshlet_draw_args_reset_data);
         }
       );
 
@@ -253,22 +245,16 @@ export class VisibilityBufferPipeline {
       return depth_image;
     }
 
-    const shader_setup = this._get_shader_setup(
-      bucket,
-      MaterialPassType.Depth,
-      "less",
-      true
+    const shader_setup = this._get_shader_setup(bucket, MaterialPassType.Depth, "less", true);
+    const bucket_info_buffer = render_graph.register_buffer(
+      this._get_bucket_info_buffer(bucket).config.name
     );
-    const bucket_info_buffer = render_graph.register_buffer(this._get_bucket_info_buffer(bucket).config.name);
 
     render_graph.add_pass(
       `visibility_buffer_depth_prepass_view_${current_view}_bucket_${bucket.key}`,
       RenderPassFlags.Graphics,
       {
-        inputs: [
-          ...inputs,
-          bucket_info_buffer,
-        ],
+        inputs: [...inputs, bucket_info_buffer],
         outputs: [depth_image],
         shader_setup,
         b_skip_pass_pipeline_setup: true,
@@ -309,16 +295,15 @@ export class VisibilityBufferPipeline {
       depth_prepass_enabled ? "less-equal" : "less",
       !depth_prepass_enabled
     );
-    const bucket_info_buffer = render_graph.register_buffer(this._get_bucket_info_buffer(bucket).config.name);
+    const bucket_info_buffer = render_graph.register_buffer(
+      this._get_bucket_info_buffer(bucket).config.name
+    );
 
     render_graph.add_pass(
       `visibility_buffer_raster_view_${current_view}_bucket_${bucket.key}`,
       RenderPassFlags.Graphics,
       {
-        inputs: [
-          ...inputs,
-          bucket_info_buffer,
-        ],
+        inputs: [...inputs, bucket_info_buffer],
         outputs: [
           this.registered_visibility_entity_image,
           this.registered_visibility_surface_image,
@@ -333,7 +318,9 @@ export class VisibilityBufferPipeline {
         RenderTaskQueue.submit_visibility_bucket_indirect_draw(
           pass,
           bucket,
-          occlusion_meshlet_draw_args ? graph.get_physical_buffer(occlusion_meshlet_draw_args) : null,
+          occlusion_meshlet_draw_args
+            ? graph.get_physical_buffer(occlusion_meshlet_draw_args)
+            : null,
           MaterialPassType.Raster
         );
       }
@@ -344,24 +331,16 @@ export class VisibilityBufferPipeline {
 
   add_gbuffer_resolve_pass(
     render_graph,
-    {
-      meshlet_draw_count,
-      current_view,
-      depth_image,
-      inputs,
-      outputs,
-      bucket,
-    }
+    { meshlet_draw_count, current_view, depth_image, inputs, outputs, bucket }
   ) {
     if (meshlet_draw_count <= 0 || !bucket?.shader) {
       return outputs;
     }
 
-    const shader_setup = this._get_shader_setup(
-      bucket,
-      MaterialPassType.Resolve
+    const shader_setup = this._get_shader_setup(bucket, MaterialPassType.Resolve);
+    const bucket_info_buffer = render_graph.register_buffer(
+      this._get_bucket_info_buffer(bucket).config.name
     );
-    const bucket_info_buffer = render_graph.register_buffer(this._get_bucket_info_buffer(bucket).config.name);
 
     render_graph.add_pass(
       `visibility_gbuffer_resolve_view_${current_view}_bucket_${bucket.key}`,
@@ -410,20 +389,16 @@ export class VisibilityBufferPipeline {
       "less-equal",
       false
     );
-    const bucket_info_buffer = render_graph.register_buffer(this._get_bucket_info_buffer(bucket).config.name);
+    const bucket_info_buffer = render_graph.register_buffer(
+      this._get_bucket_info_buffer(bucket).config.name
+    );
 
     render_graph.add_pass(
       `visibility_forward_raster_view_${current_view}_bucket_${bucket.key}`,
       RenderPassFlags.Graphics,
       {
-        inputs: [
-          ...inputs,
-          bucket_info_buffer,
-        ],
-        outputs: [
-          ...outputs,
-          depth_image,
-        ],
+        inputs: [...inputs, bucket_info_buffer],
+        outputs: [...outputs, depth_image],
         shader_setup,
         b_skip_pass_pipeline_setup: true,
       },
@@ -432,7 +407,9 @@ export class VisibilityBufferPipeline {
         RenderTaskQueue.submit_visibility_bucket_indirect_draw(
           pass,
           bucket,
-          occlusion_meshlet_draw_args ? graph.get_physical_buffer(occlusion_meshlet_draw_args) : null,
+          occlusion_meshlet_draw_args
+            ? graph.get_physical_buffer(occlusion_meshlet_draw_args)
+            : null,
           MaterialPassType.Forward
         );
       }
@@ -441,7 +418,12 @@ export class VisibilityBufferPipeline {
     return outputs;
   }
 
-  _get_shader_setup(bucket, pass_type = MaterialPassType.Raster, depth_compare = null, depth_write_enabled = null) {
+  _get_shader_setup(
+    bucket,
+    pass_type = MaterialPassType.Raster,
+    depth_compare = null,
+    depth_write_enabled = null
+  ) {
     const cache_key = `${bucket.key}|${pass_type}|${depth_compare ?? "none"}|${depth_write_enabled ?? "null"}`;
     let cached_setup = this.shader_setup_cache.get(cache_key);
     if (cached_setup) {
@@ -523,8 +505,7 @@ export class VisibilityBufferPipeline {
         raw_data: new Uint32Array(meshlet_list_capacity * 4),
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         force:
-          force_recreate ||
-          ((existing_meshlet_list?.config.size ?? 0) < required_meshlet_list_size),
+          force_recreate || (existing_meshlet_list?.config.size ?? 0) < required_meshlet_list_size,
       }),
       draw_args: render_graph.create_buffer({
         name: draw_args_name,

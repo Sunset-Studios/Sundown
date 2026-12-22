@@ -11,7 +11,6 @@ export class RenderPass {
   config = null;
   frame_attachments = [];
   frame_bind_groups = Array(BindGroupType.Num).fill(null);
-  timer_query_indices = [0, 0];
 
   init(config) {
     this.config = config;
@@ -36,13 +35,12 @@ export class RenderPass {
         colorAttachments: attachments,
       };
 
-      if (__DEV__ && GPUTimeQuery.query_set) {
-        this.timer_query_indices[0] = GPUTimeQuery.allocate();
-        this.timer_query_indices[1] = GPUTimeQuery.allocate();
+      if (__DEV__ && GPUTimeQuery.current) {
+        const index = GPUTimeQuery.allocate(this.config.name);
         pass_desc.timestampWrites = {
           querySet: GPUTimeQuery.query_set,
-          beginningOfPassWriteIndex: this.timer_query_indices[0],
-          endOfPassWriteIndex: this.timer_query_indices[1],
+          beginningOfPassWriteIndex: index,
+          endOfPassWriteIndex: index + 1,
         };
       }
 
@@ -65,13 +63,12 @@ export class RenderPass {
     } else if (this.config.flags & RenderPassFlags.Compute) {
       const compute_pass_desc = { label: this.config.name };
 
-      if (__DEV__ && GPUTimeQuery.query_set) {
-        this.timer_query_indices[0] = GPUTimeQuery.allocate();
-        this.timer_query_indices[1] = GPUTimeQuery.allocate();
+      if (__DEV__ && GPUTimeQuery.current) {
+        const index = GPUTimeQuery.allocate(this.config.name);
         compute_pass_desc.timestampWrites = {
           querySet: GPUTimeQuery.query_set,
-          beginningOfPassWriteIndex: this.timer_query_indices[0],
-          endOfPassWriteIndex: this.timer_query_indices[1],
+          beginningOfPassWriteIndex: index,
+          endOfPassWriteIndex: index + 1,
         };
       }
 
@@ -144,10 +141,10 @@ export class RenderPass {
     let render_pass = ResourceCache.get().fetch(CacheTypes.PASS, name_hash);
     if (!render_pass) {
       render_pass = new RenderPass();
-      render_pass.init(config);
       ResourceCache.get().store(CacheTypes.PASS, name_hash, render_pass);
       RenderPass.all_passes.push(BigInt(name_hash));
     }
+    render_pass.init(config);
     return render_pass;
   }
 }
