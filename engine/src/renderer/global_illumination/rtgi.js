@@ -165,7 +165,7 @@ export class RTGI {
     prev_depth,
     normal,
     prev_normal,
-    _albedo,
+    albedo,
     smra,
     motion,
     tlas_bounds,
@@ -205,6 +205,7 @@ export class RTGI {
     frame.force_recreate = force_recreate;
     frame.depth = depth;
     frame.normal = normal;
+    frame.albedo = albedo;
     frame.motion = motion;
     frame.tlas_bounds = tlas_bounds;
     frame.tlas_info = tlas_info;
@@ -299,7 +300,9 @@ export class RTGI {
     );
 
     const far_merged = graph.create_buffer({
-      name: "rtgi_src_far_merged", size: 2048 * 256 * 4, usage: GPUBufferUsage.STORAGE,
+      name: "rtgi_src_far_merged",
+      size: 2048 * 256 * 4,
+      usage: GPUBufferUsage.STORAGE,
     });
     for (let i = 0; i < this.merge_passes.length; ++i) {
       const pass = this.merge_passes[i];
@@ -308,7 +311,7 @@ export class RTGI {
       pass.inputs[1] = this.hashmaps;
       pass.inputs[2] = this.probes;
       pass.inputs[3] = this.counters[level];
-      pass.inputs[4] = level === 2 ? far_merged : this.cascades[Math.min(3,level + 1)];
+      pass.inputs[4] = level === 2 ? far_merged : this.cascades[Math.min(3, level + 1)];
       pass.inputs[5] = pass.outputs[0] = level === 3 ? far_merged : this.cascades[level];
       graph.add_pass(pass.name, RenderPassFlags.Compute, pass, pass.execute);
     }

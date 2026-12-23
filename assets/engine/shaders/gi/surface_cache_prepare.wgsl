@@ -10,6 +10,7 @@
 @group(1) @binding(4) var depth_texture: texture_2d<f32>;
 @group(1) @binding(5) var normal_texture: texture_2d<f32>;
 @group(1) @binding(6) var motion_texture: texture_2d<f32>;
+@group(1) @binding(7) var albedo_texture: texture_2d<f32>;
 
 const INACTIVE_BIN = 64u;
 var<workgroup> counts: array<atomic<u32>, 65>;
@@ -25,6 +26,7 @@ fn prepare_ray(local_index: u32) -> u32 {
     var position: vec3<f32>;
     var receiver: SrcReceiver;
     var correction = 0.0;
+    var lod_error = 0.0;
     var pixel: vec2<i32>;
     if batch.cache_mode != 0u {
         source_index = surface_cache_update_index(local_index, params);
@@ -48,6 +50,7 @@ fn prepare_ray(local_index: u32) -> u32 {
             ray_work[local_index].a.x = RTGI_INACTIVE;
             return INACTIVE_BIN;
         }
+        lod_error = max(-textureLoad(albedo_texture, pixel, 0).a, 0.0);
         correction = textureLoad(motion_texture, pixel, 0).z;
         position = visibility_reconstruct_corrected_position(
             coord_to_uv(pixel, params.resolution),
@@ -89,7 +92,7 @@ fn prepare_ray(local_index: u32) -> u32 {
         light_sample = uint_to_normalized_float(surface_cache_light_bits(source_index, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
-    let origin = rtgi_origin(position, normal, correction);
+    let origin = rtgi_origin(position, normal, correction) + normal * lod_error;
     let source = batch.size + local_index;
     ray_work[source].a = vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal));
     ray_work[source].direction_or_level = surface_cache_pack_normal(direction);
@@ -132,7 +135,7 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
     if lane <= INACTIVE_BIN {
         var sum = start;
         for (var k = 0u; k < lane; k++) {
-            sum     += atomicLoad(&counts[k]);
+            sum         += atomicLoad(&counts[k]);
         }
         offsets[lane] = sum;
     }

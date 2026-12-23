@@ -67,23 +67,22 @@ fn projected_axis_separates_triangle_and_cell(
     triangle_max: f32,
     cell_center: vec2<f32>
 ) -> bool {
-    if (dot(axis, axis) <= VOXELIZER_NORMAL_EPSILON_SQUARED) {
+    if dot(axis, axis) <= VOXELIZER_NORMAL_EPSILON_SQUARED {
         return false;
     }
 
     let cell_projection = dot(cell_center, axis);
     let cell_radius = 0.5 * (abs(axis.x) + abs(axis.y));
 
-    return triangle_min > cell_projection + cell_radius + VOXELIZER_RASTER_EPSILON ||
-        triangle_max < cell_projection - cell_radius - VOXELIZER_RASTER_EPSILON;
+    return triangle_min > cell_projection + cell_radius + VOXELIZER_RASTER_EPSILON || triangle_max < cell_projection - cell_radius - VOXELIZER_RASTER_EPSILON;
 }
 
 fn dominant_axis(normal: vec3<f32>) -> u32 {
     let absolute_normal = abs(normal);
-    if (absolute_normal.x >= absolute_normal.y && absolute_normal.x >= absolute_normal.z) {
+    if absolute_normal.x >= absolute_normal.y && absolute_normal.x >= absolute_normal.z {
         return 0u;
     }
-    if (absolute_normal.y >= absolute_normal.z) {
+    if absolute_normal.y >= absolute_normal.z {
         return 1u;
     }
     return 2u;
@@ -137,18 +136,13 @@ fn meshlet_intersects_volume(meshlet: MeshletRecord, transform: mat4x4<f32>) -> 
     let local_center = (meshlet.bounds_min.xyz + meshlet.bounds_max.xyz) * 0.5;
     let local_extent = (meshlet.bounds_max.xyz - meshlet.bounds_min.xyz) * 0.5;
     let world_center = (transform * vec4<f32>(local_center, 1.0)).xyz;
-    let world_extent =
-        abs(transform[0].xyz) * local_extent.x +
-        abs(transform[1].xyz) * local_extent.y +
-        abs(transform[2].xyz) * local_extent.z;
+    let world_extent = abs(transform[0].xyz) * local_extent.x + abs(transform[1].xyz) * local_extent.y + abs(transform[2].xyz) * local_extent.z;
     let world_min = world_center - world_extent;
     let world_max = world_center + world_extent;
 
     let voxelization_params = scene_voxelizer_active_params();
     let volume_min = voxelization_params.grid_origin;
-    let volume_max =
-        voxelization_params.grid_origin +
-        vec3<f32>(f32(voxelization_params.resolution) * voxelization_params.voxel_size);
+    let volume_max = voxelization_params.grid_origin + vec3<f32>(f32(voxelization_params.resolution) * voxelization_params.voxel_size);
     return all(world_max >= volume_min) && all(world_min <= volume_max);
 }
 
@@ -158,12 +152,8 @@ fn mark_voxel(voxel_coord: vec3<i32>) {
         vec3<u32>(voxel_coord),
         voxelization_params
     );
-    let linear_index =
-        coord.x + voxelization_params.resolution *
-        (coord.y + voxelization_params.resolution * coord.z);
-    let word_index =
-        scene_voxel_clipmap_leaf_word_offset(SCENE_VOXEL_CLIP_LEVEL) +
-        (linear_index >> 5u);
+    let linear_index = coord.x + voxelization_params.resolution * (coord.y + voxelization_params.resolution * coord.z);
+    let word_index = scene_voxel_clipmap_leaf_word_offset(SCENE_VOXEL_CLIP_LEVEL) + (linear_index >> 5u);
     let bit_mask = 1u << (linear_index & 31u);
     atomicOr(&voxel_grid[word_index], bit_mask);
 }
@@ -190,14 +180,14 @@ fn prepare_raster_triangle(
     let voxelization_params = scene_voxelizer_active_params();
     let resolution_f = f32(voxelization_params.resolution);
 
-    if (any(triangle_max < vec3<f32>(0.0)) || any(triangle_min > vec3<f32>(resolution_f))) {
+    if any(triangle_max < vec3<f32>(0.0)) || any(triangle_min > vec3<f32>(resolution_f)) {
         return raster_triangle;
     }
 
     let edge0 = grid_triangle1 - grid_triangle0;
     let edge1 = grid_triangle2 - grid_triangle0;
     let triangle_normal = cross(edge0, edge1);
-    if (dot(triangle_normal, triangle_normal) <= VOXELIZER_NORMAL_EPSILON_SQUARED) {
+    if dot(triangle_normal, triangle_normal) <= VOXELIZER_NORMAL_EPSILON_SQUARED {
         return raster_triangle;
     }
 
@@ -255,14 +245,10 @@ fn prepare_raster_triangle(
     let raster_width = u32(projected_coord_max.x - projected_coord_min.x + 1);
     let raster_height = u32(projected_coord_max.y - projected_coord_min.y + 1);
 
-    raster_triangle.axis_interval0 =
-        vec4<f32>(projected_axis0, projected_interval0);
-    raster_triangle.axis_interval1 =
-        vec4<f32>(projected_axis1, projected_interval1);
-    raster_triangle.axis_interval2 =
-        vec4<f32>(projected_axis2, projected_interval2);
-    raster_triangle.plane =
-        vec4<f32>(projected_normal, depth_normal, plane_distance);
+    raster_triangle.axis_interval0 = vec4<f32>(projected_axis0, projected_interval0);
+    raster_triangle.axis_interval1 = vec4<f32>(projected_axis1, projected_interval1);
+    raster_triangle.axis_interval2 = vec4<f32>(projected_axis2, projected_interval2);
+    raster_triangle.plane = vec4<f32>(projected_normal, depth_normal, plane_distance);
     raster_triangle.bounds = vec4<u32>(
         vec2<u32>(projected_coord_min),
         raster_width,
@@ -280,50 +266,39 @@ fn rasterize_triangle_cell(triangle: RasterTriangle, cell_index: u32) {
     );
     let cell_center = vec2<f32>(projected_coord) + vec2<f32>(0.5);
 
-    if (
-        projected_axis_separates_triangle_and_cell(
+    if projected_axis_separates_triangle_and_cell(
             triangle.axis_interval0.xy,
             triangle.axis_interval0.z,
             triangle.axis_interval0.w,
             cell_center
-        ) ||
-        projected_axis_separates_triangle_and_cell(
+        ) || projected_axis_separates_triangle_and_cell(
             triangle.axis_interval1.xy,
             triangle.axis_interval1.z,
             triangle.axis_interval1.w,
             cell_center
-        ) ||
-        projected_axis_separates_triangle_and_cell(
+        ) || projected_axis_separates_triangle_and_cell(
             triangle.axis_interval2.xy,
             triangle.axis_interval2.z,
             triangle.axis_interval2.w,
             cell_center
-        )
-    ) {
+        ) {
         return;
     }
 
     let projected_normal = triangle.plane.xy;
     let depth_normal = triangle.plane.z;
-    let depth_center =
-        (triangle.plane.w - dot(projected_normal, cell_center)) / depth_normal;
-    let depth_radius =
-        0.5 * (abs(projected_normal.x) + abs(projected_normal.y)) / abs(depth_normal);
-    let unclamped_depth_min =
-        floor(depth_center - depth_radius - VOXELIZER_RASTER_EPSILON);
-    let unclamped_depth_max =
-        floor(depth_center + depth_radius + VOXELIZER_RASTER_EPSILON);
+    let depth_center = (triangle.plane.w - dot(projected_normal, cell_center)) / depth_normal;
+    let depth_radius = 0.5 * (abs(projected_normal.x) + abs(projected_normal.y)) / abs(depth_normal);
+    let unclamped_depth_min = floor(depth_center - depth_radius - VOXELIZER_RASTER_EPSILON);
+    let unclamped_depth_max = floor(depth_center + depth_radius + VOXELIZER_RASTER_EPSILON);
     let max_coord_f = f32(scene_voxelizer_active_params().resolution - 1u);
-    if (unclamped_depth_max < 0.0 || unclamped_depth_min > max_coord_f) {
+    if unclamped_depth_max < 0.0 || unclamped_depth_min > max_coord_f {
         return;
     }
 
     let depth_min = i32(clamp(unclamped_depth_min, 0.0, max_coord_f));
     let depth_max = i32(clamp(unclamped_depth_max, 0.0, max_coord_f));
-    for (
-        var depth_coord = depth_min;
-        depth_coord <= depth_max;
-        depth_coord = depth_coord + 1
+    for (var depth_coord = depth_min; depth_coord <= depth_max; depth_coord = depth_coord + 1
     ) {
         mark_voxel(
             compose_voxel_coord(projected_coord, depth_coord, triangle.metadata.x)
@@ -337,37 +312,24 @@ fn cs(
     @builtin(local_invocation_index) lane_index: u32
 ) {
     let dispatch_width = min(atomicLoad(&voxel_dispatch_count), 65535u);
-    let meshlet_instance_index =
-        workgroup_id.x + workgroup_id.y * dispatch_width;
+    let meshlet_instance_index = workgroup_id.x + workgroup_id.y * dispatch_width;
 
-    if (lane_index == 0u) {
+    if lane_index == 0u {
         active_meshlet_valid = 0u;
 
-        if (
-            meshlet_instance_index < atomicLoad(&voxel_dispatch_count) &&
-            meshlet_instance_index < arrayLength(&meshlet_instances)
-        ) {
+        if meshlet_instance_index < atomicLoad(&voxel_dispatch_count) && meshlet_instance_index < arrayLength(&meshlet_instances) {
             let meshlet_instance = meshlet_instances[meshlet_instance_index];
             let object_instance_index = meshlet_instance.object_instance_index;
             let meshlet_index_value = meshlet_instance.meshlet_index;
 
-            if (
-                object_instance_index < arrayLength(&object_instances) &&
-                meshlet_index_value < arrayLength(&meshlets)
-            ) {
+            if object_instance_index < arrayLength(&object_instances) && meshlet_index_value < arrayLength(&meshlets) {
                 let entity_row = get_entity_row(object_instances[object_instance_index].row);
-                if (entity_row < arrayLength(&entity_index_lookup)) {
+                if entity_row < arrayLength(&entity_index_lookup) {
                     let entity_index = entity_index_lookup[entity_row];
-                    if (
-                        entity_index != INVALID_IDX &&
-                        entity_index < arrayLength(&entity_transforms)
-                    ) {
+                    if entity_index != INVALID_IDX && entity_index < arrayLength(&entity_transforms) {
                         let meshlet = meshlets[meshlet_index_value];
                         let transform = entity_transforms[entity_index].transform;
-                        if (
-                            meshlet.vertex_count <= VOXELIZER_MAX_MESHLET_VERTICES &&
-                            meshlet_intersects_volume(meshlet, transform)
-                        ) {
+                        if meshlet_vertex_count(meshlet) <= VOXELIZER_MAX_MESHLET_VERTICES && meshlet_intersects_volume(meshlet, transform) {
                             active_meshlet = meshlet;
                             active_transform = transform;
                             active_meshlet_valid = 1u;
@@ -379,25 +341,19 @@ fn cs(
     }
 
     let meshlet_is_valid = workgroupUniformLoad(&active_meshlet_valid) != 0u;
-    if (!meshlet_is_valid) {
+    if !meshlet_is_valid {
         return;
     }
 
     active_grid_vertices[lane_index] = vec4<f32>(0.0);
-    if (lane_index < active_meshlet.vertex_count) {
+    if lane_index < meshlet_vertex_count(active_meshlet) {
         let vertex_offset = active_meshlet.vertex_offset;
         let meshlet_vertex_stream_length = arrayLength(&meshlet_vertices);
-        if (
-            vertex_offset <= meshlet_vertex_stream_length &&
-            meshlet_vertex_stream_length - vertex_offset > lane_index
-        ) {
+        if vertex_offset <= meshlet_vertex_stream_length && meshlet_vertex_stream_length - vertex_offset > lane_index {
             let vertex_index = meshlet_vertices[vertex_offset + lane_index];
-            if (vertex_index < arrayLength(&vertex_buffer)) {
-                let world_position =
-                    (active_transform * vertex_position4(vertex_buffer[vertex_index])).xyz;
-                let grid_position =
-                    (world_position - scene_voxelizer_active_params().grid_origin) /
-                    scene_voxelizer_active_params().voxel_size;
+            if vertex_index < arrayLength(&vertex_buffer) {
+                let world_position = (active_transform * vertex_position4(vertex_buffer[vertex_index])).xyz;
+                let grid_position = (world_position - scene_voxelizer_active_params().grid_origin) / scene_voxelizer_active_params().voxel_size;
                 active_grid_vertices[lane_index] = vec4<f32>(grid_position, 1.0);
             }
         }
@@ -406,31 +362,18 @@ fn cs(
     let triangle_count = workgroupUniformLoad(&active_meshlet.triangle_count);
     let triangle_stream_length = arrayLength(&meshlet_triangles);
 
-    for (
-        var batch_start = 0u;
-        batch_start < triangle_count;
-        batch_start = batch_start + VOXELIZER_WORKGROUP_SIZE
+    for (var batch_start = 0u; batch_start < triangle_count; batch_start = batch_start + VOXELIZER_WORKGROUP_SIZE
     ) {
         let triangle_index = batch_start + lane_index;
         var raster_triangle = empty_raster_triangle();
 
-        if (triangle_index < triangle_count) {
+        if triangle_index < triangle_count {
             let triangle_offset = active_meshlet.triangle_offset + triangle_index * 3u;
-            if (
-                triangle_offset <= triangle_stream_length &&
-                triangle_stream_length - triangle_offset >= 3u
-            ) {
+            if triangle_offset <= triangle_stream_length && triangle_stream_length - triangle_offset >= 3u {
                 let local_index0 = meshlet_triangles[triangle_offset + 0u];
                 let local_index1 = meshlet_triangles[triangle_offset + 1u];
                 let local_index2 = meshlet_triangles[triangle_offset + 2u];
-                if (
-                    local_index0 < active_meshlet.vertex_count &&
-                    local_index1 < active_meshlet.vertex_count &&
-                    local_index2 < active_meshlet.vertex_count &&
-                    active_grid_vertices[local_index0].w != 0.0 &&
-                    active_grid_vertices[local_index1].w != 0.0 &&
-                    active_grid_vertices[local_index2].w != 0.0
-                ) {
+                if local_index0 < meshlet_vertex_count(active_meshlet) && local_index1 < meshlet_vertex_count(active_meshlet) && local_index2 < meshlet_vertex_count(active_meshlet) && active_grid_vertices[local_index0].w != 0.0 && active_grid_vertices[local_index1].w != 0.0 && active_grid_vertices[local_index2].w != 0.0 {
                     raster_triangle = prepare_raster_triangle(
                         active_grid_vertices[local_index0].xyz,
                         active_grid_vertices[local_index1].xyz,
@@ -447,38 +390,27 @@ fn cs(
         // An inclusive workgroup scan turns the 64 per-triangle rectangles into one contiguous
         // cell stream. All lanes then share the aggregate work instead of waiting for the lane
         // that happened to receive the largest projected triangle.
-        for (
-            var scan_offset = 1u;
-            scan_offset < VOXELIZER_WORKGROUP_SIZE;
-            scan_offset = scan_offset << 1u
+        for (var scan_offset = 1u; scan_offset < VOXELIZER_WORKGROUP_SIZE; scan_offset = scan_offset << 1u
         ) {
             var prefix_add = 0u;
-            if (lane_index >= scan_offset) {
+            if lane_index >= scan_offset {
                 prefix_add = active_raster_prefix[lane_index - scan_offset];
             }
             workgroupBarrier();
-            active_raster_prefix[lane_index] =
-                active_raster_prefix[lane_index] + prefix_add;
+            active_raster_prefix[lane_index] = active_raster_prefix[lane_index] + prefix_add;
             workgroupBarrier();
         }
 
-        let batch_cell_count =
-            active_raster_prefix[VOXELIZER_WORKGROUP_SIZE - 1u];
-        for (
-            var work_index = lane_index;
-            work_index < batch_cell_count;
-            work_index = work_index + VOXELIZER_WORKGROUP_SIZE
+        let batch_cell_count = active_raster_prefix[VOXELIZER_WORKGROUP_SIZE - 1u];
+        for (var work_index = lane_index; work_index < batch_cell_count; work_index = work_index + VOXELIZER_WORKGROUP_SIZE
         ) {
             var lower_bound = 0u;
             var upper_bound = VOXELIZER_WORKGROUP_SIZE;
-            for (
-                var search_step = 0u;
-                search_step < 7u;
-                search_step = search_step + 1u
+            for (var search_step = 0u; search_step < 7u; search_step = search_step + 1u
             ) {
-                if (lower_bound < upper_bound) {
+                if lower_bound < upper_bound {
                     let midpoint = (lower_bound + upper_bound) >> 1u;
-                    if (active_raster_prefix[midpoint] <= work_index) {
+                    if active_raster_prefix[midpoint] <= work_index {
                         lower_bound = midpoint + 1u;
                     } else {
                         upper_bound = midpoint;
@@ -488,7 +420,7 @@ fn cs(
 
             let triangle_slot = lower_bound;
             var triangle_cell_offset = 0u;
-            if (triangle_slot > 0u) {
+            if triangle_slot > 0u {
                 triangle_cell_offset = active_raster_prefix[triangle_slot - 1u];
             }
             rasterize_triangle_cell(

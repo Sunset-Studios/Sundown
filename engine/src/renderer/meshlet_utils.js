@@ -95,6 +95,7 @@ export function transform_meshlet_group_record(record, descriptor) {
 
   return {
     ...record,
+    error: (record.error ?? 0) * matrix_max_scale(world_matrix),
     center: transform_position(record.center, world_matrix),
     radius: record.radius * matrix_max_scale(world_matrix),
     bounds_min: transformed_bounds.bounds_min,
@@ -213,8 +214,7 @@ export function sort_meshlets_spatially(meshlets, primitive_bounds) {
         if (extent[i] <= 1e-8) {
           normalized_center[i] = 0.5;
         } else {
-          normalized_center[i] =
-            (meshlet.center[i] - primitive_bounds.min[i]) / extent[i];
+          normalized_center[i] = (meshlet.center[i] - primitive_bounds.min[i]) / extent[i];
         }
       }
 

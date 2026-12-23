@@ -1,11 +1,13 @@
 struct MeshletRecord {
     vertex_offset: u32,
-    vertex_count: u32,
+    vertex_count_and_error: u32,
     triangle_offset: u32,
     triangle_count: u32,
     center_radius: vec4<f32>,
-    bounds_min: vec4<f32>,
-    bounds_max: vec4<f32>,
+    bounds_min: vec3<f32>,
+    transition: u32,
+    bounds_max: vec3<f32>,
+    replacement: u32,
     normal_cone: vec4<f32>,
 };
 
@@ -28,9 +30,26 @@ struct MeshletInstance {
     meshlet_index: u32,
 };
 
+// Persistent per-view leaf lanes. One-based IDs reserve zero for retired or uninitialized lanes.
+struct ShadowMeshletSelection {
+    object_instance_index: u32,
+    current_id: u32,
+    previous_id: u32,
+};
+
+// The indirect header shares a binding with the unculled shadow selection.
+struct ShadowDrawInput {
+    command: MeshletDrawCommandNoAtomics,
+    selection: array<ShadowMeshletSelection>,
+};
+
 const MESHLET_TRIANGLE_BITS: u32 = 8u;
 const MESHLET_TRIANGLE_MASK: u32 = 0xffu;
 const MESHLET_EPSILON: f32 = 0.00001;
+
+fn meshlet_vertex_count(meshlet: MeshletRecord) -> u32 {
+    return meshlet.vertex_count_and_error & 0xffffu;
+}
 
 fn meshlet_object_index(entry: vec4<u32>) -> u32 {
     return entry.x;

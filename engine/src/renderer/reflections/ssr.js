@@ -70,7 +70,7 @@ class ReflectionBatch extends RayTraceBatch {
   constructor(index, start) {
     super(`reflection_${index}`, start, false, true);
     this.prepare_name = `reflection_${index}_ssr`;
-    this.prepare_pass = { shader_setup: hybrid_shader, inputs: Array(8), outputs: Array(2) };
+    this.prepare_pass = { shader_setup: hybrid_shader, inputs: Array(9), outputs: Array(2) };
   }
 
   add_passes(graph, rtgi, smra, hzb, output) {
@@ -86,6 +86,7 @@ class ReflectionBatch extends RayTraceBatch {
     inputs[5] = this.prepare_pass.outputs[1] = cache.ray_work;
     inputs[6] = frame.depth;
     inputs[7] = frame.motion;
+    inputs[8] = frame.albedo;
     graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute);
     this.add_trace(graph, cache, frame);
     this.add_shade(graph, cache, frame, output);

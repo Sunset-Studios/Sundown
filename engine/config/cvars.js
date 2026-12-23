@@ -10,6 +10,7 @@ import {
 export const EngineCVars = Object.freeze({
   Renderer: Object.freeze({
     RenderStrategy: "renderer.strategy",
+    ClusterLodPixels: "renderer.cluster_lod.pixels",
     DepthPrepassEnabled: "renderer.depth_prepass.enabled",
     ShadowsEnabled: "renderer.shadows.enabled",
     SceneVoxelizerEnabled: "renderer.scene_voxelizer.enabled",
@@ -40,6 +41,13 @@ export const engine_cvar_config = Object.freeze({
         pt: RenderStrategyType.PathTracing,
       },
       description: "Selects the active renderer strategy.",
+    },
+    {
+      name: EngineCVars.Renderer.ClusterLodPixels,
+      type: CVarType.Number,
+      default_value: 0.5,
+      validate: (value) => Number.isFinite(value) && value >= 0,
+      description: "Maximum projected cluster LOD error in pixels. Zero disables adaptive LOD.",
     },
     {
       name: EngineCVars.Renderer.DepthPrepassEnabled,

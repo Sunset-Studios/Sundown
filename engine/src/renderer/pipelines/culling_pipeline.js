@@ -1,3 +1,5 @@
+import { EngineCVars } from "../../../config/cvars.js";
+import { CVarSystem } from "../../core/cvar_system.js";
 import { SharedViewBuffer } from "../../core/shared_data.js";
 import { FrustumCuller } from "../cull/frustum_culler.js";
 import { OcclusionCuller } from "../cull/occlusion_culler.js";
@@ -30,6 +32,15 @@ const meshlet_frustum_cull_shader_setup = {
   pipeline_shaders: {
     compute: {
       path: "visibility/cull_meshlet_frustum.wgsl",
+    },
+  },
+};
+
+const shadow_selection_shader_setup = {
+  pipeline_shaders: {
+    compute: {
+      path: "visibility/cull_meshlet_frustum.wgsl",
+      defines: { SHADOWS_ENABLED: true },
     },
   },
 };
@@ -76,6 +87,8 @@ function get_meshlet_stats_buffer_force(buffer_name, force_recreate) {
 
 export class CullingPipeline {
   hzb_image = null;
+  frustum_params = new Uint32Array(4);
+  frustum_params_float = new Float32Array(this.frustum_params.buffer);
   frustum_culler = null;
   occlusion_culler = null;
 
@@ -195,10 +208,12 @@ export class CullingPipeline {
       entity_index_lookup,
       entity_flags,
       meshlet_buffer,
+      shadows_enabled = false,
       force_recreate,
     }
   ) {
     const culling_pass_outputs = this._create_pass_resources(render_graph, {
+      shadows_enabled,
       current_view,
       meshlet_draw_count,
       force_recreate,
@@ -212,7 +227,7 @@ export class CullingPipeline {
 
     const meshlet_frustum_params = render_graph.create_buffer({
       name: `meshlet_frustum_params_view_${current_view}`,
-      raw_data: new Uint32Array([current_view, meshlet_draw_count, 0, 0]),
+      size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -258,9 +273,10 @@ export class CullingPipeline {
         RenderPassFlags.GraphLocal,
         {},
         (graph, frame_data) => {
-          graph
-            .get_physical_buffer(meshlet_frustum_params)
-            .write(new Uint32Array([current_view, meshlet_draw_count, 0, 0]));
+          this.frustum_params[0] = current_view;
+          this.frustum_params[1] = meshlet_draw_count;
+          this.frustum_params_float[2] = CVarSystem.get(EngineCVars.Renderer.ClusterLodPixels, 0.5);
+          graph.get_physical_buffer(meshlet_frustum_params).write(this.frustum_params);
           graph
             .get_physical_buffer(culling_pass_outputs.meshlet_occlusion_params)
             .write(new Uint32Array([current_view, meshlet_list_capacity, 0, 0]));
@@ -285,7 +301,9 @@ export class CullingPipeline {
             frustum_meshlet_draw_args,
           ],
           outputs: [frustum_meshlet_list, frustum_meshlet_draw_args],
-          shader_setup: meshlet_frustum_cull_shader_setup,
+          shader_setup: shadows_enabled
+            ? shadow_selection_shader_setup
+            : meshlet_frustum_cull_shader_setup,
         },
         (graph, frame_data) => {
           const pass = graph.get_physical_pass(frame_data.current_pass);
@@ -402,7 +420,10 @@ export class CullingPipeline {
     };
   }
 
-  _create_pass_resources(render_graph, { current_view, meshlet_draw_count, force_recreate }) {
+  _create_pass_resources(
+    render_graph,
+    { shadows_enabled, current_view, meshlet_draw_count, force_recreate }
+  ) {
     const meshlet_list_capacity = Math.max(meshlet_draw_count, 1);
     const frustum_meshlet_list_name = `frustum_meshlet_list_view_${current_view}`;
     const occlusion_meshlet_list_name = `occlusion_meshlet_list_view_${current_view}`;
@@ -426,6 +447,14 @@ export class CullingPipeline {
       force_recreate ||
       (existing_occlusion_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size;
 
+    // Keep the 16-byte indirect command first. Shadow history follows it to stay within
+    // the storage binding limit, and survives the per-frame command reset.
+    const frustum_args_size = 16 + (shadows_enabled ? meshlet_list_capacity * 12 : 0);
+    const existing_args = ResourceCache.get().fetch(
+      CacheTypes.BUFFER,
+      Name.from(frustum_meshlet_draw_args_name)
+    );
+
     return {
       meshlet_list_capacity,
       frustum_meshlet_list: render_graph.create_buffer({
@@ -436,9 +465,9 @@ export class CullingPipeline {
       }),
       frustum_meshlet_draw_args: render_graph.create_buffer({
         name: frustum_meshlet_draw_args_name,
-        raw_data: new Uint32Array([124 * 3, 0, 0, 0]),
+        size: frustum_args_size,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT,
-        force: force_recreate,
+        force: force_recreate || (existing_args?.config.size ?? 0) < frustum_args_size,
       }),
       frustum_meshlet_stats: __DEV__
         ? render_graph.create_buffer({

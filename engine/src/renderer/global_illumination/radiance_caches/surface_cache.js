@@ -115,7 +115,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
       b_force_keep_pass: true,
     };
     this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_prepare`;
-    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(7), outputs: Array(1) };
+    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(8), outputs: Array(1) };
     this.execute_prepare = (graph, frame_data) =>
       graph
         .get_physical_pass(frame_data.current_pass)
@@ -139,6 +139,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     prepare[4] = frame.depth;
     prepare[5] = frame.normal;
     prepare[6] = frame.motion;
+    prepare[7] = frame.albedo;
     graph.add_pass(
       this.prepare_name,
       RenderPassFlags.Compute,

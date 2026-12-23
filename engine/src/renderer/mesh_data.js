@@ -357,7 +357,12 @@ export class MeshData {
     const meshlet_triangle_offset = this.meshlet_triangle_buffer_head;
     const meshlet_group_offset = this.meshlet_group_buffer_head;
 
-    this._resize_meshlet_data((meshlet_offset + upload.meshlets.length) * meshlet_stride);
+    const transition_offset = meshlet_offset + upload.meshlets.length;
+    const meshlet_end = transition_offset + (upload.transitions?.length ?? 0);
+    if (meshlet_end > 1 << 24) {
+      throw new RangeError(`Mesh ${mesh.name} exceeds the 24-bit visibility meshlet ID capacity`);
+    }
+    this._resize_meshlet_data(meshlet_end * meshlet_stride);
     this._resize_meshlet_vertex_data(meshlet_vertex_offset + upload.meshlet_vertices.length);
     this._resize_meshlet_triangle_data(meshlet_triangle_offset + upload.meshlet_triangles.length);
     this._resize_meshlet_group_data(
@@ -391,7 +396,9 @@ export class MeshData {
       const base = (meshlet_offset + i) * meshlet_stride;
 
       meshlet_view.setUint32(base + 0, meshlet_vertex_offset + meshlet.vertex_offset, true);
-      meshlet_view.setUint32(base + 4, meshlet.vertex_count, true);
+      // Pack the incoming cluster error as bfloat16 above the vertex count.
+      meshlet_view.setFloat32(base + 4, meshlet.lod_error ?? 0, true);
+      meshlet_view.setUint16(base + 4, meshlet.vertex_count, true);
       meshlet_view.setUint32(base + 8, meshlet_triangle_offset + meshlet.triangle_offset, true);
       meshlet_view.setUint32(base + 12, meshlet.triangle_count, true);
 
@@ -403,12 +410,20 @@ export class MeshData {
       meshlet_view.setFloat32(base + 32, meshlet.bounds_min[0], true);
       meshlet_view.setFloat32(base + 36, meshlet.bounds_min[1], true);
       meshlet_view.setFloat32(base + 40, meshlet.bounds_min[2], true);
-      meshlet_view.setFloat32(base + 44, 0.0, true);
+      meshlet_view.setUint32(
+        base + 44,
+        meshlet.transition ? transition_offset + meshlet.transition : 0,
+        true
+      );
 
       meshlet_view.setFloat32(base + 48, meshlet.bounds_max[0], true);
       meshlet_view.setFloat32(base + 52, meshlet.bounds_max[1], true);
       meshlet_view.setFloat32(base + 56, meshlet.bounds_max[2], true);
-      meshlet_view.setFloat32(base + 60, 0.0, true);
+      meshlet_view.setUint32(
+        base + 60,
+        meshlet.replacement ? meshlet_offset + meshlet.replacement : 0,
+        true
+      );
 
       meshlet_view.setFloat32(base + 64, meshlet.normal_cone_axis[0], true);
       meshlet_view.setFloat32(base + 68, meshlet.normal_cone_axis[1], true);
@@ -416,8 +431,18 @@ export class MeshData {
       meshlet_view.setFloat32(base + 76, meshlet.normal_cone_cutoff, true);
     }
 
+    for (let i = transition_offset; i < meshlet_end; i++) {
+      const transition = upload.transitions[i - transition_offset];
+      const base = i * meshlet_stride;
+      meshlet_view.setFloat32(base + 28, transition.error, true);
+      for (let axis = 0; axis < 3; axis++) {
+        meshlet_view.setFloat32(base + 32 + 4 * axis, transition.bounds_min[axis], true);
+        meshlet_view.setFloat32(base + 48 + 4 * axis, transition.bounds_max[axis], true);
+      }
+    }
+
     let meshlet_element_offset = meshlet_offset * meshlet_stride;
-    let meshlet_element_end = (meshlet_offset + upload.meshlets.length) * meshlet_stride;
+    let meshlet_element_end = meshlet_end * meshlet_stride;
     this.meshlet_buffer.write_raw(
       this.meshlet_data.subarray(meshlet_element_offset, meshlet_element_end),
       meshlet_element_offset
@@ -475,7 +500,7 @@ export class MeshData {
     }));
     mesh._set_meshlet_lods(meshlet_lods, upload.default_min_lod);
 
-    this.meshlet_buffer_head = meshlet_offset + upload.meshlets.length;
+    this.meshlet_buffer_head = meshlet_end;
     this.meshlet_vertex_buffer_head = meshlet_vertex_offset + upload.meshlet_vertices.length;
     this.meshlet_triangle_buffer_head = meshlet_triangle_offset + upload.meshlet_triangles.length;
     this.meshlet_group_buffer_head = meshlet_group_offset + upload.meshlet_groups.length;

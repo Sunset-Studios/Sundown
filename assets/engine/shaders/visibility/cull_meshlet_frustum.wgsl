@@ -1,10 +1,21 @@
 #include "common.wgsl"
 #include "visibility/visibility_common.wgsl"
 
+#if SHADOWS_ENABLED
+struct FrustumDrawResult {
+    command: MeshletDrawCommand,
+    selection: array<ShadowMeshletSelection>,
+};
+#else
+struct FrustumDrawResult {
+    command: MeshletDrawCommand,
+};
+#endif
+
 struct MeshletCullParams {
     view_index: u32,
     meshlet_count: u32,
-    _pad1: u32,
+    lod_pixels: f32,
     _pad2: u32,
 };
 
@@ -16,18 +27,49 @@ struct MeshletCullParams {
 @group(1) @binding(5) var<storage, read> meshlets: array<MeshletRecord>;
 @group(1) @binding(6) var<uniform> params: MeshletCullParams;
 @group(1) @binding(7) var<storage, read_write> out_visible_meshlets: array<vec4<u32>>;
-@group(1) @binding(8) var<storage, read_write> out_draw_command: array<MeshletDrawCommand>;
+@group(1) @binding(8) var<storage, read_write> frustum_result: FrustumDrawResult;
+
+// Transition-only records follow each mesh, reusing the radius slot for error to
+// stay within the existing storage binding budget.
+// Project against the nearest clip W of the entire nested transition box, not the
+// candidate meshlet. Sibling lanes must agree before any visibility rejection.
+fn select_cluster(leaf: u32, transform: mat4x4<f32>, scale: f32, view: ptr<function,View>) -> u32 {
+    var index = leaf;
+    var link = meshlets[index].transition;
+    if link == 0u || params.lod_pixels <= 0.0 {
+        return leaf;
+    }
+    let projection = view.projection_matrix;
+    let focal = abs(vec2<f32>(projection[0].x, projection[1].y)) * frame_info.resolution * 0.5;
+    let pixel_scale = max(focal.x, focal.y) * scale;
+    let clip_w = transpose(view.view_projection_matrix * transform)[3];
+    while link != 0u {
+        let node = meshlets[link - 1u];
+        let nearest = select(node.bounds_min.xyz, node.bounds_max.xyz, clip_w.xyz < vec3<f32>(0.0));
+        let depth = dot(clip_w, vec4<f32>(nearest, 1.0));
+        if depth <= 0.0 || node.center_radius.w * pixel_scale > params.lod_pixels * depth {
+            break;
+        }
+        let replacement = meshlets[index].replacement;
+        if replacement == 0u {
+            return INVALID_IDX;
+        }
+        index = replacement - 1u;
+        link = meshlets[index].transition;
+    }
+    return index;
+}
 
 fn is_in_frustum(center: vec4<f32>, radius: f32, view: ptr<function, View>) -> u32 {
     var visible = 1u;
 
     // Check all frustum planes
-    visible   *= u32(dot(view.frustum[0], center) > -radius);
-    visible   *= u32(dot(view.frustum[1], center) > -radius);
-    visible   *= u32(dot(view.frustum[2], center) > -radius);
-    visible   *= u32(dot(view.frustum[3], center) > -radius);
-    visible   *= u32(dot(view.frustum[4], center) > -radius);
-    visible   *= u32(dot(view.frustum[5], center) > -radius);
+    visible = visible * u32(dot(view.frustum[0], center) > -radius);
+    visible = visible * u32(dot(view.frustum[1], center) > -radius);
+    visible = visible * u32(dot(view.frustum[2], center) > -radius);
+    visible = visible * u32(dot(view.frustum[3], center) > -radius);
+    visible = visible * u32(dot(view.frustum[4], center) > -radius);
+    visible = visible * u32(dot(view.frustum[5], center) > -radius);
 
     return visible * u32(view.culling_enabled) + u32(1u - u32(view.culling_enabled));
 }
@@ -40,7 +82,7 @@ fn is_meshlet_backfacing(
     radius_world: f32,
     view: ptr<function, View>
 ) -> bool {
-    if (*view).culling_enabled == 0.0 || (object_instance.flags & OIF_DOUBLE_SIDED) != 0u || (entity_flags[entity_resolved] & EF_BILLBOARD) != 0u {
+    if view.culling_enabled == 0.0 || (object_instance.flags & OIF_DOUBLE_SIDED) != 0u || (entity_flags[entity_resolved] & EF_BILLBOARD) != 0u {
         return false;
     }
 
@@ -85,9 +127,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+#if SHADOWS_ENABLED
+    let previous = frustum_result.selection[meshlet_instance_index];
+    frustum_result.selection[meshlet_instance_index] = ShadowMeshletSelection(INVALID_IDX, 0u, 0u);
+#endif
     let meshlet_instance = meshlet_instances[meshlet_instance_index];
     let object_instance_index = meshlet_instance.object_instance_index;
-    let global_meshlet_index = meshlet_instance.meshlet_index;
+    var global_meshlet_index = meshlet_instance.meshlet_index;
     if object_instance_index >= arrayLength(&object_instances) || global_meshlet_index >= arrayLength(&meshlets) {
         return;
     }
@@ -107,6 +153,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let transform = entity_transforms[entity_resolved].transform;
     let scale = transform_max_scale(transform);
     var view = view_buffer[params.view_index];
+    if 0u == (entity_flags[entity_resolved] & EF_BILLBOARD) {
+        global_meshlet_index = select_cluster(global_meshlet_index, transform, scale, &view);
+    }
+#if SHADOWS_ENABLED
+    let previous_id = select(0u, previous.current_id, previous.object_instance_index == object_instance_index);
+    frustum_result.selection[meshlet_instance_index] = ShadowMeshletSelection(object_instance_index, global_meshlet_index + 1u, previous_id);
+#endif
+    if global_meshlet_index == INVALID_IDX {
+        return;
+    }
     let meshlet = meshlets[global_meshlet_index];
     let center_world = transform * vec4<f32>(meshlet.center_radius.xyz, 1.0);
     let radius_world = meshlet.center_radius.w * scale * 1.2;
@@ -126,6 +182,6 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let append_index = atomicAdd(&out_draw_command[0].instance_count, 1u);
+    let append_index = atomicAdd(&frustum_result.command.instance_count, 1u);
     out_visible_meshlets[append_index] = vec4<u32>(object_instance_index, global_meshlet_index, meshlet.triangle_count, 0u);
 }

@@ -471,6 +471,11 @@ fn resolve_visibility_fragment(input: ResolveVertexOutput) -> ResolveFragmentOut
     let weight = clamp(pow(min(1.0, alpha * 10.0) + 0.01, 3.0) * 1e8 * pow(1.0 - ndc_depth * 0.9, 3.0), 1e-2, 3e3);
     output.albedo = vec4<f32>(output.albedo.rgb * alpha, alpha) * weight;
 #else
+    // Negative lit opaque alpha carries the world-space gap to the full-detail ray geometry.
+    let lod_error = bitcast<f32>(meshlet.vertex_count_and_error & 0xffff0000u);
+    if lod_error > 0.0 && output.normal.w > 0.0 {
+        output.albedo.a = -lod_error * transform_max_scale(entity_transform.transform);
+    }
     output.motion_emissive.z = visibility_encode_position_correction(
         world_position0.xyz,
         face,

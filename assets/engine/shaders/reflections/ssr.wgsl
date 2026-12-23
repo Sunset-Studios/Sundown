@@ -17,6 +17,7 @@
 @group(1) @binding(5) var<storage, read_write> ray_work: array<RTGITraceWork>;
 @group(1) @binding(6) var depth_texture: texture_2d<f32>;
 @group(1) @binding(7) var motion_texture: texture_2d<f32>;
+@group(1) @binding(8) var albedo_texture: texture_2d<f32>;
 #endif
 
 // R2 steps decorrelate GGX directions from the four receiver phases without Halton loops.
@@ -187,7 +188,8 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
 #if BVH_REFLECTIONS
     if trace.z == 0.0 && depth < 1.0 {
-        let origin = rtgi_origin(position, normal, correction);
+        let lod_error = max(-textureLoad(albedo_texture, full_coord, 0).a, 0.0);
+        let origin = rtgi_origin(position, normal, correction) + normal * lod_error;
         let seed = hash(index ^ hash(u32(frame_info.frame_index)));
         let light_sample = uint_to_normalized_float(seed);
         ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(ray_dir), bitcast<u32>(light_sample));

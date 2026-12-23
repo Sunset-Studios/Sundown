@@ -2,6 +2,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { build_cluster_dag } from "./cluster_lod.js";
 import { MeshoptClusterizer } from "meshoptimizer/clusterizer";
 import {
   build_mesh_lod_indices,
@@ -20,7 +21,7 @@ const __dirname = path.dirname(__filename);
 
 const ASSET_ROOT = path.resolve(__dirname, "../assets");
 
-const GENERATOR_VERSION = 4;
+const GENERATOR_VERSION = 5;
 const DEFAULT_MAX_VERTICES = 64;
 const DEFAULT_MIN_TRIANGLES = 24;
 const DEFAULT_MAX_TRIANGLES = 124;
@@ -308,6 +309,28 @@ function process_primitive(document, primitive_index, primitive, settings, lod_s
     };
   });
 
+  if (
+    lods.length > 1 &&
+    lods[0].meshlets.length > 1 &&
+    !primitive.targets &&
+    primitive.attributes.JOINTS_0 === undefined
+  ) {
+    const attribute = (name) =>
+      primitive.attributes[name] === undefined
+        ? null
+        : read_accessor_to_float32(document, primitive.attributes[name]);
+    const { parents, groups } = build_cluster_dag(
+      lods[0].meshlets,
+      positions,
+      attribute("NORMAL"),
+      attribute("TEXCOORD_0"),
+      settings,
+      lod_settings
+    );
+    if (parents.length)
+      lods.push({ cluster_parents: true, meshlets: parents, meshlet_groups: groups });
+  }
+
   return {
     primitive: primitive_index,
     mode: primitive.mode ?? 4,
@@ -392,6 +415,8 @@ function build_output_payload(document, settings) {
 
         for (const meshlet of processed_lod.meshlets) {
           meshlet_records.push({
+            transition: meshlet.transition,
+            replacement: meshlet.replacement,
             vertex_offset: meshlet_vertex_records.length,
             vertex_count: meshlet.global_vertices.length,
             triangle_offset: meshlet_triangle_records.length,
@@ -409,6 +434,7 @@ function build_output_payload(document, settings) {
 
         for (const group of processed_lod.meshlet_groups) {
           meshlet_group_records.push({
+            error: group.error,
             meshlet_offset: primitive_meshlet_offset + group.local_meshlet_offset,
             meshlet_count: group.meshlet_count,
             center: group.center,
@@ -418,6 +444,15 @@ function build_output_payload(document, settings) {
           });
         }
 
+        if (processed_lod.cluster_parents) {
+          primitive_manifest.clusterParents = {
+            meshletOffset: primitive_meshlet_offset,
+            meshletCount: processed_lod.meshlets.length,
+            meshletGroupOffset: primitive_group_offset,
+            meshletGroupCount: processed_lod.meshlet_groups.length,
+          };
+          continue;
+        }
         primitive_manifest.lods.push({
           lod: processed_lod.lod,
           targetRatio: processed_lod.target_ratio,
@@ -494,12 +529,12 @@ function build_output_payload(document, settings) {
     view.setFloat32(base + 32, meshlet.bounds_min[0], true);
     view.setFloat32(base + 36, meshlet.bounds_min[1], true);
     view.setFloat32(base + 40, meshlet.bounds_min[2], true);
-    view.setFloat32(base + 44, 0.0, true);
+    view.setUint32(base + 44, meshlet.transition ?? 0, true);
 
     view.setFloat32(base + 48, meshlet.bounds_max[0], true);
     view.setFloat32(base + 52, meshlet.bounds_max[1], true);
     view.setFloat32(base + 56, meshlet.bounds_max[2], true);
-    view.setFloat32(base + 60, 0.0, true);
+    view.setUint32(base + 60, meshlet.replacement ?? 0, true);
 
     view.setFloat32(base + 64, meshlet.normal_cone_axis[0], true);
     view.setFloat32(base + 68, meshlet.normal_cone_axis[1], true);
@@ -513,7 +548,7 @@ function build_output_payload(document, settings) {
 
     view.setUint32(base + 0, group.meshlet_offset, true);
     view.setUint32(base + 4, group.meshlet_count, true);
-    view.setUint32(base + 8, 0, true);
+    view.setFloat32(base + 8, group.error ?? 0, true);
     view.setUint32(base + 12, 0, true);
 
     view.setFloat32(base + 16, group.center[0], true);
@@ -601,6 +636,8 @@ function process_gltf_file(gltf_path, settings) {
       if (primitive.skipped) {
         continue;
       }
+      meshlet_count += primitive.clusterParents?.meshletCount ?? 0;
+      group_count += primitive.clusterParents?.meshletGroupCount ?? 0;
       if (Array.isArray(primitive.lods)) {
         for (const lod of primitive.lods) {
           meshlet_count += lod.meshletCount;

@@ -474,6 +474,7 @@ export class DeferredShadingStrategy {
       // │    Eliminate objects outside the camera's view frustum                     │
       // └─────────────────────────────────────────────────────────────────────────────┘
       const culling_pass_outputs = this.culling_pipeline.add_frustum_cull_passes(render_graph, {
+        shadows_enabled,
         current_view,
         draw_count,
         meshlet_draw_count,
@@ -775,7 +776,7 @@ export class DeferredShadingStrategy {
           dense_lights_buffer: dense_lights,
           transforms_buffer: entity_transforms,
           object_instances: object_instances,
-          meshlet_instances: meshlet_instances,
+          frustum_meshlet_draw_args,
           meshlet_buffer,
           meshlet_vertex_buffer,
           meshlet_triangle_buffer,
