@@ -258,6 +258,7 @@ export class Renderer {
   render(delta_time) {
     profile_scope(frame_render_event_name, () => {
       this.advance_frame();
+      MeshData.cluster_pages.update(this.frame_number);
 
       this.render_graph.begin();
 

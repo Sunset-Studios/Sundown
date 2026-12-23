@@ -1,3 +1,4 @@
+import { block_indices, max_page_meshlets } from "../engine/src/renderer/cluster_pages.js";
 import { MeshoptSimplifier } from "meshoptimizer/simplifier";
 import {
   build_meshlets,
@@ -127,4 +128,45 @@ export function build_cluster_dag(leaves, positions, normals, uv, settings, lod_
     level = sort_meshlets_spatially(next, bounds);
   }
   return { parents, groups };
+}
+
+// Keep each transition atomic. Page-local offsets address packed u32 vertex IDs
+// followed by byte triangle indices and padding to the next four-byte range.
+export function pack_cluster_pages(parents, groups, archive) {
+  const pages = [];
+  let first = 0;
+  let vertices = 0;
+  let indices = 0;
+  function flush(end) {
+    const payload = Buffer.alloc(vertices * 4 + Math.ceil(indices / 4) * 4);
+    const vertex_ids = new Uint32Array(payload.buffer, payload.byteOffset, vertices);
+    for (let i = first; i < end; i++) {
+      const parent = parents[i];
+      vertex_ids.set(parent.global_vertices, parent.vertex_offset);
+      payload.set(parent.local_indices, vertices * 4 + parent.triangle_offset);
+    }
+    pages.push({ offset: archive.size, count: end - first });
+    archive.chunks.push(payload);
+    archive.size += payload.length;
+    first = end;
+    vertices = indices = 0;
+  }
+  for (const group of groups) {
+    const start = group.local_meshlet_offset;
+    const end = start + group.meshlet_count;
+    let count = 0;
+    for (let i = start; i < end; i++) count += parents[i].local_indices.length;
+    if (group.meshlet_count > max_page_meshlets || count > block_indices)
+      throw new RangeError("Cluster transition exceeds page capacity");
+    if (end - first > max_page_meshlets || indices + count > block_indices) flush(start);
+    for (let i = start; i < end; i++) {
+      const parent = parents[i];
+      parent.vertex_offset = vertices;
+      parent.triangle_offset = indices;
+      vertices += parent.global_vertices.length;
+      indices += parent.local_indices.length;
+    }
+  }
+  if (first < parents.length) flush(parents.length);
+  return pages;
 }

@@ -86,6 +86,7 @@ export function load_meshlet_sidecar_async(gltf_path) {
 
       return {
         manifest: bundle.manifest,
+        cluster_path: resolve_manifest_asset_path(manifest_path, bundle.manifest.clusterBinary),
         meshlet_view: new DataView(bundle.binary, bundle.manifest.sections.meshlets.offset),
         meshlet_vertices: new Uint32Array(
           bundle.binary,
@@ -735,10 +736,12 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
   const lods = [];
   const primitive_runs = [];
   const parent_runs = [];
+  const cluster_runs = [];
   const transitions = [];
 
   function append_range(descriptor, range_info, groups) {
     const primitive_meshlet_offset = meshlets.length;
+    const streamed = groups === transitions && range_info.pages;
     if (
       range_info.meshletOffset + range_info.meshletCount >
         sidecar.manifest.sections.meshlets.count ||
@@ -758,8 +761,10 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
         record.transition = 0;
         record.replacement = 0;
       }
-      vertex_count += record.vertex_count;
-      triangle_index_count += record.triangle_count * 3;
+      if (!streamed) {
+        vertex_count += record.vertex_count;
+        triangle_index_count += record.triangle_count * 3;
+      }
       meshlets.push(record);
     }
 
@@ -772,6 +777,7 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
       groups.push(group);
     }
 
+    if (streamed) return;
     primitive_runs.push({
       first: primitive_meshlet_offset,
       end: meshlets.length,
@@ -825,6 +831,16 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
     const parent_base = meshlets.length;
     const group_base = transitions.length;
     append_range(run.descriptor, run.range, transitions);
+    if (run.range.pages) {
+      cluster_runs.push({
+        path: sidecar.cluster_path,
+        range: run.range,
+        parent_base,
+        group_base,
+        vertex_base: run.descriptor.vertex_offset,
+        vertex_count: run.descriptor.vertex_count,
+      });
+    }
     rebase_cluster_links(
       meshlets,
       transitions,
@@ -878,6 +894,7 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
     meshlet_triangles,
     meshlet_groups,
     transitions,
+    cluster_runs,
     sections: lods[0].sections,
     lods,
     default_min_lod: manifest_mesh?.defaultMinLod,

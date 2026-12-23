@@ -1,3 +1,4 @@
+import { ClusterPages } from "./cluster_pages.js";
 import { Renderer } from "./renderer.js";
 import { Buffer } from "./buffer.js";
 import { Name } from "../utility/names.js";
@@ -28,6 +29,7 @@ const storage_usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
 export const vertex_stride = 32;
 
 export class MeshData {
+  static cluster_pages = new ClusterPages(this);
   static is_initialized = false;
   static name_to_index = new Map();
 
@@ -439,6 +441,15 @@ export class MeshData {
         meshlet_view.setFloat32(base + 32 + 4 * axis, transition.bounds_min[axis], true);
         meshlet_view.setFloat32(base + 48 + 4 * axis, transition.bounds_max[axis], true);
       }
+    }
+
+    if (upload.cluster_runs?.length) {
+      this.cluster_pages.register(
+        upload,
+        meshlet_offset,
+        transition_offset,
+        mesh.vertex_buffer_offset
+      );
     }
 
     let meshlet_element_offset = meshlet_offset * meshlet_stride;
