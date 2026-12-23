@@ -1,6 +1,9 @@
 import { EngineCVars } from "../../../config/cvars.js";
 import { CVarSystem } from "../../core/cvar_system.js";
 import { SharedViewBuffer } from "../../core/shared_data.js";
+import { ClusterFeedback } from "../cluster_pages.js";
+import { MeshData } from "../mesh_data.js";
+import { Renderer } from "../renderer.js";
 import { FrustumCuller } from "../cull/frustum_culler.js";
 import { OcclusionCuller } from "../cull/occlusion_culler.js";
 import { ResourceCache } from "../resource_cache.js";
@@ -86,6 +89,9 @@ function get_meshlet_stats_buffer_force(buffer_name, force_recreate) {
 }
 
 export class CullingPipeline {
+  cluster_feedback = [];
+  empty_draw = new Uint32Array([124 * 3, 0, 0, 0]);
+  empty_stats = new Uint32Array(4);
   hzb_image = null;
   frustum_params = new Uint32Array(4);
   frustum_params_float = new Float32Array(this.frustum_params.buffer);
@@ -225,6 +231,15 @@ export class CullingPipeline {
       meshlet_list_capacity,
     } = culling_pass_outputs;
 
+    const pages = MeshData.cluster_pages;
+    const feedback = (this.cluster_feedback[current_view] ??= new ClusterFeedback(pages));
+    const feedback_size = pages.feedback_size;
+    const feedback_offset = meshlet_draw_count * 16;
+    const collect_pages =
+      meshlet_draw_count > 0 &&
+      pages.sample_due &&
+      !feedback.busy &&
+      CVarSystem.get(EngineCVars.Renderer.ClusterLodPixels, 0.5) > 0;
     const meshlet_frustum_params = render_graph.create_buffer({
       name: `meshlet_frustum_params_view_${current_view}`,
       size: 16,
@@ -237,12 +252,10 @@ export class CullingPipeline {
         RenderPassFlags.GraphLocal,
         {},
         (graph, frame_data) => {
-          graph
-            .get_physical_buffer(frustum_meshlet_draw_args)
-            .write(new Uint32Array([124 * 3, 0, 0, 0]));
+          graph.get_physical_buffer(frustum_meshlet_draw_args).write(this.empty_draw);
           graph
             .get_physical_buffer(culling_pass_outputs.occlusion_meshlet_draw_args)
-            .write(new Uint32Array([124 * 3, 0, 0, 0]));
+            .write(this.empty_draw);
         }
       );
 
@@ -252,10 +265,10 @@ export class CullingPipeline {
           RenderPassFlags.GraphLocal,
           {},
           (graph, frame_data) => {
-            graph.get_physical_buffer(frustum_meshlet_stats).write(new Uint32Array([0, 0, 0, 0]));
+            graph.get_physical_buffer(frustum_meshlet_stats).write(this.empty_stats);
             graph
               .get_physical_buffer(culling_pass_outputs.occlusion_meshlet_stats)
-              .write(new Uint32Array([0, 0, 0, 0]));
+              .write(this.empty_stats);
           }
         );
       }
@@ -271,8 +284,15 @@ export class CullingPipeline {
       render_graph.add_pass(
         `init_meshlet_params_view_${current_view}`,
         RenderPassFlags.GraphLocal,
-        {},
-        (graph, frame_data) => {
+        collect_pages ? { outputs: [frustum_meshlet_list] } : {},
+        (graph, frame_data, encoder) => {
+          if (collect_pages)
+            encoder.clearBuffer(
+              graph.get_physical_buffer(frustum_meshlet_list).buffer,
+              feedback_offset,
+              feedback_size
+            );
+          this.frustum_params[3] = Number(collect_pages);
           this.frustum_params[0] = current_view;
           this.frustum_params[1] = meshlet_draw_count;
           this.frustum_params_float[2] = CVarSystem.get(EngineCVars.Renderer.ClusterLodPixels, 0.5);
@@ -310,6 +330,23 @@ export class CullingPipeline {
           pass.dispatch(Math.ceil(meshlet_draw_count / 64), 1, 1);
         }
       );
+
+      if (collect_pages) {
+        render_graph.add_pass(
+          `cluster_feedback_view_${current_view}`,
+          RenderPassFlags.GraphLocal,
+          { inputs: [frustum_meshlet_list] },
+          (graph, frame_data, encoder) => {
+            feedback.capture(
+              Renderer.get().device,
+              encoder,
+              graph.get_physical_buffer(frustum_meshlet_list).buffer,
+              feedback_offset,
+              feedback_size
+            );
+          }
+        );
+      }
 
       if (__DEV__ && frustum_meshlet_stats) {
         render_graph.add_pass(
@@ -431,7 +468,9 @@ export class CullingPipeline {
     const occlusion_meshlet_draw_args_name = `occlusion_meshlet_draw_args_view_${current_view}`;
     const frustum_meshlet_stats_name = `frustum_meshlet_stats_view_${current_view}`;
     const occlusion_meshlet_stats_name = `occlusion_meshlet_stats_view_${current_view}`;
+    // Both lists are GPU-written and count-limited. Size them without per-frame CPU mirrors.
     const required_meshlet_list_size = meshlet_list_capacity * 4 * Uint32Array.BYTES_PER_ELEMENT;
+    const frustum_size = required_meshlet_list_size + MeshData.cluster_pages.feedback_size;
     const existing_frustum_meshlet_list = ResourceCache.get().fetch(
       CacheTypes.BUFFER,
       Name.from(frustum_meshlet_list_name)
@@ -441,8 +480,7 @@ export class CullingPipeline {
       Name.from(occlusion_meshlet_list_name)
     );
     const frustum_meshlet_list_force =
-      force_recreate ||
-      (existing_frustum_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size;
+      force_recreate || (existing_frustum_meshlet_list?.config?.size ?? 0) < frustum_size;
     const occlusion_meshlet_list_force =
       force_recreate ||
       (existing_occlusion_meshlet_list?.config?.size ?? 0) < required_meshlet_list_size;
@@ -459,8 +497,8 @@ export class CullingPipeline {
       meshlet_list_capacity,
       frustum_meshlet_list: render_graph.create_buffer({
         name: frustum_meshlet_list_name,
-        raw_data: new Uint32Array(meshlet_list_capacity * 4),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        size: frustum_size / 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
         force: frustum_meshlet_list_force,
       }),
       frustum_meshlet_draw_args: render_graph.create_buffer({
@@ -481,7 +519,7 @@ export class CullingPipeline {
         : null,
       occlusion_meshlet_list: render_graph.create_buffer({
         name: occlusion_meshlet_list_name,
-        raw_data: new Uint32Array(meshlet_list_capacity * 4),
+        size: required_meshlet_list_size / 4,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         force: occlusion_meshlet_list_force,
       }),

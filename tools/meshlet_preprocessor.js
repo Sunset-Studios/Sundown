@@ -2,7 +2,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { build_cluster_dag } from "./cluster_lod.js";
+import { build_cluster_dag, pack_cluster_pages } from "./cluster_lod.js";
 import { MeshoptClusterizer } from "meshoptimizer/clusterizer";
 import {
   build_mesh_lod_indices,
@@ -21,7 +21,7 @@ const __dirname = path.dirname(__filename);
 
 const ASSET_ROOT = path.resolve(__dirname, "../assets");
 
-const GENERATOR_VERSION = 5;
+const GENERATOR_VERSION = 6;
 const DEFAULT_MAX_VERTICES = 64;
 const DEFAULT_MIN_TRIANGLES = 24;
 const DEFAULT_MAX_TRIANGLES = 124;
@@ -364,6 +364,7 @@ function build_output_payload(document, settings) {
     sections: {},
   };
 
+  const archive = { chunks: [], size: 0 };
   const meshlet_records = [];
   const meshlet_vertex_records = [];
   const meshlet_triangle_records = [];
@@ -413,13 +414,16 @@ function build_output_payload(document, settings) {
         const primitive_triangle_offset = meshlet_triangle_records.length;
         const primitive_group_offset = meshlet_group_records.length;
 
+        const pages = processed_lod.cluster_parents
+          ? pack_cluster_pages(processed_lod.meshlets, processed_lod.meshlet_groups, archive)
+          : null;
         for (const meshlet of processed_lod.meshlets) {
           meshlet_records.push({
             transition: meshlet.transition,
             replacement: meshlet.replacement,
-            vertex_offset: meshlet_vertex_records.length,
+            vertex_offset: pages ? meshlet.vertex_offset : meshlet_vertex_records.length,
             vertex_count: meshlet.global_vertices.length,
-            triangle_offset: meshlet_triangle_records.length,
+            triangle_offset: pages ? meshlet.triangle_offset : meshlet_triangle_records.length,
             triangle_count: meshlet.local_indices.length / 3,
             center: meshlet.center,
             radius: meshlet.radius,
@@ -428,8 +432,10 @@ function build_output_payload(document, settings) {
             normal_cone_axis: meshlet.normal_cone_axis,
             normal_cone_cutoff: meshlet.normal_cone_cutoff,
           });
-          meshlet_vertex_records.push(...meshlet.global_vertices);
-          meshlet_triangle_records.push(...meshlet.local_indices);
+          if (!pages) {
+            meshlet_vertex_records.push(...meshlet.global_vertices);
+            meshlet_triangle_records.push(...meshlet.local_indices);
+          }
         }
 
         for (const group of processed_lod.meshlet_groups) {
@@ -446,6 +452,7 @@ function build_output_payload(document, settings) {
 
         if (processed_lod.cluster_parents) {
           primitive_manifest.clusterParents = {
+            pages,
             meshletOffset: primitive_meshlet_offset,
             meshletCount: processed_lod.meshlets.length,
             meshletGroupOffset: primitive_group_offset,
@@ -595,6 +602,7 @@ function build_output_payload(document, settings) {
   return {
     manifest,
     binary: Buffer.from(binary),
+    pages: Buffer.concat(archive.chunks),
   };
 }
 
@@ -605,7 +613,11 @@ function should_skip_generation(manifest_path, binary_path, source_hash) {
 
   try {
     const manifest = JSON.parse(fs.readFileSync(manifest_path, "utf8"));
-    return manifest?.source?.hash === source_hash;
+    return (
+      manifest?.source?.hash === source_hash &&
+      (!manifest.clusterBinary ||
+        fs.existsSync(path.join(path.dirname(manifest_path), manifest.clusterBinary)))
+    );
   } catch (error) {
     return false;
   }
@@ -626,8 +638,13 @@ function process_gltf_file(gltf_path, settings) {
   const output = build_output_payload(document, settings);
   output.manifest.binary = path.basename(binary_path);
 
-  fs.writeFileSync(manifest_path, JSON.stringify(output.manifest, null, 2));
+  if (output.pages.length) {
+    const page_path = gltf_path.replace(/\.gltf$/i, ".clusters.meshlet.bin");
+    output.manifest.clusterBinary = path.basename(page_path);
+    fs.writeFileSync(page_path, output.pages);
+  }
   fs.writeFileSync(binary_path, output.binary);
+  fs.writeFileSync(manifest_path, JSON.stringify(output.manifest, null, 2));
 
   let meshlet_count = 0;
   let group_count = 0;

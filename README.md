@@ -94,8 +94,10 @@ and report details.
   cluster LOD DAGs for static glTF triangle primitives. At LOD 0 the GPU selects
   detail per view, with locked group boundaries to prevent cracks. Set
   `renderer.cluster_lod.pixels` to tune the projected error budget (default `0.5`,
-  `0` for full detail). Parents load with the meshlet sidecar and cost additional
-  memory. Shadows follow the same cluster selection, including off-screen casters.
+  `0` for full detail). Parent indices stream on GPU demand into a 16 MiB cache;
+  finer geometry stays visible until all inputs for a transition are resident.
+  Deploy the cooked `*.clusters.meshlet.bin` files alongside the meshlet sidecars
+  and enable HTTP byte ranges. Shadows share selection, including off-screen casters.
   Explicit coarser mesh LODs and voxelization keep fixed geometry.
 - **Materials and assets:** built-in PBR shaders, custom shader materials,
   pseudo-bindless texture pools and material tables, glTF scene loading, and KTX2

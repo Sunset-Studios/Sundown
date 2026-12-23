@@ -16,7 +16,14 @@ struct MeshletCullParams {
     view_index: u32,
     meshlet_count: u32,
     lod_pixels: f32,
-    _pad2: u32,
+    collect_pages: u32,
+};
+
+// Keep the same vec4 storage layout for occlusion. A suffix after the visible
+// capacity holds feedback without consuming a ninth storage binding.
+struct VisibleEntry {
+    draw: vec3<u32>,
+    requests: atomic<u32>,
 };
 
 @group(1) @binding(0) var<storage, read> entity_transforms: array<EntityTransform>;
@@ -26,7 +33,7 @@ struct MeshletCullParams {
 @group(1) @binding(4) var<storage, read> entity_flags: array<u32>;
 @group(1) @binding(5) var<storage, read> meshlets: array<MeshletRecord>;
 @group(1) @binding(6) var<uniform> params: MeshletCullParams;
-@group(1) @binding(7) var<storage, read_write> out_visible_meshlets: array<vec4<u32>>;
+@group(1) @binding(7) var<storage, read_write> out_visible_meshlets: array<VisibleEntry>;
 @group(1) @binding(8) var<storage, read_write> frustum_result: FrustumDrawResult;
 
 // Transition-only records follow each mesh, reusing the radius slot for error to
@@ -51,6 +58,13 @@ fn select_cluster(leaf: u32, transform: mat4x4<f32>, scale: f32, view: ptr<funct
             break;
         }
         let replacement = meshlets[index].replacement;
+        if params.collect_pages != 0u && replacement == node.triangle_offset + 1u && node.vertex_offset != 0u {
+            let page_id = (node.vertex_offset & 0x7fffffffu) - 1u;
+            atomicOr(&out_visible_meshlets[params.meshlet_count + (page_id >> 5u)].requests, 1u << (page_id & 31u));
+        }
+        if node.vertex_offset >= 0x80000000u {
+            break;
+        }
         if replacement == 0u {
             return INVALID_IDX;
         }
@@ -183,5 +197,5 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let append_index = atomicAdd(&frustum_result.command.instance_count, 1u);
-    out_visible_meshlets[append_index] = vec4<u32>(object_instance_index, global_meshlet_index, meshlet.triangle_count, 0u);
+    out_visible_meshlets[append_index].draw = vec3<u32>(object_instance_index, global_meshlet_index, meshlet.triangle_count);
 }
