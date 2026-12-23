@@ -244,6 +244,7 @@ export class SceneSettingsPanel extends SimulationLayer {
     if (!this.is_visible) return;
 
     const active_scene = this.scene_switcher.scenes[this.scene_switcher.current_scene_index];
+    if (active_scene?.show_scene_settings === false) return;
     // Draw a panel cursor only when the scene isn't already drawing one for its own tools.
     if (active_scene?.dev_cursor_enabled && !active_scene.dev_cursor_visible) {
       UI.cursor(cursor_config);

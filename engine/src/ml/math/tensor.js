@@ -28,6 +28,7 @@ export class Tensor {
 
   // Instance properties.
   id = null;
+  generation = 0;
   shape = null;
   size = 0;
   data = null;
@@ -43,20 +44,32 @@ export class Tensor {
    */
   initialize(data, shape, batch_size = 1, ArrayType = Float32Array) {
     this.batch_size = batch_size;
-    this.shape = shape;
+    this.shape = Tensor.normalize_shape(shape);
     this.size = Tensor.sample_size(shape);
+    if (
+      !Number.isSafeInteger(batch_size) ||
+      batch_size < 1 ||
+      this.shape.some((dim) => !Number.isSafeInteger(dim) || dim < 1) ||
+      !Number.isSafeInteger(this.batched_length)
+    )
+      throw new RangeError(`Invalid tensor dimensions: ${shape}, batch ${batch_size}`);
     this.array_type = ArrayType;
 
     if (data instanceof ArrayType) {
       this.data = data;
     } else if (data instanceof ArrayBuffer) {
       this.data = new ArrayType(data);
-    } else if (Array.isArray(data)) {
+    } else if (Array.isArray(data) || ArrayBuffer.isView(data)) {
       this.data = new ArrayType(data);
     } else {
       // Allocate a new typed array initialized to zeros.
       this.data = new ArrayType(this.size * this.batch_size);
     }
+
+    if (this.data.length !== this.batched_length)
+      throw new Error(
+        `Tensor data length ${this.data.length} does not match expected ${this.batched_length}`
+      );
 
     // Only assign a new ID if this is a completely new instance.
     if (this.id === null) {
@@ -66,6 +79,7 @@ export class Tensor {
     // Mark this tensor as non-persistent by default.
     Tensor.persistent_flags[this.id] = false;
     Tensor.allocated_flags[this.id] = true;
+    this.generation++;
 
     Tensor.debug_log_tensor(this.id, "initialize");
   }
@@ -260,8 +274,8 @@ export class Tensor {
    * @param {number} size - the size of the tensor data to copy.
    * @returns {Tensor} the copied tensor.
    */
-  copy(a, offset = 0, size = null) {
-    return MLOps.copy(a, this, offset, size);
+  copy(a, offset = 0, size = null, source_offset = 0) {
+    return MLOps.copy(a, this, offset, size, source_offset);
   }
 
   /**
@@ -385,9 +399,10 @@ export class Tensor {
   static create(data, shape, batch_size = 1, ArrayType = Float32Array) {
     if (Tensor.free_list.length > 0) {
       // Recycle an existing tensor.
-      const tensor_id = Tensor.free_list.pop();
+      const tensor_id = Tensor.free_list.at(-1);
       const tensor = Tensor.pool[tensor_id];
       tensor.initialize(data, shape, batch_size, ArrayType);
+      Tensor.free_list.pop();
       return tensor;
     } else {
       // No free tensor available: create a new one.
@@ -475,7 +490,7 @@ export class Tensor {
     ArrayType = Float32Array
   ) {
     if (initializer === TensorInitializer.UNIFORM) {
-      return Tensor.random(shape, batch_size, ArrayType);
+      return Tensor.random(shape, 1, batch_size, ArrayType);
     } else if (initializer === TensorInitializer.HE) {
       return Tensor.random_he(shape, batch_size, ArrayType);
     } else if (initializer === TensorInitializer.GLOROT) {
@@ -501,20 +516,18 @@ export class Tensor {
     if (reference_tensor === null) {
       reference_tensor = tensors[0];
     }
-    const result = Tensor.zeros(
-      reference_tensor.shape,
-      tensors.length * reference_tensor.batch_size
-    );
-    for (let i = 0; i < tensors.length; i++) {
-      if (immediate) {
-        result.data.set(tensors[i].data, i * reference_tensor.length * reference_tensor.batch_size);
-      } else {
-        result.copy(
-          tensors[i],
-          i * reference_tensor.length * reference_tensor.batch_size,
-          tensors[i].length * tensors[i].batch_size
-        );
-      }
+    let batch_size = 0;
+    for (const tensor of tensors) {
+      if (!Tensor.shapes_equal(tensor.shape, reference_tensor.shape))
+        throw new Error("Stack requires equal sample shapes");
+      batch_size += tensor.batch_size;
+    }
+    const result = Tensor.zeros(reference_tensor.shape, batch_size);
+    let offset = 0;
+    for (const tensor of tensors) {
+      if (immediate) result.data.set(tensor.data, offset);
+      else result.copy(tensor, offset, tensor.batched_length);
+      offset += tensor.batched_length;
     }
     return result;
   }
@@ -628,9 +641,9 @@ export class Tensor {
   }
 
   /**
-   * Formats a shape into a string for display. 
+   * Formats a shape into a string for display.
    *
-   * @param {number|number[]} shape 
+   * @param {number|number[]} shape
    * @returns {string}
    */
   static format_shape(shape) {
@@ -640,9 +653,9 @@ export class Tensor {
 
   /**
    * Returns the total number of samples described by dimensionally reducing this shape
-   * 
-   * @param {number|number[]} shape 
-   * @returns 
+   *
+   * @param {number|number[]} shape
+   * @returns
    */
   static sample_size(shape) {
     const normalized_shape = Tensor.normalize_shape(shape);

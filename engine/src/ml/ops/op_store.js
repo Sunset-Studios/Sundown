@@ -10,7 +10,7 @@ const default_reset_op = { type: MLHopType.RESET_MODEL };
 
 export class MLOpStore {
   observers = [];
-  hop_handlers = new Map(); 
+  hop_handlers = new Map();
   ops = null;
   hops = null;
   params = null;
@@ -32,20 +32,29 @@ export class MLOpStore {
 
     // Register handlers for hop operations
     this.register_hop_handler(MLHopType.SET_SUBNET_CONTEXT, HopAPIAdapter.set_subnet_context);
-    this.register_hop_handler(MLHopType.SET_SUBNET_CONTEXT_PROPERTY, HopAPIAdapter.set_subnet_context_property);
+    this.register_hop_handler(
+      MLHopType.SET_SUBNET_CONTEXT_PROPERTY,
+      HopAPIAdapter.set_subnet_context_property
+    );
     this.register_hop_handler(MLHopType.ADD_INPUT, HopAPIAdapter.add_input);
-    this.register_hop_handler(MLHopType.SET_INPUT_CHANNEL_PROVIDER, HopAPIAdapter.set_input_channel_provider);
+    this.register_hop_handler(
+      MLHopType.SET_INPUT_CHANNEL_PROVIDER,
+      HopAPIAdapter.set_input_channel_provider
+    );
     this.register_hop_handler(MLHopType.ADD_LAYER, HopAPIAdapter.add_layer);
     this.register_hop_handler(MLHopType.ADD_ACTIVATION, HopAPIAdapter.add_activation);
     this.register_hop_handler(MLHopType.ADD_LOSS, HopAPIAdapter.add_loss);
     this.register_hop_handler(MLHopType.PUSH_SAMPLES, HopAPIAdapter.push_samples);
     this.register_hop_handler(MLHopType.SET_OPTIMIZER, HopAPIAdapter.set_optimizer);
     this.register_hop_handler(MLHopType.RESET_MODEL, HopAPIAdapter.clear_model);
-    
+
     // Register handlers for layer manipulation operations
     this.register_hop_handler(MLHopType.CONNECT_LAYER, HopAPIAdapter.connect_layer);
     this.register_hop_handler(MLHopType.DISCONNECT_LAYER, HopAPIAdapter.disconnect_layer);
-    this.register_hop_handler(MLHopType.DISCONNECT_LAYER_FROM_ALL, HopAPIAdapter.disconnect_layer_from_all);
+    this.register_hop_handler(
+      MLHopType.DISCONNECT_LAYER_FROM_ALL,
+      HopAPIAdapter.disconnect_layer_from_all
+    );
     this.register_hop_handler(MLHopType.REORDER_LAYER, HopAPIAdapter.reorder_layer);
     this.register_hop_handler(MLHopType.REMOVE_LAYER, HopAPIAdapter.remove_layer);
   }
@@ -53,14 +62,14 @@ export class MLOpStore {
   register_observer(observer) {
     this.observers.push(observer);
   }
-  
+
   unregister_observer(observer) {
     const index = this.observers.indexOf(observer);
     if (index !== -1) {
       this.observers.splice(index, 1);
     }
   }
-  
+
   notify_observers(op) {
     for (let i = 0; i < this.observers.length; i++) {
       this.observers[i].on_ops_changed(this, op);
@@ -77,7 +86,12 @@ export class MLOpStore {
 
   append(other) {
     if (other.ops.length > 0) {
-      this.ops.append(other.ops);
+      for (let i = 0; i < other.ops.length; i++) {
+        const source = other.ops.get(i);
+        const op = this.ops.allocate();
+        Object.assign(op, source);
+        op.param_start += this.params.length;
+      }
     }
     if (other.params.length > 0) {
       this.params.append(other.params);
@@ -91,7 +105,7 @@ export class MLOpStore {
     const a = Tensor.zeros(shape, batch_size);
     op.type = MLOpType.CREATE_ZERO_TENSOR;
     op.param_start = this.params.length;
-    op.param_count = 2;
+    op.param_count = shape.length + 1;
     op.result = a.id;
     this.params.add(shape, shape.length);
     this.params.add(batch_size, 1);
@@ -148,6 +162,21 @@ export class MLOpStore {
     return result;
   }
 
+  dense_backward(input, weights, grad, grad_weights) {
+    const result = Tensor.zeros([input.shape[0], weights.shape[0] - 1], input.batch_size);
+    const op = this.ops.allocate();
+    op.type = MLOpType.DENSE_BACKWARD;
+    op.result = result.id;
+    op.param_start = this.params.length;
+    op.param_count = 4;
+    this.params.add(input.id);
+    this.params.add(weights.id);
+    this.params.add(grad.id);
+    this.params.add(grad_weights.id);
+    this.notify_observers(op);
+    return result;
+  }
+
   transpose(a) {
     const op = this.ops.allocate();
     const result = Tensor.zeros([...a.shape.toReversed()], a.batch_size);
@@ -171,7 +200,7 @@ export class MLOpStore {
     op.result = result.id;
     this.params.add(value, 1);
     this.params.add(offset, 1);
-    this.params.add(size ?? a.length, 1);
+    this.params.add(size ?? a.batched_length - offset, 1);
 
     this.notify_observers(op);
 
@@ -209,20 +238,21 @@ export class MLOpStore {
     this.params.add(shape, shape.length);
 
     this.notify_observers(op);
-    
+
     return result;
   }
 
-  copy(a, b, offset = 0, size = null) {
+  copy(a, b, offset = 0, size = null, source_offset = 0) {
     const op = this.ops.allocate();
     const result = b;
     op.type = MLOpType.COPY;
     op.param_start = this.params.length;
-    op.param_count = 3;
+    op.param_count = 4;
     op.result = result.id;
     this.params.add(a.id, 1);
     this.params.add(offset, 1);
-    this.params.add(size ?? a.length, 1);
+    this.params.add(size ?? a.batched_length - source_offset, 1);
+    this.params.add(source_offset);
 
     this.notify_observers(op);
 
@@ -435,9 +465,26 @@ export class MLOpStore {
     return result;
   }
 
+  logits_loss(logits, target, grad, binary, enabled_logging, name) {
+    const result = Tensor.zeros([1]);
+    const op = this.ops.allocate();
+    op.type = MLOpType.LOGITS_LOSS;
+    op.param_start = this.params.length;
+    op.param_count = 6;
+    op.result = result.id;
+    this.params.add(logits.id);
+    this.params.add(target.id);
+    this.params.add(grad.id);
+    this.params.add(binary);
+    this.params.add(enabled_logging);
+    this.params.add(name);
+    this.notify_observers(op);
+    return result;
+  }
+
   mse_loss(target, output, enabled_logging = false, name = null) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([1], target.batch_size);
+    const result = Tensor.zeros([1]);
     op.type = MLOpType.MSE_LOSS;
     op.param_start = this.params.length;
     op.param_count = 4;
@@ -454,7 +501,7 @@ export class MLOpStore {
 
   mse_loss_prime(target, output) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([...target.shape], target.batch_size);
+    const result = Tensor.zeros(output.shape, output.batch_size);
     op.type = MLOpType.MSE_LOSS_PRIME;
     op.param_start = this.params.length;
     op.param_count = 2;
@@ -499,7 +546,7 @@ export class MLOpStore {
 
   cross_entropy_loss(target, output, enabled_logging = false, name = null) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([1], target.batch_size);
+    const result = Tensor.zeros([1]);
     op.type = MLOpType.CROSS_ENTROPY_LOSS;
     op.param_start = this.params.length;
     op.param_count = 4;
@@ -516,7 +563,7 @@ export class MLOpStore {
 
   cross_entropy_loss_prime(target, output) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([...target.shape], target.batch_size);
+    const result = Tensor.zeros(output.shape, output.batch_size);
     op.type = MLOpType.CROSS_ENTROPY_LOSS_PRIME;
     op.param_start = this.params.length;
     op.param_count = 2;
@@ -531,7 +578,7 @@ export class MLOpStore {
 
   binary_cross_entropy_loss(target, output, enabled_logging = false, name = null) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([1], target.batch_size);
+    const result = Tensor.zeros([1]);
     op.type = MLOpType.BINARY_CROSS_ENTROPY_LOSS;
     op.param_start = this.params.length;
     op.param_count = 4;
@@ -548,7 +595,7 @@ export class MLOpStore {
 
   binary_cross_entropy_loss_prime(target, output) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([...target.shape], target.batch_size);
+    const result = Tensor.zeros(output.shape, output.batch_size);
     op.type = MLOpType.BINARY_CROSS_ENTROPY_LOSS_PRIME;
     op.param_start = this.params.length;
     op.param_count = 2;
@@ -589,17 +636,7 @@ export class MLOpStore {
     return result;
   }
 
-  adam_moment_update(
-    variable,
-    m_tensor,
-    v_tensor,
-    grad,
-    beta1,
-    beta2,
-    t,
-    epsilon,
-    learning_rate
-  ) {
+  adam_moment_update(variable, m_tensor, v_tensor, grad, beta1, beta2, t, epsilon, learning_rate) {
     const op = this.ops.allocate();
     const result = variable;
     op.type = MLOpType.ADAM_MOMENT_UPDATE;
@@ -637,7 +674,7 @@ export class MLOpStore {
 
   read_tensor(tensor, index) {
     const op = this.ops.allocate();
-    const result = Tensor.zeros([...tensor.shape], tensor.batch_size);
+    const result = Tensor.zeros([1]);
     op.type = MLOpType.READ_TENSOR;
     op.param_start = this.params.length;
     op.param_count = 2;
@@ -677,10 +714,14 @@ export class MLOpStore {
     hop.type = MLHopType.SET_SUBNET_CONTEXT_PROPERTY;
     hop.param_start = this.hops_params.length;
     hop.param_count = 3;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.SET_SUBNET_CONTEXT_PROPERTY)) {
-      result = this.hop_handlers.get(MLHopType.SET_SUBNET_CONTEXT_PROPERTY)(subnet_id, prop_name, value);
+      result = this.hop_handlers.get(MLHopType.SET_SUBNET_CONTEXT_PROPERTY)(
+        subnet_id,
+        prop_name,
+        value
+      );
     }
 
     hop.result = result;
@@ -699,7 +740,7 @@ export class MLOpStore {
     hop.type = MLHopType.ADD_INPUT;
     hop.param_start = this.hops_params.length;
     hop.param_count = 2;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.ADD_INPUT)) {
       result = this.hop_handlers.get(MLHopType.ADD_INPUT)(capacity, batch_size, parent);
@@ -715,7 +756,12 @@ export class MLOpStore {
     return result;
   }
 
-  set_input_channel_provider(source_layer_id, channel = DataChannel.INPUT, provider_or_kind = null, options = {}) {
+  set_input_channel_provider(
+    source_layer_id,
+    channel = DataChannel.INPUT,
+    provider_or_kind = null,
+    options = {}
+  ) {
     const hop = this.hops.allocate();
     hop.type = MLHopType.SET_INPUT_CHANNEL_PROVIDER;
     hop.param_start = this.hops_params.length;
@@ -749,7 +795,13 @@ export class MLOpStore {
 
     let result = null;
     if (this.hop_handlers.has(MLHopType.ADD_LAYER)) {
-      result = this.hop_handlers.get(MLHopType.ADD_LAYER)(type, output_size, parent, options, params);
+      result = this.hop_handlers.get(MLHopType.ADD_LAYER)(
+        type,
+        output_size,
+        parent,
+        options,
+        params
+      );
     }
 
     hop.result = result;
@@ -766,7 +818,7 @@ export class MLOpStore {
     hop.type = MLHopType.ADD_ACTIVATION;
     hop.param_start = this.hops_params.length;
     hop.param_count = 1;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.ADD_ACTIVATION)) {
       result = this.hop_handlers.get(MLHopType.ADD_ACTIVATION)(type, parent);
@@ -786,10 +838,16 @@ export class MLOpStore {
     hop.type = MLHopType.ADD_LOSS;
     hop.param_start = this.hops_params.length;
     hop.param_count = 1;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.ADD_LOSS)) {
-      result = this.hop_handlers.get(MLHopType.ADD_LOSS)(type, enabled_logging, name, parent, options);
+      result = this.hop_handlers.get(MLHopType.ADD_LOSS)(
+        type,
+        enabled_logging,
+        name,
+        parent,
+        options
+      );
     }
 
     hop.result = result;
@@ -817,7 +875,7 @@ export class MLOpStore {
     hop.type = MLHopType.PUSH_SAMPLES;
     hop.param_start = this.hops_params.length;
     hop.param_count = 3;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.PUSH_SAMPLES)) {
       result = this.hop_handlers.get(MLHopType.PUSH_SAMPLES)(
@@ -836,8 +894,8 @@ export class MLOpStore {
 
     hop.result = result.id;
 
-    this.hops_params.add(source_layer_id, 1);  
-    this.hops_params.add(input_type, 1);  
+    this.hops_params.add(source_layer_id, 1);
+    this.hops_params.add(input_type, 1);
     this.hops_params.add(target_input_type, 1);
 
     this.notify_observers(hop);
@@ -850,7 +908,7 @@ export class MLOpStore {
     hop.type = MLHopType.SET_OPTIMIZER;
     hop.param_start = this.hops_params.length;
     hop.param_count = 1;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.SET_OPTIMIZER)) {
       result = this.hop_handlers.get(MLHopType.SET_OPTIMIZER)(type, parent, beta1, beta2, epsilon);
@@ -868,7 +926,7 @@ export class MLOpStore {
   reset_model(parent = null) {
     const hop = this.hops.allocate();
     hop.type = MLHopType.RESET_MODEL;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.RESET_MODEL)) {
       result = this.hop_handlers.get(MLHopType.RESET_MODEL)(parent);
@@ -906,7 +964,7 @@ export class MLOpStore {
     hop.type = MLHopType.CONNECT_LAYER;
     hop.param_start = this.hops_params.length;
     hop.param_count = 2;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.CONNECT_LAYER)) {
       result = this.hop_handlers.get(MLHopType.CONNECT_LAYER)(source_layer_id, target_layer_id);
@@ -932,7 +990,7 @@ export class MLOpStore {
     this.hops_params.add(layer_id, 2);
 
     this.notify_observers(hop);
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.DISCONNECT_LAYER)) {
       result = this.hop_handlers.get(MLHopType.DISCONNECT_LAYER)(parent_id, layer_id);
@@ -948,7 +1006,7 @@ export class MLOpStore {
     hop.type = MLHopType.DISCONNECT_LAYER_FROM_ALL;
     hop.param_start = this.hops_params.length;
     hop.param_count = 1;
-    
+
     this.hops_params.add(layer_id, 1);
 
     this.notify_observers(hop);
@@ -968,7 +1026,7 @@ export class MLOpStore {
     hop.type = MLHopType.REORDER_LAYER;
     hop.param_start = this.hops_params.length;
     hop.param_count = 2;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.REORDER_LAYER)) {
       result = this.hop_handlers.get(MLHopType.REORDER_LAYER)(layer_id, target_index);
@@ -989,7 +1047,7 @@ export class MLOpStore {
     hop.type = MLHopType.MERGE_MODELS;
     hop.param_start = this.hops_params.length;
     hop.param_count = 2;
-    
+
     let result = null;
     if (this.hop_handlers.has(MLHopType.MERGE_MODELS)) {
       result = this.hop_handlers.get(MLHopType.MERGE_MODELS)(source_root_id, target_layer_id);
@@ -1004,14 +1062,14 @@ export class MLOpStore {
 
     return result;
   }
-  
+
   /**
    * Gets all available root layers (micro-models)
-   * 
+   *
    * @returns {Array<number>} Array of IDs of all root layers
    */
   get_all_micro_models() {
-    return Layer.roots.map(layer => layer.id);
+    return Layer.roots.map((layer) => layer.id);
   }
 
   reset() {

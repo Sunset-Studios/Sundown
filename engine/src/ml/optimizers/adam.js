@@ -7,7 +7,8 @@ export class Adam extends Optimizer {
     this.beta1 = beta1;
     this.beta2 = beta2;
     this.epsilon = epsilon;
-    this.t = 0; // Time step for bias correction.
+    this.steps = new Map();
+    this.generations = new Map();
     // Maps to store first moment (m) and second moment (v) for each variable (by its tensor id)
     this.m = new Map();
     this.v = new Map();
@@ -15,7 +16,11 @@ export class Adam extends Optimizer {
 
   // Ensure the variable is registered so that its m and v tensors are allocated.
   #register_variable(variable) {
-    if (!this.m.has(variable.id)) {
+    if (this.generations.get(variable.id) !== variable.generation) {
+      this.m.get(variable.id)?.dispose();
+      this.v.get(variable.id)?.dispose();
+      this.generations.set(variable.id, variable.generation);
+      this.steps.set(variable.id, 0);
       // Create m and v tensors with the same shape (and batch size) as the variable.
       const m = Tensor.zeros(variable.shape, variable.batch_size);
       const v = Tensor.zeros(variable.shape, variable.batch_size);
@@ -35,24 +40,28 @@ export class Adam extends Optimizer {
     const m_tensor = this.m.get(variable.id);
     const v_tensor = this.v.get(variable.id);
 
-    this.t += 1; // Increase timestep.
+    const step = this.steps.get(variable.id) + 1;
+    this.steps.set(variable.id, step);
+    if (weight_decay > 0) variable.sub_assign(variable.scale(weight_decay * learning_rate));
 
-    // First perform the Adam update with just the gradient
     variable.adam_moment_update(
       m_tensor,
       v_tensor,
       grad,
       this.beta1,
       this.beta2,
-      this.t,
+      step,
       this.epsilon,
       learning_rate
     );
+  }
 
-    // Then apply weight decay separately after the Adam update
-    if (weight_decay > 0) {
-      const decay = variable.scale(weight_decay * learning_rate);
-      variable.sub_assign(decay);  // In-place subtraction
-    }
+  dispose() {
+    for (const moment of this.m.values()) moment.dispose();
+    for (const moment of this.v.values()) moment.dispose();
+    this.generations.clear();
+    this.steps.clear();
+    this.m.clear();
+    this.v.clear();
   }
 }

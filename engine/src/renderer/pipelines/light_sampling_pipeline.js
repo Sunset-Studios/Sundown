@@ -143,6 +143,7 @@ export class LightSamplingPipeline {
         // TLAS leaves occupy the active slot domain, not the internal nodes or spare capacity.
         const slots = BVH.get_active_transform_slot_count();
         graph.get_physical_buffer(emissive_lights).write_raw(EMPTY_LIGHT_LIST_HEADER, 0);
+        if (slots === 0) return;
         graph
           .get_physical_pass(frame_data.current_pass)
           .dispatch(Math.ceil(slots / COMPUTE_WORKGROUP_SIZE), 1, 1);

@@ -38,7 +38,9 @@ export class TrainingQueue {
    */
   push(batch) {
     if (this.count === this.capacity) {
-      // Overwrite the oldest: advance head
+      const oldest = this.buffer[this.tail];
+      oldest.input?.dispose();
+      oldest.target?.dispose();
       this.buffer[this.tail] = batch;
       this.tail = (this.tail + 1) % this.capacity;
       this.head = (this.head + 1) % this.capacity;
@@ -57,6 +59,7 @@ export class TrainingQueue {
   shift() {
     if (this.count === 0) return null;
     const batch = this.buffer[this.head];
+    this.buffer[this.head] = null;
     this.head = (this.head + 1) % this.capacity;
     this.count--;
     return batch;
@@ -185,7 +188,7 @@ export class Input {
 
   /**
    * Create the training queue that we use to push inputs + targets
-   * through the network during training. 
+   * through the network during training.
    */
   static ensure_training_queue(layer) {
     const props = layer?.properties;
