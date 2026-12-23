@@ -18,7 +18,7 @@ struct ShadowMeshletCullParams {
 // ------------------------------------------------------------------------------------ 
 
 @group(1) @binding(0) var<storage, read> entity_transforms: array<EntityTransform>;
-@group(1) @binding(1) var<storage, read> meshlet_instances: array<MeshletInstance>;
+@group(1) @binding(1) var<storage, read> frustum_result: ShadowDrawInput;
 @group(1) @binding(2) var<storage, read> object_instances: array<ObjectInstance>;
 @group(1) @binding(3) var<uniform> params: ShadowMeshletCullParams;
 @group(1) @binding(4) var<uniform> vsm_settings: ASVSMSettings;
@@ -68,24 +68,34 @@ fn mark_pose(transform: mat4x4<f32>, center: vec3<f32>, extent: vec3<f32>) {
     }
 }
 
+fn mark_cluster(id: u32, transform: mat4x4<f32>) {
+    let index = id - 1u;
+    if index >= arrayLength(&meshlets) { return; }
+    let meshlet = meshlets[index];
+    let center = (meshlet.bounds_min + meshlet.bounds_max) * 0.5;
+    let extent = (meshlet.bounds_max - meshlet.bounds_min) * 0.5;
+    mark_pose(transform, center, extent);
+}
+
 @compute @workgroup_size(256)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 #if SHADOWS_ENABLED
     if gid.x >= params.meshlet_count || params.clipmap_index >= u32(vsm_settings.max_lods) { return; }
-    let instance = meshlet_instances[gid.x];
-    if instance.object_instance_index >= arrayLength(&object_instances) || instance.meshlet_index >= arrayLength(&meshlets) { return; }
+    let instance = frustum_result.selection[gid.x];
+    if instance.object_instance_index >= arrayLength(&object_instances) || (instance.current_id | instance.previous_id) == 0u { return; }
     let row = get_entity_row(object_instances[instance.object_instance_index].row);
     if row >= arrayLength(&entity_index_lookup) { return; }
     let entity = entity_index_lookup[row];
-    if entity >= arrayLength(&entity_flags) || (entity_flags[entity] & EF_MOVED) == 0u { return; }
+    if entity >= arrayLength(&entity_flags) || entity >= arrayLength(&entity_transforms) { return; }
+    let moved = (entity_flags[entity] & EF_MOVED) != 0u;
+    if !moved && instance.current_id == instance.previous_id { return; }
 
-    let meshlet = meshlets[instance.meshlet_index];
-    let center = (meshlet.bounds_min.xyz + meshlet.bounds_max.xyz) * 0.5;
-    let extent = (meshlet.bounds_max.xyz - meshlet.bounds_min.xyz) * 0.5;
     let poses = entity_transforms[entity];
-    mark_pose(poses.transform, center, extent);
-    if poses.prev_transform[3].w != 0.0 {
-        mark_pose(poses.prev_transform, center, extent);
+    mark_cluster(instance.current_id, poses.transform);
+    if moved && poses.prev_transform[3].w != 0.0 {
+        mark_cluster(instance.previous_id, poses.prev_transform);
+    } else {
+        mark_cluster(instance.previous_id, poses.transform);
     }
 #endif
 }

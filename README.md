@@ -90,7 +90,13 @@ and report details.
   extra step adds one pass and texture. Set `renderer.render_scale` to override the
   starting scale, or set it to `1` to bypass all upscaling.
 - **GPU-driven geometry:** entity-based instancing and automatic draw batching,
-  meshlet culling, a visibility-buffer deferred renderer, and mesh LOD generation.
+  meshlet culling and visibility-buffer deferred rendering. `npm run cook` builds
+  cluster LOD DAGs for static glTF triangle primitives. At LOD 0 the GPU selects
+  detail per view, with locked group boundaries to prevent cracks. Set
+  `renderer.cluster_lod.pixels` to tune the projected error budget (default `0.5`,
+  `0` for full detail). Parents load with the meshlet sidecar and cost additional
+  memory. Shadows follow the same cluster selection, including off-screen casters.
+  Explicit coarser mesh LODs and voxelization keep fixed geometry.
 - **Materials and assets:** built-in PBR shaders, custom shader materials,
   pseudo-bindless texture pools and material tables, glTF scene loading, and KTX2
   texture cooking and streaming. `StandardMaterial.create("paint", { metallic: 0,

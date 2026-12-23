@@ -337,7 +337,7 @@ export class AdaptiveSparseVirtualShadowMaps {
         aabb_bounds: 0,
         object_instances: 0,
         entity_transforms: 0,
-        meshlet_instances: 0,
+        frustum_meshlet_draw_args: 0,
         meshlet_buffer: 0,
         meshlet_count: 0,
         light_count: 0,
@@ -385,7 +385,7 @@ export class AdaptiveSparseVirtualShadowMaps {
       dense_lights_buffer,
       transforms_buffer,
       object_instances,
-      meshlet_instances,
+      frustum_meshlet_draw_args,
       meshlet_buffer,
       meshlet_vertex_buffer,
       meshlet_triangle_buffer,
@@ -675,7 +675,7 @@ export class AdaptiveSparseVirtualShadowMaps {
       this.shadow_culler.additional_data.aabb_bounds = aabb_bounds;
       this.shadow_culler.additional_data.object_instances = object_instances;
       this.shadow_culler.additional_data.entity_transforms = transforms_buffer;
-      this.shadow_culler.additional_data.meshlet_instances = meshlet_instances;
+      this.shadow_culler.additional_data.frustum_meshlet_draw_args = frustum_meshlet_draw_args;
       this.shadow_culler.additional_data.meshlet_buffer = meshlet_buffer;
       this.shadow_culler.additional_data.meshlet_count = meshlet_draw_count;
       this.shadow_culler.additional_data.light_count = this.cached_light_count;

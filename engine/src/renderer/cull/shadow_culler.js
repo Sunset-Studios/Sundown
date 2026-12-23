@@ -200,7 +200,7 @@ export class ShadowCuller extends InstanceCuller {
             shader_setup: compute_dirty_movable_entities_shader_setup,
             inputs: [
               this.additional_data.entity_transforms,
-              this.additional_data.meshlet_instances,
+              this.additional_data.frustum_meshlet_draw_args,
               this.additional_data.object_instances,
               this.shadow_meshlet_param_buffers.get(view_index, clipmap_index),
               this.additional_data.vsm_settings,
@@ -293,7 +293,7 @@ export class ShadowCuller extends InstanceCuller {
           inputs: [
             this.additional_data.entity_transforms,
             this.additional_data.object_instances,
-            this.additional_data.meshlet_instances,
+            this.additional_data.frustum_meshlet_draw_args,
             this.additional_data.entity_index_lookup,
             this.additional_data.meshlet_buffer,
             params,

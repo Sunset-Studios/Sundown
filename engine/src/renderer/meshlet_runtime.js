@@ -156,6 +156,8 @@ function read_meshlet_record(sidecar, meshlet_index) {
       sidecar.meshlet_view.getFloat32(base + 68, true),
       sidecar.meshlet_view.getFloat32(base + 72, true),
     ],
+    transition: sidecar.meshlet_view.getUint32(base + 44, true),
+    replacement: sidecar.meshlet_view.getUint32(base + 60, true),
     normal_cone_cutoff: sidecar.meshlet_view.getFloat32(base + 76, true),
   };
 }
@@ -165,6 +167,7 @@ function read_meshlet_group_record(sidecar, group_index) {
   const base = group_index * section.stride;
   return {
     meshlet_offset: sidecar.meshlet_group_view.getUint32(base + 0, true),
+    error: sidecar.meshlet_group_view.getFloat32(base + 8, true),
     meshlet_count: sidecar.meshlet_group_view.getUint32(base + 4, true),
     center: [
       sidecar.meshlet_group_view.getFloat32(base + 16, true),
@@ -689,6 +692,25 @@ export async function create_runtime_meshlet_data_async(
   );
 }
 
+// Sidecar links are one-based within a primitive; zero denotes no transition or a retired lane.
+function rebase_cluster_links(meshlets, transitions, first, count, parent_base, group_base, range) {
+  for (let i = first; i < first + count; i++) {
+    const meshlet = meshlets[i];
+    if (
+      meshlet.transition > range.meshletGroupCount ||
+      meshlet.replacement > range.meshletCount ||
+      (meshlet.replacement && (!meshlet.transition || parent_base + meshlet.replacement - 1 <= i))
+    ) {
+      throw new Error(`Invalid cluster LOD link on meshlet ${i}`);
+    }
+    if (meshlet.transition) meshlet.transition += group_base;
+    if (meshlet.replacement) {
+      meshlet.replacement += parent_base;
+      meshlets[meshlet.replacement - 1].lod_error = transitions[meshlet.transition - 1].error;
+    }
+  }
+}
+
 // Size typed staging buffers from the selected records to avoid growing and converting boxed index arrays.
 function create_meshlet_upload_data(sidecar, primitive_descriptors, section_count) {
   if (!sidecar || primitive_descriptors.length === 0) {
@@ -712,6 +734,50 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
   const lod_count = Math.max(1, manifest_mesh?.lodCount ?? 1);
   const lods = [];
   const primitive_runs = [];
+  const parent_runs = [];
+  const transitions = [];
+
+  function append_range(descriptor, range_info, groups) {
+    const primitive_meshlet_offset = meshlets.length;
+    if (
+      range_info.meshletOffset + range_info.meshletCount >
+        sidecar.manifest.sections.meshlets.count ||
+      range_info.meshletGroupOffset + range_info.meshletGroupCount >
+        sidecar.manifest.sections.meshletGroups.count
+    ) {
+      throw new Error(
+        `Meshlet sidecar range exceeds available data for primitive ${descriptor.primitive_index}`
+      );
+    }
+    for (let meshlet_offset = 0; meshlet_offset < range_info.meshletCount; meshlet_offset++) {
+      let record = read_meshlet_record(sidecar, range_info.meshletOffset + meshlet_offset);
+      if (descriptor.world_matrix || descriptor.normal_matrix) {
+        record = transform_meshlet_record(record, descriptor);
+      }
+      if (groups !== transitions && !range_info.clusterParents) {
+        record.transition = 0;
+        record.replacement = 0;
+      }
+      vertex_count += record.vertex_count;
+      triangle_index_count += record.triangle_count * 3;
+      meshlets.push(record);
+    }
+
+    for (let group_offset = 0; group_offset < range_info.meshletGroupCount; group_offset++) {
+      let group = read_meshlet_group_record(sidecar, range_info.meshletGroupOffset + group_offset);
+      if (descriptor.world_matrix) {
+        group = transform_meshlet_group_record(group, descriptor);
+      }
+      group.meshlet_offset += primitive_meshlet_offset - range_info.meshletOffset;
+      groups.push(group);
+    }
+
+    primitive_runs.push({
+      first: primitive_meshlet_offset,
+      end: meshlets.length,
+      vertex_base: descriptor.vertex_offset,
+    });
+  }
 
   for (let lod = 0; lod < lod_count; lod++) {
     const sections = build_empty_meshlet_sections(section_count);
@@ -739,40 +805,44 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
         section.meshlet_offset = meshlets.length;
         section.meshlet_group_offset = meshlet_groups.length;
       }
-      const primitive_meshlet_offset = meshlets.length;
-
-      for (let meshlet_offset = 0; meshlet_offset < primitive_info.meshletCount; meshlet_offset++) {
-        let record = read_meshlet_record(sidecar, primitive_info.meshletOffset + meshlet_offset);
-        if (descriptor.world_matrix || descriptor.normal_matrix) {
-          record = transform_meshlet_record(record, descriptor);
-        }
-        vertex_count += record.vertex_count;
-        triangle_index_count += record.triangle_count * 3;
-        meshlets.push(record);
+      if (lod === 0 && primitive_info.clusterParents) {
+        parent_runs.push({
+          descriptor,
+          first: meshlets.length,
+          count: primitive_info.meshletCount,
+          range: primitive_info.clusterParents,
+        });
       }
-
-      for (let group_offset = 0; group_offset < primitive_info.meshletGroupCount; group_offset++) {
-        let group = read_meshlet_group_record(
-          sidecar,
-          primitive_info.meshletGroupOffset + group_offset
-        );
-        if (descriptor.world_matrix) {
-          group = transform_meshlet_group_record(group, descriptor);
-        }
-        group.meshlet_offset += primitive_meshlet_offset - primitive_info.meshletOffset;
-        meshlet_groups.push(group);
-      }
-
-      primitive_runs.push({
-        first: primitive_meshlet_offset,
-        end: meshlets.length,
-        vertex_base: descriptor.vertex_offset,
-      });
+      append_range(descriptor, primitive_info, meshlet_groups);
       section.meshlet_count += primitive_info.meshletCount;
       section.meshlet_group_count += primitive_info.meshletGroupCount;
     }
 
     lods.push({ lod, sections });
+  }
+
+  for (const run of parent_runs) {
+    const parent_base = meshlets.length;
+    const group_base = transitions.length;
+    append_range(run.descriptor, run.range, transitions);
+    rebase_cluster_links(
+      meshlets,
+      transitions,
+      run.first,
+      run.count,
+      parent_base,
+      group_base,
+      run.range
+    );
+    rebase_cluster_links(
+      meshlets,
+      transitions,
+      parent_base,
+      run.range.meshletCount,
+      parent_base,
+      group_base,
+      run.range
+    );
   }
 
   if (meshlets.length === 0) {
@@ -807,6 +877,7 @@ function create_meshlet_upload_data(sidecar, primitive_descriptors, section_coun
     meshlet_vertices,
     meshlet_triangles,
     meshlet_groups,
+    transitions,
     sections: lods[0].sections,
     lods,
     default_min_lod: manifest_mesh?.defaultMinLod,
