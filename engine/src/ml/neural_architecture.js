@@ -23,7 +23,7 @@ export class NeuralArchitectureHelpers {
     let output = Layer.forward(root_id);
     if (output === null) return null;
     // Backward pass: propagate gradients from the last layer back.
-    Layer.backward(root_id, output);
+    Layer.backward(root_id);
     // Return the predicted output tensor for this training step.
     return output;
   }

@@ -67,6 +67,7 @@ export class MasterMind {
    */
   destroy() {
     this.store.unregister_observer(this);
+    MLOps.delete_op_store(this.store);
     MasterMind.all_masterminds = MasterMind.all_masterminds.filter((m) => m !== this);
   }
 
@@ -273,9 +274,7 @@ export class MasterMind {
     for (let i = 0; i < this.subnets.length; i++) {
       let subnet_entry = this.subnets.get(i);
 
-      if (
-        subnet_entry && typeof subnet_entry.train_step === function_name
-      ) {
+      if (subnet_entry && typeof subnet_entry.train_step === function_name) {
         MLTrace.log("train.step", { index: i, root: subnet_entry.subnet_id });
         subnet_entry.train_step(delta_time);
       }
@@ -373,9 +372,7 @@ export class MasterMind {
     if (!subnet_entry) {
       throw new Error(`Subnet "${subnet_id}" is not registered.`);
     }
-    if (
-      typeof subnet_entry.train_step === function_name
-    ) {
+    if (typeof subnet_entry.train_step === function_name) {
       subnet_entry.train_step(delta_time);
     }
   }

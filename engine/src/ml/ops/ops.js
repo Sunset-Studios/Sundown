@@ -2,7 +2,6 @@ import { Tensor } from "../math/tensor.js";
 import { MLOpType, op_type_names } from "./op_types.js";
 import { MLOpStore } from "./op_store.js";
 import { Name } from "../names.js";
-import { FreeListAllocator } from "../../memory/allocator.js";
 import { logger } from "../logger.js";
 import { MLTrace } from "../tick_trace.js";
 
@@ -22,7 +21,7 @@ export class MLOps {
 
   static get op_stores() {
     if (this.#op_stores === null) {
-      this.#op_stores = new FreeListAllocator(256, MLOpStore);
+      this.#op_stores = new Set();
     }
     return this.#op_stores;
   }
@@ -49,12 +48,13 @@ export class MLOps {
   }
 
   static new_op_store() {
-    const store = this.op_stores.allocate();
+    const store = new MLOpStore();
+    this.op_stores.add(store);
     return store;
   }
 
   static delete_op_store(store) {
-    this.op_stores.free(store);
+    this.op_stores.delete(store);
   }
 
   static create_zero_tensor(shape, batch_size) {
@@ -93,8 +93,8 @@ export class MLOps {
     return this.runtime_store.reshape(a, shape);
   }
 
-  static copy(a, b, offset = 0, size = null) {
-    return this.runtime_store.copy(a, b, offset, size);
+  static copy(a, b, offset = 0, size = null, source_offset = 0) {
+    return this.runtime_store.copy(a, b, offset, size, source_offset);
   }
 
   static clone(a) {
@@ -204,7 +204,17 @@ export class MLOps {
     epsilon,
     learning_rate
   ) {
-    return this.runtime_store.adam_moment_update(variable, m_tensor, v_tensor, grad, beta1, beta2, t, epsilon, learning_rate);
+    return this.runtime_store.adam_moment_update(
+      variable,
+      m_tensor,
+      v_tensor,
+      grad,
+      beta1,
+      beta2,
+      t,
+      epsilon,
+      learning_rate
+    );
   }
 
   static write_tensor(tensor, index, value) {
@@ -224,8 +234,7 @@ export class MLOps {
   static compile() {
     MLTrace.log("ops.compile");
 
-    for (let i = 0; i < this.op_stores.length; i++) {
-      const other = this.op_stores.get(i);
+    for (const other of this.op_stores) {
       this.runtime_store.append(other);
     }
     this.backend.compile(this.runtime_store);
@@ -252,8 +261,9 @@ export class MLOpsCPU {
   }
 
   static init_he(a) {
+    const bound = Math.sqrt(6 / a.shape[0]);
     for (let i = 0; i < a.batched_length; i++) {
-      a.data[i] = (Math.random() - 0.5) * Math.sqrt(2 / a.length);
+      a.data[i] = (2 * Math.random() - 1) * bound;
     }
     if (isNaN(a.data[0])) {
       throw new Error("NaN in init_he(): tensor " + a.id);
@@ -262,11 +272,11 @@ export class MLOpsCPU {
   }
 
   static init_glorot(a, output_size) {
-    const fan_in = a.length;
+    const fan_in = a.shape[0];
     const fan_out = output_size;
     const std = Math.sqrt(6 / (fan_in + fan_out));
     for (let i = 0; i < a.batched_length; i++) {
-      a.data[i] = (Math.random() - 0.5) * std;
+      a.data[i] = (2 * Math.random() - 1) * std;
     }
     if (isNaN(a.data[0])) {
       throw new Error("NaN in init_glorot(): tensor " + a.id);
@@ -306,6 +316,47 @@ export class MLOpsCPU {
       throw new Error("NaN in mat_mul(): tensor " + result.id + ", a: " + a.id + ", b: " + b.id);
     }
     Tensor.debug_log_tensor(result.id, "mat_mul");
+  }
+
+  /** Sum X^T dY across all rows directly into one parameter matrix, not one per sample. */
+  static dense_backward(result, input, weights, grad, grad_weights) {
+    const [features, units] = weights.shape;
+    const rows = input.batch_size * input.shape[0];
+    if (
+      grad.batch_size !== input.batch_size ||
+      grad.shape[0] !== input.shape[0] ||
+      grad.shape[1] !== units ||
+      input.shape[1] !== features ||
+      weights.batch_size !== 1
+    ) {
+      throw new Error(
+        `Incompatible dense backward shapes: ${input.shape}, ${weights.shape}, ${grad.shape}`
+      );
+    }
+    for (let i = 0; i < features; i++) {
+      for (let j = 0; j < units; j++) {
+        let sum = 0;
+        for (let row = 0; row < rows; row++) {
+          sum += input.data[row * features + i] * grad.data[row * units + j];
+        }
+        grad_weights.data[i * units + j] = sum;
+      }
+    }
+    for (let row = 0; row < rows; row++) {
+      for (let i = 0; i < features - 1; i++) {
+        let sum = 0;
+        for (let j = 0; j < units; j++) {
+          sum += grad.data[row * units + j] * weights.data[i * units + j];
+        }
+        result.data[row * (features - 1) + i] = sum;
+      }
+    }
+    if (
+      grad_weights.data.some((value) => !Number.isFinite(value)) ||
+      result.data.some((value) => !Number.isFinite(value))
+    ) {
+      throw new Error(`Non-finite dense gradient for tensor ${weights.id}`);
+    }
   }
 
   static fill(result, value, offset = 0, size = null) {
@@ -398,32 +449,9 @@ export class MLOpsCPU {
   }
 
   static reshape(result, a, shape) {
-    // Update the result tensor properties.
-    result.shape = shape;
-    result.size = shape.reduce((acc, curr) => acc * curr, 1);
-    // Create a new data array for the reshaped tensor.
-    // Here, result.batch_size gives the number of samples (batches).
-    const total_elements = result.size * result.batch_size;
-    const new_data = new a.array_type(total_elements);
-    // The number of elements per sample in the original tensor.
-    // (Assuming a.length represents the per-sample element count.)
-    const original_sample_count = a.length;
-    // Determine how many elements we can copy (if new shape is smaller than the existing sample, we copy as much as we can).
-    const copy_count = Math.min(original_sample_count, result.size);
-    // Process each batch separately.
-    for (let b = 0; b < result.batch_size; b++) {
-      // Compute the starting offset for the current batch in both arrays.
-      const src_offset = b * original_sample_count;
-      const dst_offset = b * result.size;
-      // Copy the shared amount of data.
-      new_data.set(a.data.subarray(src_offset, src_offset + copy_count), dst_offset);
-      // If the result sample has more elements than the original sample,
-      // fill the remaining elements with zeros.
-      if (result.size > original_sample_count) {
-        new_data.fill(0, dst_offset + copy_count, dst_offset + result.size);
-      }
-    }
-    result.data = new_data;
+    if (result.length !== a.length || result.batch_size !== a.batch_size)
+      throw new Error(`Cannot reshape ${a.shape} to ${shape}`);
+    result.data.set(a.data);
     if (result.data.some(isNaN)) {
       throw new Error(
         "NaN in reshape(): tensor " + result.id + ", a: " + a.id + ", shape: " + shape
@@ -432,11 +460,17 @@ export class MLOpsCPU {
     Tensor.debug_log_tensor(result.id, "reshape");
   }
 
-  static copy(a, result, offset = 0, size = null) {
-    const end = size === null ? result.batched_length : offset + size;
-    for (let i = offset; i < end; i++) {
-      result.data[i] = a.data[i];
-    }
+  static copy(a, result, offset = 0, size = null, source_offset = 0) {
+    size ??= a.batched_length - source_offset;
+    if (
+      offset < 0 ||
+      size < 0 ||
+      source_offset < 0 ||
+      source_offset + size > a.batched_length ||
+      offset + size > result.batched_length
+    )
+      throw new RangeError("Invalid tensor copy range");
+    result.data.set(a.data.subarray(source_offset, source_offset + size), offset);
     if (result.data.some(isNaN)) {
       throw new Error(
         "NaN in copy(): tensor " +
@@ -477,7 +511,8 @@ export class MLOpsCPU {
   }
 
   static add(result, a, b) {
-    if (b.batch_size !== 1 && a.batch_size !== b.batch_size) throw new Error("Batch size mismatch in add().");
+    if (b.batch_size !== 1 && a.batch_size !== b.batch_size)
+      throw new Error("Batch size mismatch in add().");
     if (a.length !== b.length) throw new Error("Length mismatch in add().");
 
     const max_batch_size = Math.max(a.batch_size, b.batch_size);
@@ -490,7 +525,8 @@ export class MLOpsCPU {
       const result_batch_offset = batch * a.length;
 
       for (let i = 0; i < a.length; i++) {
-        result.data[result_batch_offset + i] = a.data[a_batch_offset + i] + b.data[b_batch_offset + i];
+        result.data[result_batch_offset + i] =
+          a.data[a_batch_offset + i] + b.data[b_batch_offset + i];
       }
     }
     if (result.data.some(isNaN)) {
@@ -500,7 +536,8 @@ export class MLOpsCPU {
   }
 
   static sub(result, a, b) {
-    if (b.batch_size !== 1 && a.batch_size !== b.batch_size) throw new Error("Batch size mismatch in sub().");
+    if (b.batch_size !== 1 && a.batch_size !== b.batch_size)
+      throw new Error("Batch size mismatch in sub().");
     if (a.length !== b.length) throw new Error("Length mismatch in sub().");
 
     const max_batch_size = Math.max(a.batch_size, b.batch_size);
@@ -513,7 +550,8 @@ export class MLOpsCPU {
       const result_batch_offset = batch * a.length;
 
       for (let i = 0; i < a.length; i++) {
-        result.data[result_batch_offset + i] = a.data[a_batch_offset + i] - b.data[b_batch_offset + i];
+        result.data[result_batch_offset + i] =
+          a.data[a_batch_offset + i] - b.data[b_batch_offset + i];
       }
     }
     if (result.data.some(isNaN)) {
@@ -523,7 +561,8 @@ export class MLOpsCPU {
   }
 
   static sub_assign(result, b) {
-    if (b.batch_size !== 1 && result.batch_size !== b.batch_size) throw new Error("Batch size mismatch in sub_assign().");
+    if (b.batch_size !== 1 && result.batch_size !== b.batch_size)
+      throw new Error("Batch size mismatch in sub_assign().");
     if (result.length !== b.length) throw new Error("Length mismatch in sub_assign().");
 
     const max_batch_size = Math.max(result.batch_size, b.batch_size);
@@ -545,7 +584,8 @@ export class MLOpsCPU {
   }
 
   static div(result, a, b) {
-    if (b.batch_size !== 1 && a.batch_size !== b.batch_size) throw new Error("Batch size mismatch in div().");
+    if (b.batch_size !== 1 && a.batch_size !== b.batch_size)
+      throw new Error("Batch size mismatch in div().");
     if (a.length !== b.length) throw new Error("Length mismatch in div().");
 
     const max_batch_size = Math.max(a.batch_size, b.batch_size);
@@ -558,7 +598,8 @@ export class MLOpsCPU {
       const result_batch_offset = batch * a.length;
 
       for (let i = 0; i < a.length; i++) {
-        result.data[result_batch_offset + i] = a.data[a_batch_offset + i] / b.data[b_batch_offset + i];
+        result.data[result_batch_offset + i] =
+          a.data[a_batch_offset + i] / b.data[b_batch_offset + i];
       }
     }
     if (result.data.some(isNaN)) {
@@ -568,14 +609,14 @@ export class MLOpsCPU {
   }
 
   static dot(result, a, b) {
-    if (b.batch_size !== 1 && a.batch_size !== b.batch_size) throw new Error("Batch size mismatch in dot().");
+    if (b.batch_size !== 1 && a.batch_size !== b.batch_size)
+      throw new Error("Batch size mismatch in dot().");
     if (a.length !== b.length) throw new Error("Length mismatch in dot().");
-    for (let b = 0; b < a.batch_size; b++) {
-      const a_batch_offset = (a.batch_size === 1 ? 0 : b) * a.length;
-      const b_batch_offset = (b.batch_size === 1 ? 0 : b) * b.length;
-      for (let i = 0; i < a.length; i++) {
-        result.data[b] += a.data[a_batch_offset + i] * b.data[b_batch_offset + i];
-      }
+    for (let batch = 0; batch < a.batch_size; batch++) {
+      const b_offset = b.batch_size === 1 ? 0 : batch * b.length;
+      let sum = 0;
+      for (let i = 0; i < a.length; i++) sum += a.data[batch * a.length + i] * b.data[b_offset + i];
+      result.data[batch] = sum;
     }
     if (result.data.some(isNaN)) {
       throw new Error("NaN in dot(): tensor " + result.id + ", a: " + a.id + ", b: " + b.id);
@@ -661,15 +702,55 @@ export class MLOpsCPU {
   }
 
   static sigmoid_backward(result, a, grad) {
-    if (a.batch_size !== grad.batch_size) throw new Error("Batch size mismatch in sigmoid_backward().");
+    if (a.batch_size !== grad.batch_size)
+      throw new Error("Batch size mismatch in sigmoid_backward().");
     if (a.length !== grad.length) throw new Error("Length mismatch in sigmoid_backward().");
     for (let i = 0; i < a.batched_length; i++) {
       result.data[i] = grad.data[i] * a.data[i] * (1 - a.data[i]);
     }
     if (result.data.some(isNaN)) {
-      throw new Error("NaN in sigmoid_backward(): tensor " + result.id + ", a: " + a.id + ", grad: " + grad.id);
+      throw new Error(
+        "NaN in sigmoid_backward(): tensor " + result.id + ", a: " + a.id + ", grad: " + grad.id
+      );
     }
     Tensor.debug_log_tensor(result.id, "sigmoid_backward");
+  }
+
+  /** Stable log-sum-exp and its logits derivative, including saturated predictions. */
+  static logits_loss(result, logits, target, grad, binary, enabled_logging, name) {
+    if (logits.batch_size !== target.batch_size || logits.length !== target.length)
+      throw new Error("Target mismatch in logits_loss()");
+    const width = binary ? 1 : logits.shape.at(-1);
+    const rows = logits.batched_length / width;
+    let loss = 0;
+    for (let start = 0; start < logits.batched_length; start += width) {
+      if (binary) {
+        const x = logits.data[start];
+        const y = target.data[start];
+        loss += Math.max(x, 0) - x * y + Math.log1p(Math.exp(-Math.abs(x)));
+        grad.data[start] = (1 / (1 + Math.exp(-x)) - y) / rows;
+        continue;
+      }
+      const end = start + width;
+      let max = -Infinity;
+      let mass = 0;
+      for (let i = start; i < end; i++) {
+        max = Math.max(max, logits.data[i]);
+        mass += target.data[i];
+      }
+      let sum = 0;
+      for (let i = start; i < end; i++) {
+        grad.data[i] = Math.exp(logits.data[i] - max);
+        sum += grad.data[i];
+        loss += target.data[i] * (max - logits.data[i]);
+      }
+      loss += mass * Math.log(sum);
+      for (let i = start; i < end; i++)
+        grad.data[i] = ((mass * grad.data[i]) / sum - target.data[i]) / rows;
+    }
+    result.data[0] = loss / rows;
+    if (!Number.isFinite(result.data[0])) throw new Error("Non-finite logits loss");
+    if (enabled_logging) logger.log(`${Name.string(name)} Cross Entropy Loss: ${result.data[0]}`);
   }
 
   static mse_loss(result, target, output, enabled_logging = false, name = null) {
@@ -705,7 +786,7 @@ export class MLOpsCPU {
       throw new Error("Batch size mismatch in mse_loss_prime().");
     if (target.length !== output.length) throw new Error("Length mismatch in mse_loss_prime().");
     for (let i = 0; i < target.batched_length; i++) {
-      result.data[i] = (2 * (output.data[i] - target.data[i])) / target.length;
+      result.data[i] = (2 * (output.data[i] - target.data[i])) / target.batched_length;
     }
 
     if (result.data.some(isNaN)) {
@@ -724,8 +805,17 @@ export class MLOpsCPU {
   static softmax(result, a) {
     if (a.batch_size !== result.batch_size) throw new Error("Batch size mismatch in softmax().");
     if (a.length !== result.length) throw new Error("Length mismatch in softmax().");
-    for (let i = 0; i < a.batched_length; i++) {
-      result.data[i] = Math.exp(a.data[i]) / a.data.length;
+    const width = a.shape.at(-1);
+    for (let start = 0; start < a.batched_length; start += width) {
+      const end = start + width;
+      let max = -Infinity;
+      for (let i = start; i < end; i++) max = Math.max(max, a.data[i]);
+      let sum = 0;
+      for (let i = start; i < end; i++) {
+        result.data[i] = Math.exp(a.data[i] - max);
+        sum += result.data[i];
+      }
+      for (let i = start; i < end; i++) result.data[i] /= sum;
     }
     if (result.data.some(isNaN)) {
       throw new Error("NaN in softmax(): tensor " + result.id + ", a: " + a.id);
@@ -737,8 +827,12 @@ export class MLOpsCPU {
     if (a.batch_size !== grad.batch_size)
       throw new Error("Batch size mismatch in softmax_backward().");
     if (a.length !== grad.length) throw new Error("Length mismatch in softmax_backward().");
-    for (let i = 0; i < a.batched_length; i++) {
-      result.data[i] = a.data[i] * (1 - a.data[i]) * grad.data[i];
+    const width = a.shape.at(-1);
+    for (let start = 0; start < a.batched_length; start += width) {
+      const end = start + width;
+      let dot = 0;
+      for (let i = start; i < end; i++) dot += a.data[i] * grad.data[i];
+      for (let i = start; i < end; i++) result.data[i] = a.data[i] * (grad.data[i] - dot);
     }
 
     if (result.data.some(isNaN)) {
@@ -756,9 +850,9 @@ export class MLOpsCPU {
       throw new Error("Length mismatch in cross_entropy_loss().");
     let loss = 0;
     for (let i = 0; i < target.batched_length; i++) {
-      loss -= target.data[i] * Math.log(output.data[i]);
+      loss -= target.data[i] * Math.log(Math.max(output.data[i], 1e-30));
     }
-    result.data[0] = loss / target.length;
+    result.data[0] = (loss * output.shape.at(-1)) / target.batched_length;
     if (result.data.some(isNaN)) {
       throw new Error(
         "NaN in cross_entropy_loss(): tensor " +
@@ -781,7 +875,10 @@ export class MLOpsCPU {
     if (target.length !== output.length)
       throw new Error("Length mismatch in cross_entropy_loss_prime().");
     for (let i = 0; i < target.batched_length; i++) {
-      result.data[i] = -target.data[i] / output.data[i];
+      result.data[i] =
+        output.data[i] <= 1e-30
+          ? 0
+          : (-target.data[i] * output.shape.at(-1)) / (target.batched_length * output.data[i]);
     }
     if (result.data.some(isNaN)) {
       throw new Error(
@@ -807,15 +904,20 @@ export class MLOpsCPU {
     for (let i = 0; i < target.batched_length; i++) {
       // Clamp output.data[i] so that it is within [EPS, 1 - EPS].
       const pred = Math.min(Math.max(output.data[i], EPS), 1 - EPS);
-      
+
       // Calculate the loss using the clamped prediction.
-      loss -= target.data[i] * Math.log(pred) +
-              (1 - target.data[i]) * Math.log(1 - pred);
+      loss -= target.data[i] * Math.log(pred) + (1 - target.data[i]) * Math.log(1 - pred);
     }
-    result.data[0] = loss / target.length;
+    result.data[0] = loss / target.batched_length;
     if (result.data.some(isNaN)) {
-      throw new Error("NaN in binary_cross_entropy_loss(): tensor " + result.id +
-                      ", target: " + target.id + ", output: " + output.id);
+      throw new Error(
+        "NaN in binary_cross_entropy_loss(): tensor " +
+          result.id +
+          ", target: " +
+          target.id +
+          ", output: " +
+          output.id
+      );
     }
     if (enabled_logging) {
       logger.log(`${Name.string(name)} Binary Cross Entropy Loss: ${result.data[0]}`);
@@ -833,11 +935,21 @@ export class MLOpsCPU {
     for (let i = 0; i < target.batched_length; i++) {
       // Clamp the output to [EPS, 1 - EPS] to avoid division by zero.
       const pred = Math.min(Math.max(output.data[i], EPS), 1 - EPS);
-      
-      result.data[i] = -target.data[i] / pred + (1 - target.data[i]) / (1 - pred);
+
+      result.data[i] =
+        pred !== output.data[i]
+          ? 0
+          : (-target.data[i] / pred + (1 - target.data[i]) / (1 - pred)) / target.batched_length;
     }
     if (result.data.some(isNaN)) {
-      throw new Error("NaN in binary_cross_entropy_loss_prime(): tensor " + result.id + ", target: " + target.id + ", output: " + output.id);
+      throw new Error(
+        "NaN in binary_cross_entropy_loss_prime(): tensor " +
+          result.id +
+          ", target: " +
+          target.id +
+          ", output: " +
+          output.id
+      );
     }
     Tensor.debug_log_tensor(result.id, "binary_cross_entropy_loss_prime");
   }
@@ -879,20 +991,28 @@ export class MLOpsCPU {
     epsilon,
     learning_rate
   ) {
+    if (
+      grad.batched_length !== result.batched_length ||
+      m_tensor.batched_length !== result.batched_length ||
+      v_tensor.batched_length !== result.batched_length
+    )
+      throw new Error("Adam tensor size mismatch");
     // Optional: Early check for NaN or infinite values in the gradient.
     if (grad.data.some((value) => !Number.isFinite(value))) {
       throw new Error("Invalid gradient values detected before Adam update.");
     }
     // Loop over each element in the tensor data.
+    const correction1 = 1 - Math.pow(beta1, t);
+    const correction2 = 1 - Math.pow(beta2, t);
     for (let i = 0; i < result.batched_length; i++) {
       // Update biased first moment estimate.
       m_tensor.data[i] = beta1 * m_tensor.data[i] + (1 - beta1) * grad.data[i];
       // Update biased second raw moment estimate.
       v_tensor.data[i] = beta2 * v_tensor.data[i] + (1 - beta2) * (grad.data[i] * grad.data[i]);
       // Compute bias-corrected first moment.
-      const m_hat = m_tensor.data[i] / (1 - Math.pow(beta1, t));
+      const m_hat = m_tensor.data[i] / correction1;
       // Compute bias-corrected second moment.
-      const v_hat = v_tensor.data[i] / (1 - Math.pow(beta2, t));
+      const v_hat = v_tensor.data[i] / correction2;
       // Update the variable (in-place).
       result.data[i] -= (learning_rate * m_hat) / (Math.sqrt(v_hat) + epsilon);
     }
@@ -936,6 +1056,20 @@ export class MLOpsCPU {
       MLTrace.log("ops.cpu.op.begin", { index: i, type: op_name, result: op.result });
 
       switch (op.type) {
+        case MLOpType.CREATE_ZERO_TENSOR:
+          tensors[op.result].data.fill(0);
+          break;
+        case MLOpType.FUSED_MUL_ADD: {
+          const result = tensors[op.result];
+          const a = tensors[this.store.params.get_element(params_start)];
+          const b = tensors[this.store.params.get_element(params_start + 1)];
+          const c = tensors[this.store.params.get_element(params_start + 2)];
+          if (a.batched_length !== b.batched_length || a.batched_length !== c.batched_length)
+            throw new Error("Length mismatch in fused_mul_add()");
+          for (let j = 0; j < a.batched_length; j++)
+            result.data[j] = a.data[j] * b.data[j] + c.data[j];
+          break;
+        }
         case MLOpType.INIT_RANDOM:
           this.init_random(tensors[op.result], this.store.params.get_element(params_start));
           break;
@@ -950,6 +1084,15 @@ export class MLOpsCPU {
             tensors[op.result],
             tensors[this.store.params.get_element(params_start)],
             tensors[this.store.params.get_element(params_start + 1)]
+          );
+          break;
+        case MLOpType.DENSE_BACKWARD:
+          this.dense_backward(
+            tensors[op.result],
+            tensors[this.store.params.get_element(params_start)],
+            tensors[this.store.params.get_element(params_start + 1)],
+            tensors[this.store.params.get_element(params_start + 2)],
+            tensors[this.store.params.get_element(params_start + 3)]
           );
           break;
         case MLOpType.FILL:
@@ -982,7 +1125,8 @@ export class MLOpsCPU {
             tensors[this.store.params.get_element(params_start)],
             tensors[op.result],
             this.store.params.get_element(params_start + 1),
-            this.store.params.get_element(params_start + 2)
+            this.store.params.get_element(params_start + 2),
+            this.store.params.get_element(params_start + 3)
           );
           break;
         case MLOpType.CLONE:
@@ -1059,6 +1203,17 @@ export class MLOpsCPU {
             tensors[op.result],
             tensors[this.store.params.get_element(params_start)],
             tensors[this.store.params.get_element(params_start + 1)]
+          );
+          break;
+        case MLOpType.LOGITS_LOSS:
+          this.logits_loss(
+            tensors[op.result],
+            tensors[this.store.params.get_element(params_start)],
+            tensors[this.store.params.get_element(params_start + 1)],
+            tensors[this.store.params.get_element(params_start + 2)],
+            this.store.params.get_element(params_start + 3),
+            this.store.params.get_element(params_start + 4),
+            this.store.params.get_element(params_start + 5)
           );
           break;
         case MLOpType.MSE_LOSS:
@@ -1141,10 +1296,22 @@ export class MLOpsCPU {
             this.store.params.get_element(params_start + 7)
           );
           break;
-        case MLOpType.WRITE_TENSOR:
-        case MLOpType.READ_TENSOR:
-          tensors[op.result].data = tensors[this.store.params.get_element(params_start)].data;
+        case MLOpType.WRITE_TENSOR: {
+          const index = this.store.params.get_element(params_start);
+          const tensor = tensors[op.result];
+          if (!Number.isInteger(index) || index < 0 || index >= tensor.batched_length)
+            throw new RangeError("Invalid tensor write index");
+          tensor.data[index] = this.store.params.get_element(params_start + 1);
           break;
+        }
+        case MLOpType.READ_TENSOR: {
+          const index = this.store.params.get_element(params_start + 1);
+          const tensor = tensors[this.store.params.get_element(params_start)];
+          if (!Number.isInteger(index) || index < 0 || index >= tensor.batched_length)
+            throw new RangeError("Invalid tensor read index");
+          tensors[op.result].data[0] = tensor.data[index];
+          break;
+        }
         default:
           throw new Error(`Unknown operation type: ${op.type}`);
       }

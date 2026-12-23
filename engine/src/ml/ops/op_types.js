@@ -37,6 +37,9 @@ export const MLOpType = Object.freeze({
   ADAM_MOMENT_UPDATE: 34,
   WRITE_TENSOR: 35,
   READ_TENSOR: 36,
+  DOT: 37,
+  DENSE_BACKWARD: 38,
+  LOGITS_LOSS: 39,
 });
 
 // An enum of all supported high-level operations.
@@ -122,7 +125,7 @@ export class MLOpParams {
 
   append(other) {
     this.resize_if_necessary(this.#size + other.#size);
-    this.data.set(other.data, this.#size);
+    this.data.set(other.data.subarray(0, other.#size), this.#size);
     this.#size += other.#size;
   }
 
@@ -137,5 +140,6 @@ export class MLHop {
   result = null;
 }
 
-
-export const op_type_names = new Map(Object.entries(MLOpType).map(([name, value]) => [value, name]));
+export const op_type_names = new Map(
+  Object.entries(MLOpType).map(([name, value]) => [value, name])
+);

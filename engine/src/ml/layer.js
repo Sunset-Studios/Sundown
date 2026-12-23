@@ -1,11 +1,10 @@
 import { FreeListAllocator } from "../memory/allocator.js";
 import { TypedVector } from "../memory/container.js";
+import { MLOps } from "./ops/ops.js";
+import { Name } from "./names.js";
 import { Tensor } from "./math/tensor.js";
 import { LayerType } from "./ml_types.js";
-import {
-  prepare_subnet_shapes,
-  reshape_tensor
-} from "./shape_inference.js";
+import { prepare_subnet_shapes, reshape_tensor } from "./shape_inference.js";
 import { MLTrace } from "./tick_trace.js";
 
 import { Input } from "./layers/input.js";
@@ -36,6 +35,7 @@ class LayerData {
   child_ids = new TypedVector(16, 0, Uint32Array);
   training_context = null;
   loss = null;
+  logits_gradient = null;
 }
 
 /**
@@ -43,7 +43,7 @@ class LayerData {
  */
 export class TrainingContext {
   constructor(options = {}) {
-    this.learning_rate = options.learning_rate || 0.01;
+    this.learning_rate = options.learning_rate ?? 0.01;
     this.optimizer = options.optimizer || null;
     this.loss_type = options.loss_type ?? LayerType.MSE;
     this.batch_size = options.batch_size || 1;
@@ -188,6 +188,7 @@ export class Layer {
     layer.type = type;
     layer.properties = properties;
     layer.params = params;
+    if (params instanceof Tensor) params.persistent = true;
     layer.grad_params = grad_params;
 
     // Register the layer
@@ -253,8 +254,22 @@ export class Layer {
     }
 
     // Remove from storage
+    while (layer.training_queue?.length) {
+      const batch = layer.training_queue.shift();
+      batch.input?.dispose();
+      batch.target?.dispose();
+    }
+    layer.pending_input_batch?.dispose();
+    layer.pending_target_batch?.dispose();
     Layer.all_layers.delete(id);
     Layer.roots.delete(id);
+    layer.logits_gradient = null;
+    layer.training_context = layer.params = layer.grad_params = layer.loss = null;
+    layer.cached_input = layer.cached_output = layer.training_queue = null;
+    layer.current_input_batch = layer.current_target_batch = null;
+    layer.pending_input_batch = layer.pending_target_batch = layer.data_providers = null;
+    layer.properties = null;
+    Layer.layer_allocator.deallocate(layer);
   }
 
   /**
@@ -720,8 +735,8 @@ export class Layer {
     return (
       layer &&
       (layer.type === LayerType.MSE ||
-      layer.type === LayerType.CROSS_ENTROPY ||
-      layer.type === LayerType.BINARY_CROSS_ENTROPY)
+        layer.type === LayerType.CROSS_ENTROPY ||
+        layer.type === LayerType.BINARY_CROSS_ENTROPY)
     );
   }
 
@@ -733,10 +748,7 @@ export class Layer {
    */
   static is_input(id) {
     const layer = Layer.get(id);
-    return (
-      layer &&
-      layer.type === LayerType.INPUT
-    );
+    return layer && layer.type === LayerType.INPUT;
   }
 
   /**
@@ -825,19 +837,22 @@ export class Layer {
       }
     }
 
+    if (outputs.size !== subnet_layers.length)
+      throw new Error(`Incomplete graph traversal for subnet ${root_id}`);
+
     // If no sinks found, return the output of the specified root
     if (sink_outputs.length === 0 && outputs.has(root_id)) {
       sink_outputs.push(outputs.get(root_id));
     }
 
-    return Tensor.stack(sink_outputs);
+    return sink_outputs.length === 1 ? sink_outputs[0] : Tensor.stack(sink_outputs);
   }
 
   /**
    * Backward pass through the network
    *
    * @param {number} root_id - The ID of the root layer
-   * @param {Object} grad_output - The gradient of the output
+   * @param {Object} [grad_output] - Explicit seed for outputs without a terminal loss.
    */
   static backward(root_id, grad_output) {
     MLTrace.log("layer.backward", { root: root_id, grad: grad_output?.shape ?? null });
@@ -845,26 +860,41 @@ export class Layer {
     const gradients = new Map(); // Map of layer ID to incoming gradient
     const out_degree = new Map(); // Count of unprocessed children for each layer
     const queue = []; // Queue for BFS (in reverse)
-    let target = null;
+    const target = Layer.get_effective_context(root_id).target_batch;
 
     // Calculate out-degree for all layers in the subnet
     const subnet_layers = Layer.get_subnet_and_shared_layers(root_id);
     for (let i = 0; i < subnet_layers.length; ++i) {
       const id = subnet_layers[i];
       const layer = Layer.get(id);
-      out_degree.set(id, layer.child_ids.length);
+      let children = 0;
+      for (let j = 0; j < layer.child_ids.length; j++) {
+        if (Layer.#shared_layers.has(layer.child_ids.get(j))) children++;
+      }
+      out_degree.set(id, children);
 
       // Find sink nodes (no children)
       if (layer.child_ids.length === 0) {
         queue.push(id);
-        gradients.set(id, grad_output); // Initialize with provided gradient
       }
     }
 
-    // If queue is empty, just use the specified root
-    if (queue.length === 0) {
-      queue.push(root_id);
-      gradients.set(root_id, grad_output);
+    if (!queue.length || (grad_output && grad_output.batch_size % queue.length !== 0))
+      throw new Error("Invalid gradient batch for subnet outputs");
+    const batch_size = grad_output ? grad_output.batch_size / queue.length : 0;
+    for (let i = 0; i < queue.length; i++) {
+      let grad = grad_output;
+      if (Layer.is_loss(queue[i]) && target) {
+        grad = Layer.get(queue[i]).cached_input;
+      } else if (!grad_output) {
+        throw new Error(
+          `Training requires a terminal loss or explicit gradient at layer ${queue[i]}`
+        );
+      } else if (queue.length > 1) {
+        grad = Tensor.zeros(grad_output.shape, batch_size);
+        grad.copy(grad_output, 0, grad.batched_length, i * grad.batched_length);
+      }
+      gradients.set(queue[i], grad);
     }
 
     // Process in reverse BFS order
@@ -872,13 +902,6 @@ export class Layer {
       const current_id = queue.shift();
       const current_layer = Layer.get(current_id);
       const current_grad = gradients.get(current_id);
-
-      // If target is not provided, use the target from the effective context set from input layers if they're present
-      // (target in effective context is processed in Input.forward())
-      if (target === null) {
-        const context = Layer.get_effective_context(current_id);
-        target = context.target_batch;
-      }
 
       // Compute gradient with respect to input
       const input_grad = Layer.process_backward(current_id, current_grad, target);
@@ -905,11 +928,26 @@ export class Layer {
       }
     }
 
-    // Update parameters for all layers in the subnet
+    if (gradients.size !== subnet_layers.length)
+      throw new Error(`Incomplete backward traversal for subnet ${root_id}`);
+
     const context = Layer.get_effective_context(root_id);
-    for (let i = 0; i < subnet_layers.length; ++i) {
-      const id = subnet_layers[i];
-      Layer.update_parameters(id, context.learning_rate, context.optimizer, context.weight_decay);
+    const parameter_owners = gradients;
+    parameter_owners.clear();
+    for (const id of subnet_layers) {
+      const layer = Layer.get(id);
+      if (!layer.params || !layer.grad_params) continue;
+      const owner = parameter_owners.get(layer.params);
+      if (owner) owner.grad_params = owner.grad_params.add(layer.grad_params);
+      else parameter_owners.set(layer.params, layer);
+    }
+    for (const owner of parameter_owners.values()) {
+      Layer.update_parameters(
+        owner.id,
+        context.learning_rate,
+        context.optimizer,
+        context.weight_decay
+      );
     }
   }
 
@@ -929,11 +967,35 @@ export class Layer {
 
     const handler = Layer.type_handlers.get(layer.type);
     if (!handler || !handler.forward) {
-      // No handler or no forward method, just pass through
-      return input;
+      throw new Error(`Missing forward handler for layer ${id} of type ${layer.type}`);
     }
 
     const prepared_input = reshape_tensor(input, layer?.properties?.execution_input_shape);
+    layer.logits_gradient = null;
+    if (Layer.is_loss(id)) {
+      if (layer.child_ids.length) throw new Error(`Loss layer ${id} must be terminal`);
+      layer.cached_input = prepared_input;
+      layer.loss = null;
+      const parent = layer.parent_ids.length === 1 ? Layer.get(layer.parent_ids.get(0)) : null;
+      const binary =
+        layer.type === LayerType.BINARY_CROSS_ENTROPY && parent?.type === LayerType.SIGMOID;
+      const categorical =
+        layer.type === LayerType.CROSS_ENTROPY && parent?.type === LayerType.SOFTMAX;
+      if (target && (binary || categorical) && parent.child_ids.length === 1) {
+        const logits = parent.cached_input;
+        const grad = Tensor.zeros(logits.shape, logits.batch_size);
+        parent.logits_gradient = layer.logits_gradient = grad;
+        layer.loss = MLOps.runtime_store.logits_loss(
+          logits,
+          target,
+          grad,
+          binary,
+          layer.properties.enabled_logging,
+          Name.from(layer.properties.name || "cross_entropy_loss")
+        );
+        return prepared_input;
+      }
+    }
     const output = handler.forward(layer, prepared_input, target);
     return reshape_tensor(output, layer?.properties?.output_shape);
   }
@@ -954,11 +1016,14 @@ export class Layer {
 
     const handler = Layer.type_handlers.get(layer.type);
     if (!handler || !handler.backward) {
-      // No handler or no backward method, just pass through
-      return grad_output;
+      throw new Error(`Missing backward handler for layer ${id} of type ${layer.type}`);
     }
 
-    const prepared_grad = reshape_tensor(grad_output, layer?.properties?.execution_output_shape);
+    if (layer.logits_gradient) return layer.logits_gradient;
+    const prepared_grad =
+      Layer.is_loss(id) && target
+        ? layer.cached_input
+        : reshape_tensor(grad_output, layer?.properties?.execution_output_shape);
     const input_grad = handler.backward(layer, prepared_grad, target);
     return reshape_tensor(input_grad, layer?.properties?.inferred_input_shape);
   }
@@ -1005,14 +1070,16 @@ export class Layer {
     if (inputs.length === 0) return null;
     if (inputs.length === 1) return inputs[0];
 
-    // Return a tensor stack using the tensor with the largest fitting dimension as the reference tensor
-    let reference_tensor = inputs[0];
+    let sum = inputs[0];
     for (let i = 1; i < inputs.length; i++) {
-      if (inputs[i].size > reference_tensor.size) {
-        reference_tensor = inputs[i];
-      }
+      if (
+        sum.batch_size !== inputs[i].batch_size ||
+        !Tensor.shapes_equal(sum.shape, inputs[i].shape)
+      )
+        throw new Error(`Incompatible additive inputs for layer ${layer.id}`);
+      sum = sum.add(inputs[i]);
     }
-    return Tensor.stack(inputs, reference_tensor.shape);
+    return sum;
   }
 
   /**
