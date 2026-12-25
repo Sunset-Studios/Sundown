@@ -57,7 +57,7 @@ fn cs(
     if lane < SRC_PARENT_TAPS {
         let p = probes[SRC_PROBE_OFFSET_0 + probe_idx];
         let offset = src_parent_offset(p.grid, lane);
-        shared_neighbor[lane] = src_lookup_local(1u, (p.grid >> vec3<u32>(1u)) + offset, src_parent_lod(p.lod));
+        shared_neighbor[lane] = src_lookup_local(1u, (p.grid >> vec3<u32>(1u)) + offset, p.lod);
         shared_weight[lane] = src_parent_weight(offset);
     }
     workgroupBarrier();
@@ -70,7 +70,7 @@ fn cs(
             for (var k = 0u; k < SRC_PARENT_TAPS; k++) {
                 let nidx = shared_neighbor[k];
                 if nidx != INVALID_IDX {
-                    upper             += cascade_1[nidx * 128u + lane] * shared_weight[k];
+                    upper                 += cascade_1[nidx * 128u + lane] * shared_weight[k];
                 }
             }
         }

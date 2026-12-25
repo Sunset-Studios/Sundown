@@ -72,6 +72,8 @@ struct SrcRayRanges {
     parent: array<u32, SRC_HASH_OFFSET_3>,
     slot: array<u32, SRC_PROBE_OFFSET_3 + SRC_MAX_PROBES_3>,
     global_cursor: atomic<u32>,
+    traced_rays: array<atomic<u32>, 2>,
+    collect_stats: u32,
 };
 
 struct SrcCounterAtomic {
@@ -248,15 +250,15 @@ fn src_merge_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
     return vec4<f32>((local + f32(passes) * far) / f32(count), 1.0);
 }
 
-// C0 contains receiver-dependent guided irradiance. Keep opposite surfaces
-// separate even when a coarse camera shell puts them in the same cell.
-// The low four bits remain the camera LOD, including during interval replay.
+// Keep signed axis and plane fixed through merges and replay. Only the
+// low four bits change when the receiver overlaps two camera shells.
 fn src_leaf_key(lod: u32, normal: vec3<f32>, position: vec3<f32>) -> u32 {
-    // Horizontal layers can stack within a single distant cell. Separate
-    // floor/ceiling direction and quantized world height independently of LOD.
-    if abs(normal.y) < 0.999 || abs(normal.x) + abs(normal.z) > 0.0001 { return lod; }
-    let layer = i32(round(position.y / (4.0 * SRC_BASE_SPACING)));
-    return lod | 16u | (u32(normal.y < 0.0) << 5u) | (bitcast<u32>(layer) << 6u);
+    let n = abs(normal);
+    let axis = select(select(2u, 0u, n.x >= 0.999), 1u, n.y >= 0.999);
+    let off_axis = n.yzx + n.zxy;
+    if n[axis] < 0.999 || off_axis[axis] > 0.0001 { return lod; }
+    let layer = i32(round(position[axis] / SRC_BASE_SPACING));
+    return lod | ((axis + 1u) << 4u) | (u32(normal[axis] < 0.0) << 6u) | (bitcast<u32>(layer) << 7u);
 }
 
 fn src_parent_lod(key: u32) -> u32 {

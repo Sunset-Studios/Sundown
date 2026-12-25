@@ -144,6 +144,9 @@ and report details.
   the last available interval or gathers compatible pixel samples.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
+  Press `=` and run `rtgi_stats` for live diffuse rays per frame (visible pixels
+  and cache updates, excluding visibility and reflection rays), cascade probe
+  occupancy and estimated RTGI GPU memory. Press `=` again to dismiss.
 - **Reflections:** With `renderer.reflections.enabled=true`, screen-space
   reflections run first. RTGI fills misses with BVH-traced hits, including
   offscreen geometry. Rays that miss both sample the skybox or analytic sky.

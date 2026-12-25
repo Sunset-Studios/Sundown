@@ -77,6 +77,10 @@ In `deferred_shading.js`, `this.gi.add_passes(...)` calls `RTGI.add_passes(...)`
 
 ---
 
+### Console telemetry (`rtgi_stats`)
+
+Press `=` and run `rtgi_stats` to sample the pipeline at up to 10 Hz. The last three words of `SrcRayRanges` hold pixel rays, cache rays and an opt-in flag. On sampled frames the clear preserves only the uploaded flag. In `surface_cache_prepare.wgsl` the inactive bin's exclusive offset minus the workgroup start counts exactly the valid closest-hit rays, including probe-overflow fallbacks. Visibility and reflection rays are separate. A graph-local pass copies these two counts and four raw probe counts to one 24-byte readback; clamp each count to its pool limit before displaying occupancy. Memory estimates include resident `rtgi_` and `surface_cache_` buffers and single-level RGBA16F images, not shared scene data.
+
 ### Stage 1: Sparse Probe Hierarchy Allocation
 Probes are allocated **only where visible geometry exists**, organized in camera-centered LOD shells.
 
@@ -86,10 +90,10 @@ Probes are allocated **only where visible geometry exists**, organized in camera
    - Reconstruct the visible position with `visibility_reconstruct_corrected_position` using the signed triangle residual from `motion.z`.
    - `src_select_lod` uses Chebyshev distance. Shells end at `6 m * (internal_height / 1080) * 2^lod` to keep projected probe size stable as resolution changes. Blend linearly over the last 10%, stopping at LOD 15.
    - Algorithm 1 centers probes on half-integer grid points. Only cells containing a visible sample are requested. Rays start on the surface, not at the cell center.
-   - Insert `floor(position / ds0)` with `src_leaf_key`, plus the next shell in overlap. Horizontal receivers partition C0 by facing and world height rounded to 0.30 m so guided irradiance does not cross floors and ceilings. The low four bits hold the camera LOD; keep the packed key during replay and strip the layer for C1 and above. Other receivers retain the plain LOD. Count each primary ray once at the base hash slot. Using slots avoids reading a dense index before the winning invocation publishes it.
+   - Insert `floor(position / ds0)` with `src_leaf_key`, plus the next shell in overlap. Axis-aligned receivers partition all cascades by signed axis so coarser radiance does not cross wall or ceiling faces. Bits 0–3 hold camera LOD, bits 4–6 encode axis and sign, and bits 7–31 store the plane coordinate rounded to base spacing (0.075 m). Preserve the full key through allocation, deposit, replay, merge and debug lookup. Other receivers retain the plain LOD. Count each primary ray once at the base hash slot. Using slots avoids reading a dense index before the winning invocation publishes it.
    - `ray_indices` first stores the C0 slot and later the actual R2 index, indexed by global pixel (not sorted ray index).
 2. **`rtgi_src_init_parent_0..2` (`src_init_parent.wgsl`, indirect via `THREAD_DISPATCH_OFFSET`):**
-   - Insert `grid >> 1` at the identical LOD. Each child atomically adds its count to its parent, retaining the previous count as a relative range offset. `src_ray_offsets.wgsl` assigns absolute ranges to C3. This implements [Algorithm 3](https://arxiv.org/abs/2607.20384) without a separate reverse dispatch per level.
+   - Insert `grid >> 1` with the identical key. To bound plane-specific probe demand, axis-aligned children need 4, 16 or 64 primary rays to request C1, C2 or C3 respectively. Short branches reserve absolute ranges from the same global cursor as C3, marked by `INVALID_IDX` in the parent link. Deposit and replay can still use a matching parent allocated by a sibling. Each child atomically adds its count to its parent, retaining the previous count as a relative range offset. `src_ray_offsets.wgsl` assigns absolute ranges to C3. This implements [Algorithm 3](https://arxiv.org/abs/2607.20384) without a separate reverse dispatch per level.
 
 ---
 
@@ -162,7 +166,7 @@ After reading the ray index, overwrite that same pixel's index with one RGBE wor
 
 ### Stage 4a: Bounded world-space history (Section 5.2)
 
-`set_accumulation("interval")` is the default. Replay up to three completed streams after probe allocation, before current deposit and the destructive merge. Each stream stores the old C0 key table (1 MiB) and three words per pixel: packed leaf/direction/terminal levels/overlap plus primary and guided RGBE. Zero primary word means absent, not measured black. A pixel index is only a stream address, never a reprojection target. Replay matches the original integer grid and LOD against today's hash table separately at every level; parent observations can survive a missing leaf. Only originally sampled shells vote. Guided contributions stay in the extra C0 slot. Slot saturation remains bounded at 2,048 observations.
+`set_accumulation("interval")` is the default. Replay up to three completed streams after probe allocation, before current deposit and the destructive merge. Each stream stores the old C0 key table (1 MiB) and three words per pixel: packed leaf/direction/terminal levels/overlap plus primary and guided RGBE. Zero primary word means absent, not measured black. A pixel index is only a stream address, never a reprojection target. Replay matches the original integer grid and LOD against today's hash table separately at every level; parent observations can survive a missing leaf. Once a probe matches, replay folds the remaining radiance into the last available interval just like live deposit; never vote for a missing continuation. Only originally sampled shells vote. Guided contributions stay in the extra C0 slot. Slot saturation remains bounded at 2,048 observations.
 
 Read each stream before overwriting the oldest. Save the current key table after deposit; cache the deposit bind group by destination and replay bindings by stream. Resize, reset and raw debug views invalidate all ages. Memory is 36 bytes/pixel + 3 MiB, about 27 MiB above the old window at 1080p. The four-frame limit applies to SRC only, not secondary cache feedback. Like the paper this assumes semi-static lighting and geometry: changes can leave up to three old samples per ray stream. Use `set_accumulation("off")` to bypass replay or `set_accumulation("screen")` to compare against the old resolve. Never stack these modes.
 

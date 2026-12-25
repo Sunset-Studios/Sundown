@@ -7,6 +7,7 @@ import { CameraInfo } from "./camera_info.js";
 import { BVHDebug } from "./bvh_debug.js";
 import { PerformanceTrace } from "./performance_trace.js";
 import { ASVSMStats } from "./as_vsm_stats.js";
+import { RTGIStats } from "./rtgi_stats.js";
 import { DDGIStats } from "./ddgi_stats.js";
 import { DDGIConfigTool } from "./ddgi_config_tool.js";
 import { SVLMTool } from "./svlm_tool.js";
@@ -69,6 +70,7 @@ export class DevConsole extends SimulationLayer {
   is_open = false;
   history = [];
   history_index = -1;
+  history_draft = "";
   command_handlers = new Map();
   command_handler_list = [];
   current_suggestions = [];
@@ -88,6 +90,7 @@ export class DevConsole extends SimulationLayer {
     this.register_command("gpu_timer", new GPUTimerView());
     this.register_command("gpu_memory", new GPUMemoryView());
     this.register_command("ml_trace", new MLTraceTool());
+    this.register_command("rtgi_stats", new RTGIStats());
     this.register_command("ddgi_stats", new DDGIStats());
     this.register_command("ddgi", new DDGIConfigTool());
     this.register_command("svlm", new SVLMTool());
@@ -205,9 +208,13 @@ export class DevConsole extends SimulationLayer {
         input_state.is_focused = true;
       }
 
+      if (this.history_index !== -1 && input_state.value !== this.history[this.history_index]) {
+        this.history_index = -1;
+      }
+
       const current_text = input_state.value.trim();
-      if (current_text === "") {
-        this.current_suggestions = [];
+      if (this.history_index !== -1 || current_text === "") {
+        this.current_suggestions.length = 0;
         this.suggestion_index = -1;
       } else {
         const commands = Array.from(this.command_handlers.keys());
@@ -287,12 +294,17 @@ export class DevConsole extends SimulationLayer {
 
   _navigate_history(direction, input_state) {
     if (this.history.length === 0) return;
+    if (this.history_index === -1) {
+      if (direction < 0) return;
+      this.history_draft = input_state.value;
+    }
+
     this.history_index = Math.max(
       -1,
       Math.min(this.history.length - 1, this.history_index + direction)
     );
     if (this.history_index === -1) {
-      input_state.value = "";
+      input_state.value = this.history_draft;
     } else {
       input_state.value = this.history[this.history_index];
     }
@@ -348,6 +360,7 @@ export class DevConsole extends SimulationLayer {
 
   show() {
     this.is_open = true;
+    this.history_index = -1;
     const input_state = UIContext.input_field_state[input_name];
     if (input_state) {
       input_state.value = "";
