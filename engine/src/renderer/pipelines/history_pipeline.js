@@ -73,17 +73,11 @@ export class HistoryPipeline {
 
   _add_lighting_mip_passes(render_graph, prev_lighting_image, lighting_mip_levels) {
     for (let mip_level = 1; mip_level < lighting_mip_levels; mip_level++) {
-      const lighting_mip_params = render_graph.create_buffer({
-        name: `prev_lighting_mip_params_${mip_level}`,
-        data: [0.0, 0.0, 0.0, 0.0],
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-
       render_graph.add_pass(
         `prev_lighting_mip_${mip_level}`,
         RenderPassFlags.Compute,
         {
-          inputs: [prev_lighting_image, prev_lighting_image, lighting_mip_params],
+          inputs: [prev_lighting_image, prev_lighting_image],
           outputs: [prev_lighting_image],
           input_views: [mip_level, mip_level + 1],
           shader_setup: history_lighting_mip_shader_setup,
@@ -91,15 +85,10 @@ export class HistoryPipeline {
         (graph, frame_data) => {
           const pass = graph.get_physical_pass(frame_data.current_pass);
           const prev_lighting = graph.get_physical_image(prev_lighting_image);
-          const params = graph.get_physical_buffer(lighting_mip_params);
-
-          const src_width = Math.max(1, prev_lighting.config.width >> (mip_level - 1));
-          const src_height = Math.max(1, prev_lighting.config.height >> (mip_level - 1));
           const dst_width = Math.max(1, prev_lighting.config.width >> mip_level);
           const dst_height = Math.max(1, prev_lighting.config.height >> mip_level);
 
-          params.write([src_width, src_height, dst_width, dst_height]);
-          pass.dispatch((dst_width + 7) / 8, (dst_height + 7) / 8, 1);
+          pass.dispatch(Math.ceil(dst_width / 8), Math.ceil(dst_height / 8), 1);
         }
       );
     }

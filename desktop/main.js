@@ -13,7 +13,7 @@ const smoke_options = smoke ? JSON.parse(process.env.SUNDOWN_SMOKE_OPTIONS || "{
 const app_url = smoke
   ? smoke_options.url || "sundown://app/?smoke=1"
   : development
-    ? "http://127.0.0.1:3000/"
+    ? `http://127.0.0.1:${process.env.SUNDOWN_DEV_PORT || 3000}/`
     : "sundown://app/";
 let main_window = null;
 let smoke_session = null;
@@ -63,7 +63,7 @@ async function create_window() {
         })
       : new SmokeSession(app, main_window, ipcMain, session_options);
   }
-  
+
   await main_window.loadURL(app_url);
 }
 

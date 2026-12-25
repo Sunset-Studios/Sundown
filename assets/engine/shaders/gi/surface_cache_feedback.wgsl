@@ -83,8 +83,8 @@ fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
 fn surface_cache_observe_receiver(index: u32) {
     let size = params.resolution;
     let pixel = src_ray_pixel(index, size.x);
-    let phase = (u32(frame_info.frame_index) >> 1u) & 7u;
-    if any(vec2<u32>(pixel) >= size) || ((u32(pixel.x) & 2u) >> 1u) + (u32(pixel.y) & 3u) * 2u != phase {
+    let phase = u32(frame_info.frame_index) & 15u;
+    if any(vec2<u32>(pixel) >= size) || (u32(pixel.x) & 3u) + (u32(pixel.y) & 3u) * 4u != phase {
         return;
     }
     let depth = textureLoad(depth_texture, pixel, 0).r;

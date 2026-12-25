@@ -7,7 +7,9 @@
 @group(1) @binding(3) var<storage, read> src_counter: SrcCounter;
 @group(1) @binding(4) var<storage, read_write> dst_counter: SrcCounterAtomic;
 
-fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) {
+@group(1) @binding(5) var<storage, read_write> ranges: SrcRayRanges;
+
+fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     let kh = src_probe_key_hash(grid, lod);
     let offset = src_hash_offset(level);
     let mask = src_hash_size(level) - 1u;
@@ -24,21 +26,22 @@ fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) {
                 let idx = atomicAdd(&dst_counter.probe_count, 1u);
                 if idx < max_probes {
                     probes[probe_base + idx] = SrcProbe(grid, lod);
+                    ranges.slot[probe_base + idx] = slot;
                     atomicStore(&hashmaps[slot].probe_index, idx + 1u);
                     atomicMax(&dst_counter.thread_dispatch_x, (idx >> 6u) + 1u);
                     atomicMax(&dst_counter.probe_dispatch_x, idx + 1u);
                 }
-                return;
+                return slot;
             }
             observed = res.old_value;
             if observed != 0u {
                 break;
             }
         }
-        if observed == 0u || observed == kh.y {
-            return;
-        }
+        if observed == kh.y { return slot; }
+        if observed == 0u { break; }
     }
+    return INVALID_IDX;
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -48,6 +51,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= count {
         return;
     }
-    let p = probes[src_probe_offset(level) + gid.x];
-    src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod & SRC_FACE_LOD_MASK);
+    let index = src_probe_offset(level) + gid.x;
+    let p = probes[index];
+    let parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), src_parent_lod(p.lod));
+    let slot = ranges.slot[index];
+    let count_rays = atomicLoad(&ranges.cursor[slot]);
+    ranges.parent[slot] = parent;
+    if parent != INVALID_IDX {
+        let start = atomicAdd(&ranges.cursor[parent], count_rays);
+        atomicStore(&ranges.cursor[slot], start);
+    }
 }

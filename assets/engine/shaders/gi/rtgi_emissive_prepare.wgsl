@@ -1,3 +1,4 @@
+#define BVH_SMALL_GROUP
 #include "common.wgsl"
 #include "acceleration_common.wgsl"
 #include "acceleration/bvh_ray_traversal.wgsl"
@@ -32,19 +33,20 @@ struct EmitterChoice {
 };
 
 // Spend a second visibility ray on strong emitters and receivers without stable support.
-fn rtgi_extra_sample(pixel: vec2<i32>, motion: vec2<f32>, normal: vec3<f32>, importance: f32) -> bool {
+fn rtgi_extra_sample(pixel: vec2<i32>, normal: vec3<f32>, importance: f32) -> bool {
     if importance > 0.5 {
         return true;
     }
     if importance <= 0.05 {
         return false;
     }
+    let motion = textureLoad(motion_texture, pixel, 0).xy;
     let prev_uv = coord_to_uv(pixel, params.resolution) + motion * vec2<f32>(-0.5, 0.5);
     if any(prev_uv < vec2<f32>(0.0)) || any(prev_uv >= vec2<f32>(1.0)) {
         return true;
     }
     let prev = uv_to_coord(prev_uv, params.resolution);
-    return textureLoad(history_texture, prev, 0).w < 4.0 || dot(normal, textureLoad(prev_normal_texture, prev, 0).xyz) < 0.94;
+    return textureLoad(history_texture, prev, 0).w < 0.15 || dot(normal, textureLoad(prev_normal_texture, prev, 0).xyz) < 0.94;
 }
 
 // Evaluate both proposals against this receiver's entire candidate distribution.
@@ -52,7 +54,7 @@ fn rtgi_extra_sample(pixel: vec2<i32>, motion: vec2<f32>, normal: vec3<f32>, imp
 // The relative density of the primary hit must not depend on which triangle won.
 fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>) -> EmitterChoice {
     var choice = EmitterChoice(INVALID_IDX, 0.0, INVALID_IDX, 0.0, 0.0, 0.0, 0.0);
-    let buckets = arrayLength(&ray_work) - RTGI_EMITTER_BUCKETS;
+    let buckets = arrayLength(&ray_work) - RTGI_EMITTER_RECORDS;
     for (var layer = 0u; layer < RTGI_EMITTER_GRIDS; layer++) {
         let bounds = ray_work[buckets - RTGI_EMITTER_GRIDS + layer];
         let lower = bitcast<vec3<i32>>((~bounds.a.xyz) ^ vec3<u32>(RTGI_CELL_SIGN));
@@ -72,19 +74,20 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                     let cell = first + vec3<i32>(x, y, z);
                     let offset = vec3<u32>(cell - base);
                     let i = layer * 27u + offset.z * 9u + offset.y * 3u + offset.x;
-                    let gap = max(abs(grid - vec3<f32>(cell) - 0.5) - 0.5, vec3<f32>(0.0));
-                    if dot(gap, gap) >= 1.0 {
-                        continue;
-                    }
                     let bucket = rtgi_emitter_bucket(cell, width);
-                    let slots = ray_work[buckets + bucket];
-                    if all((slots.a | slots.b) == vec4<u32>(0u)) {
+                    var keys = ray_work[buckets + bucket].a;
+                    if keys.x == 0u {
                         continue;
                     }
                     for (var j = 0u; j < RTGI_EMITTER_SLOTS; j++) {
-                        let slot = select(slots.a, slots.b, j >= 4u)[j & 3u];
+                        if j == 4u {
+                            keys = ray_work[buckets + bucket].b;
+                        } else if j == RTGI_EMITTER_RECORD_WORDS {
+                            keys = ray_work[buckets + bucket + 1u].a;
+                        }
+                        let slot = keys[j & 3u];
                         if slot == 0u {
-                            continue;
+                            break;
                         }
                         let index = slot & 0xffffu;
                         let light = emitters.lights[index];
@@ -93,12 +96,16 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                             continue;
                         }
                         let delta = center - position;
+                        if dot(light.normal_area.xyz, delta) >= 0.0 || dot(normal, delta) <= 0.0 {
+                            continue;
+                        }
+                        let support = rtgi_emitter_support(delta, width);
+                        if support == 0.0 { continue; }
                         let distance_sq = max(dot(delta, delta), 1e-6);
                         let direction = delta * inverseSqrt(distance_sq);
                         let projected_area = emissive_projected_area(light, direction, distance_sq);
-                        let support = rtgi_emitter_support(distance_sq, width);
                         let weight = support * luminance(light.radiance_weight.rgb) * min(projected_area, PI) * max(dot(normal, direction), 0.0);
-                        choice.total                   += weight;
+                        choice.total       += weight;
                         if all(traced.a == light.triangle) {
                             let facing = -dot(primary, light.normal_area.xyz);
                             if facing > 0.0 {
@@ -124,7 +131,7 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
     return choice;
 }
 
-@compute @workgroup_size(128, 1, 1)
+@compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     if gid.x >= batch.size {
         return;
@@ -137,7 +144,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let pixel = src_ray_pixel(index, params.resolution.x);
     let traced = ray_work[gid.x];
     let cache = batch.cache_mode != 0u;
-    if emitters.header.light_count == 0u || traced.a.x == RTGI_INACTIVE || (!cache && u32(pixel.x | 1) >= params.resolution.x) {
+    if emitters.header.light_count == 0u || traced.a.x == RTGI_INACTIVE {
         ray_work[output_index] = result;
         return;
     }
@@ -151,7 +158,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         return;
     }
     var samples = 1u;
-    if !cache && rtgi_extra_sample(pixel, textureLoad(motion_texture, pixel, 0).xy, normal, choice.total) {
+    if !cache && rtgi_extra_sample(pixel, normal, choice.total) {
         samples = 2u;
     }
     let hit_pdf = choice.hit_density / choice.total;
@@ -191,7 +198,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
             }
             let pdf = probability * rtgi_triangle_pdf(distance_sq, light_cosine, light.normal_area.w);
             let score = rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache), cosine_pdf, samples);
-            weight         += score;
+            weight                       += score;
             if uint_to_normalized_float(hash(sequence ^ (0x7f4a7c15u + i * 4u + j))) * weight < score {
                 bary = candidate;
                 selected_delta = delta;
@@ -200,10 +207,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         if weight <= 0.0 {
             continue;
         }
-        weight       *= rtgi_emitter_support(dot(center, center), rtgi_emitter_width(light.normal_area.w)) / f32(strata);
+        weight       *= rtgi_emitter_support(center, rtgi_emitter_width(light.normal_area.w)) / f32(strata);
         var ray = rtgi_ray(origin, normalize(selected_delta), length(selected_delta) * 0.9999);
         if !trace_ray_any(&ray) {
-            total                   += weight;
+            total                                 += weight;
             if result.a.x == INVALID_IDX || uint_to_normalized_float(hash(sequence ^ 0x6284d7a1u)) * total < weight {
                 result.a = light.triangle;
                 result.b.x = pack2x16unorm(bary);

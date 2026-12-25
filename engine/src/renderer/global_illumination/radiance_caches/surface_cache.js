@@ -13,12 +13,14 @@ const UPDATE_SLICES = 4;
 const CELL_WORDS = 16;
 const RAY_WORDS = 8;
 const WORKGROUP_SIZE = 128;
+// BVH_SMALL_GROUP halves the per-workgroup BLAS stack for both traversal passes.
+const TRACE_WORKGROUP_SIZE = 64;
 // A primary ray and its emitter sample share the existing 16 MiB wavefront budget.
 export const RTGI_PIXEL_BATCH_SIZE = 262144;
-// One eight-slot bucket per ray record in the shared buffer's reserved tail.
-const EMITTER_BUCKETS = 8192;
+// Each twelve-slot bucket spans two ray records in the reserved tail.
+const EMITTER_BUCKET_RECORDS = 8192;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
-const EMITTER_RECORDS = EMITTER_BUCKETS + 2;
+const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2;
 
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl" } } };
@@ -45,15 +47,18 @@ export class RayTraceBatch {
     this.trace_name = `${name}_trace`;
     this.shade_name = `${name}_shade`;
     this.trace_pass = { shader_setup: trace_shader, inputs: Array(11), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(16), outputs: Array(2) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(17), outputs: Array(3) };
     this.execute = (graph, frame_data) =>
       graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
+    this.execute_trace = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch(this.trace_workgroups, 1, 1);
     this.upload = (graph) => graph.get_physical_buffer(this.uniform).write_raw(this.data);
   }
 
   set_size(size) {
     this.data[1] = size;
     this.workgroups = Math.ceil(size / WORKGROUP_SIZE);
+    this.trace_workgroups = Math.ceil(size / TRACE_WORKGROUP_SIZE);
   }
 
   begin(graph) {
@@ -75,7 +80,7 @@ export class RayTraceBatch {
     trace[9] = cache.entity_index_lookup;
     trace[10] = frame.dense_lights;
     this.trace_pass.outputs[0] = cache.ray_work;
-    graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute);
+    graph.add_pass(this.trace_name, RenderPassFlags.Compute, this.trace_pass, this.execute_trace);
   }
 
   add_shade(graph, cache, frame, output) {
@@ -96,6 +101,7 @@ export class RayTraceBatch {
     shade[13] = cache.lighting.skybox_image;
     shade[14] = output;
     shade[15] = cache.textures.roughness;
+    shade[16] = this.shade_pass.outputs[2] = frame.history;
     this.shade_pass.outputs[0] = cache.ray_work;
     this.shade_pass.outputs[1] = output;
     graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
@@ -115,7 +121,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
       b_force_keep_pass: true,
     };
     this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_prepare`;
-    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(8), outputs: Array(1) };
+    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(10), outputs: Array(3) };
     this.execute_prepare = (graph, frame_data) =>
       graph
         .get_physical_pass(frame_data.current_pass)
@@ -140,6 +146,8 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     prepare[5] = frame.normal;
     prepare[6] = frame.motion;
     prepare[7] = frame.albedo;
+    prepare[8] = this.prepare_pass.outputs[1] = frame.ray_ranges;
+    prepare[9] = this.prepare_pass.outputs[2] = frame.ray_indices;
     graph.add_pass(
       this.prepare_name,
       RenderPassFlags.Compute,
@@ -156,7 +164,12 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     emissive[12] = frame.prev_normal;
     emissive[13] = frame.history;
     this.emissive_pass.outputs[0] = cache.ray_work;
-    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive_pass, this.execute);
+    graph.add_pass(
+      this.emissive_name,
+      RenderPassFlags.Compute,
+      this.emissive_pass,
+      this.execute_trace
+    );
 
     this.add_shade(graph, cache, frame, frame.output);
 

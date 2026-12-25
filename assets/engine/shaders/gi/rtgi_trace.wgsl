@@ -1,3 +1,4 @@
+#define BVH_SMALL_GROUP
 #include "common.wgsl"
 #include "acceleration_common.wgsl"
 #include "gi/surface_cache_common.wgsl"
@@ -40,7 +41,7 @@ fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, light_sample: 
         }
         let cosine = max(dot(hit_normal, get_light_dir(candidate, position)), 0.0);
         let weight = power * get_light_attenuation(candidate, position) * cosine;
-        total             += weight;
+        total                 += weight;
         if weight > 0.0 && (index == INVALID_IDX || uint_to_normalized_float(hash(seed + i)) * total < weight) {
             index = id;
             selected = weight;
@@ -62,7 +63,7 @@ fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, light_sample: 
     return select(vec2<u32>(index, bitcast<u32>(scale)), hidden, trace_ray_any(&shadow_ray));
 }
 
-@compute @workgroup_size(128, 1, 1)
+@compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE, 1, 1)
 fn cs(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,

@@ -1,4 +1,8 @@
+#if BVH_SMALL_GROUP
+const BVH_TRAVERSAL_WORKGROUP_SIZE = 64u;
+#else
 const BVH_TRAVERSAL_WORKGROUP_SIZE = 128u;
+#endif
 
 // BLAS traversal is nested inside TLAS traversal, so only the deeper BLAS stack moves to
 // workgroup memory. Lane-interleaving keeps each wave's stack accesses bank-friendly while

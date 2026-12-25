@@ -160,10 +160,12 @@ fn surface_cache_decode(packed: u32) -> vec3<f32> {
     return unpack4x8unorm(packed).xyz * bitcast<f32>((packed >> 1u) & 0x7f800000u);
 }
 
-// Advance one quarter of the way to the mean over a full slice interval.
+// Reach the first estimate in one slice instead of treating empty history as black.
+// Ease into the mature 25% response over the first four observations.
 // Confidence weights LOD interpolation, not the radiance of a valid sample.
 fn surface_cache_resolve(filtered: u32, estimate: vec4<f32>, elapsed: u32) -> vec3<f32> {
-    let response = f32(elapsed) * (0.25 / f32(SURFACE_CACHE_UPDATE_SLICES));
+    let visits = clamp(estimate.w, 1.0, 4.0);
+    let response = f32(elapsed) / (f32(SURFACE_CACHE_UPDATE_SLICES) * visits);
     return mix(surface_cache_decode(filtered), estimate.xyz, response);
 }
 

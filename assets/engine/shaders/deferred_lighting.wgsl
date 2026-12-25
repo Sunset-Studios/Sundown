@@ -108,8 +108,6 @@ fn vs(
 fn fs(v_out: VertexOutput) -> FragmentOutput {
     let uv = vec2<f32>(v_out.uv);
 
-    var tex_sky = textureSample(skybox_texture, global_sampler, uv);
-
     var tex_albedo = textureSample(albedo_texture, global_sampler, uv);
     var albedo = tex_albedo.rgb;
 
@@ -122,17 +120,6 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
     var normal_length = length(normal);
     let normalized_normal = normal / max(normal_length, 1e-6);
     let lit = tex_normal.w > 0.0 && normal_length > 0.0;
-
-    let tex_smra = textureLoad(smra_texture, pixel, 0);
-    var roughness = tex_smra.g;
-    let material_ao = tex_smra.a;
-    var ao = material_ao;
-    var bent_normal = normalized_normal;
-
-#if AO_ENABLED
-    ao *= textureSample(ao_texture, non_filtering_sampler, uv).r;
-    bent_normal = textureSample(bent_normal_texture, non_filtering_sampler, uv).xyz;
-#endif
 
     let view_index = u32(frame_info.view_index);
     let depth = textureLoad(depth_texture, pixel, 0).r;
@@ -150,9 +137,21 @@ fn fs(v_out: VertexOutput) -> FragmentOutput {
 
     var output: FragmentOutput;
     if !lit {
+        let tex_sky = textureSampleLevel(skybox_texture, global_sampler, uv, 0.0);
         output.color = vec4<f32>(tex_sky.rgb * mix(vec3<f32>(1.0), albedo, tex_albedo.a) + emissive * albedo, 1.0);
         return output;
     }
+    let tex_smra = textureLoad(smra_texture, pixel, 0);
+    var roughness = tex_smra.g;
+    let material_ao = tex_smra.a;
+    var ao = material_ao;
+    var bent_normal = normalized_normal;
+
+#if AO_ENABLED
+    ao *= textureSampleLevel(ao_texture, non_filtering_sampler, uv, 0.0).r;
+    bent_normal = textureSampleLevel(bent_normal_texture, non_filtering_sampler, uv, 0.0).xyz;
+#endif
+
     var color = emissive * albedo;
     let bits = layer_bits(tex_normal.w);
     let surface = prepare_surface(albedo, tex_smra, dot(normalized_normal, view_dir), bits);

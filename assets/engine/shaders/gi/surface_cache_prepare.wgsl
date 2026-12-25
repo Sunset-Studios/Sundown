@@ -11,6 +11,23 @@
 @group(1) @binding(5) var normal_texture: texture_2d<f32>;
 @group(1) @binding(6) var motion_texture: texture_2d<f32>;
 @group(1) @binding(7) var albedo_texture: texture_2d<f32>;
+@group(1) @binding(8) var<storage, read_write> ranges: SrcRayRanges;
+@group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
+
+// Overlap pixels trace one ray from the base shell and deposit it into both.
+fn src_reserve_ray(pixel_index: u32) -> u32 {
+    var slot = ray_indices[pixel_index];
+    if slot == INVALID_IDX { return hash(pixel_index); }
+    var index = atomicAdd(&ranges.cursor[slot], 1u);
+    for (var level = 1u; level <= 3u; level++) {
+        slot = ranges.parent[slot];
+        if slot < src_hash_offset(level) || slot >= src_hash_offset(level) + src_hash_size(level) {
+            return hash(pixel_index);
+        }
+        index       += atomicLoad(&ranges.cursor[slot]);
+    }
+    return index;
+}
 
 const INACTIVE_BIN = 64u;
 var<workgroup> counts: array<atomic<u32>, 65>;
@@ -73,16 +90,11 @@ fn prepare_ray(local_index: u32) -> u32 {
     var light_sample: f32;
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
-        let lod = src_select_lod(position, receiver);
-        let ds0 = src_spacing(0u, lod.base);
-        let stable_position = src_unjittered_position(pixel, params.resolution, position, normal, ds0);
-        let ray_index = src_world_ray_index(stable_position, normal, ds0);
+        let primary_index = src_reserve_ray(source_index);
+        ray_indices[source_index] = primary_index;
+        direction = src_primary_direction(primary_index, normal);
+        let ray_index = primary_index + u32(frame_info.frame_index) * SRC_FRAME_STRIDE;
         emitter_sequence = ray_index;
-        let primary_index = src_primary_ray_index(ray_index, u32(frame_info.frame_index));
-        direction = src_decode_sphere(src_r2(primary_index));
-        if dot(direction, normal) < 0.0 {
-            direction = -direction;
-        }
         light_sample = uint_to_normalized_float(hash(ray_index ^ 0x2c1b3c6du));
     } else {
         let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
@@ -100,13 +112,14 @@ fn prepare_ray(local_index: u32) -> u32 {
     ray_work[source].sequence = emitter_sequence;
     ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(direction), bitcast<u32>(light_sample));
     ray_work[local_index].direction_or_level = cell_level;
-    return src_dir_index(encode_octahedral_normalized(direction), 1u);
+    let cell = min(vec2<u32>(encode_octahedral_normalized(direction) * 8.0), vec2<u32>(7u));
+    return src_morton_expand(cell.x) | (src_morton_expand(cell.y) << 1u);
 }
 
 // Transpose complete 32-row bands to keep origins nearby within each sort.
 // Leave partial bands linear so even a short final batch is a permutation.
 fn trace_sample_index(index: u32) -> u32 {
-    let stride = (params.resolution.x + 1u) / 2u;
+    let stride = params.resolution.x;
     let band_size = stride * 32u;
     let base = index / band_size * band_size;
     if batch.cache_mode != 0u || base + band_size > batch.size {
@@ -135,7 +148,7 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
     if lane <= INACTIVE_BIN {
         var sum = start;
         for (var k = 0u; k < lane; k++) {
-            sum         += atomicLoad(&counts[k]);
+            sum                 += atomicLoad(&counts[k]);
         }
         offsets[lane] = sum;
     }

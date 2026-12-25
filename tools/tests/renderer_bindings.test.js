@@ -235,7 +235,7 @@ test("RTGI rejects separated surfaces even when just one plane detects the gap",
   assert.deepEqual([...result], [1, 0, 0, 0, 0, 1, 0]);
 });
 
-test("RTGI short rays reject distant cache anchors and full cells have no radial cutoff", () => {
+test("RTGI short rays downweight distant cache anchors and full cells have no radial cutoff", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
     ${surface_cache_source}
@@ -254,7 +254,8 @@ test("RTGI short rays reject distant cache anchors and full cells have no radial
   `;
   const result = new Float32Array(7);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.deepEqual([...result.subarray(0, 3)], [0, 1, 1]);
+  assert.ok(Math.abs(result[0] - 0.05 / 0.34) < 1e-6);
+  assert.deepEqual([...result.subarray(1, 3)], [1, 1]);
   assert.ok(result[3] > 0.999);
   for (const [i, value] of [38, 12, 1].entries()) assert.ok(Math.abs(result[i + 4] - value) < 0.13);
 });
@@ -266,15 +267,22 @@ test("RTGI confidence does not attenuate a young cell's irradiance", () => {
     @group(0) @binding(0) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn cs() {
         let estimate = vec4<f32>(4.0, 2.0, 1.0, 1.0);
-        result[0] = surface_cache_resolve(0u, estimate, 4u).x;
+        for (var i = 0u; i < 4u; i++) {
+            result[i] = surface_cache_resolve(0u, estimate, i + 1u).x;
+        }
         let base = surface_cache_encode(estimate.xyz);
-        result[1] = surface_cache_resolve(base, estimate, 4u).x;
+        result[4] = surface_cache_resolve(base, estimate, 1u).x;
+        for (var visit = 2u; visit <= 4u; visit++) {
+            let next = vec4<f32>(estimate.xyz, f32(visit));
+            result[visit + 3u] = surface_cache_resolve(0u, next, 4u).x;
+        }
     }
   `;
-  const result = new Float32Array(2);
+  const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.equal(result[0], 1);
-  assert.ok(Math.abs(result[1] - 4) < 0.02);
+  assert.deepEqual([...result.subarray(0, 4)], [1, 2, 3, 4]);
+  assert.ok(Math.abs(result[4] - 4) < 0.02);
+  assert.deepEqual(result.slice(5), new Float32Array([2, 4 / 3, 1]));
 });
 
 test("RTGI spreads a bright hit over four frames without a jump at slice rollover", () => {
@@ -374,7 +382,7 @@ test("glTF shared UVs rotate after scale without changing the source or doubling
 
 test("RTGI preserves cool-white panel radiance and bounds full slots below u32 overflow", () => {
   const deposit = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_deposit.wgsl", import.meta.url),
+    new URL("../../assets/engine/shaders/gi/src_interval.wgsl", import.meta.url),
     "utf8"
   );
   const source = `
@@ -401,20 +409,24 @@ test("RTGI deposits distant light exactly once when any parent pool is full", ()
     new URL("../../assets/engine/shaders/gi/src_deposit.wgsl", import.meta.url),
     "utf8"
   );
+  const interval = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_interval.wgsl", import.meta.url),
+    "utf8"
+  );
   const source = `
     const INVALID_IDX = 0xffffffffu;
-    ${src_common.replace("SRC_MAX_PROBES_0 * 16u", "1u")}
+    ${src_common.replace("SRC_MAX_PROBES_0 * 32u", "1u")}
     ${deposit.slice(deposit.indexOf("@group(1) @binding(6)"), deposit.indexOf("@group(1) @binding(10)"))}
     var<private> last_level: u32;
     fn src_lookup_local(level: u32, grid: vec3<i32>, key: u32) -> u32 {
       return select(INVALID_IDX, 0u, level <= last_level);
     }
-    ${deposit.slice(deposit.indexOf("fn src_deposit_lod"), deposit.indexOf("@compute"))}
+    ${interval.slice(interval.indexOf("fn src_deposit_lod"))}
     @compute @workgroup_size(1) fn check_deposit() {
       for (var level = 0u; level < 4u; level++) {
         last_level = level;
-        src_deposit_lod(vec3<f32>(0.0), 0u, vec3<u32>(7u, 11u, 13u),
-          65504.0, 0u, vec3<u32>(0u), vec3<f32>(0.0, 1.0, 0.0));
+        src_deposit_lod(vec3<i32>(0), 0u, vec3<u32>(7u, 11u, 13u),
+          src_terminal(65504.0,0u), 0u, vec3<u32>(0u),false);
       }
     }
   `;
@@ -437,6 +449,23 @@ test("RTGI deposits distant light exactly once when any parent pool is full", ()
     1: { 6: slots[0], 7: slots[1], 8: slots[2], 9: slots[3] },
   });
   assert.deepEqual([...slots[3].slice(0, 4)], [14, 22, 26, 3]);
+});
+
+test("RTGI shells double both spacing and intervals without changing the parent LOD", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec2<f32>>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+      result[id.x] = vec2<f32>(src_spacing(1u, id.x), src_interval_limit(id.x));
+    }`;
+  const result = new Float32Array(32);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 16, {
+    0: { 0: result },
+  });
+  for (let i = 0; i < 16; i++) {
+    assert.ok(Math.abs(result[2 * i] / 2 ** i - 0.15) < 1e-6);
+    assert.ok(Math.abs(result[2 * i + 1] / 2 ** i - 0.12) < 1e-6);
+  }
 });
 
 test("RTGI cache spacing blends continuously and saturates at the last shell", () => {
@@ -482,7 +511,7 @@ test("RTGI rough metal receives broad reflected light without adding a diffuse f
   assert.ok(Math.abs(result[4] - (result[0] + result[3]) / 2) < 1e-6);
 });
 
-test("RTGI covers the azimuth on checkerboard revisits within one history window", () => {
+test("RTGI covers the azimuth on consecutive frames within one history window", () => {
   const source = `
     struct Frame { frame_index: f32, };
     var<private> frame_info: Frame;
@@ -490,8 +519,8 @@ test("RTGI covers the azimuth on checkerboard revisits within one history window
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> samples: array<vec2<f32>>;
     @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        frame_info.frame_index = f32(id.x * 2u);
-        let index = src_world_ray_index(vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0.075);
+        frame_info.frame_index = f32(id.x);
+        let index = u32(frame_info.frame_index) * SRC_FRAME_STRIDE;
         samples[id.x] = src_r2(index);
     }
   `;
@@ -503,120 +532,82 @@ test("RTGI covers the azimuth on checkerboard revisits within one history window
   assert.ok(quadrants.size >= 3);
 });
 
-test("RTGI holds a world-seeded quarter of primary directions without changing the animated sequence", () => {
-  const source = `
-    fn hash(x: u32) -> u32 { return x; }
-    ${src_common}
-    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
-    @compute @workgroup_size(1) fn check_primary() {
-        for (var i = 0u; i < 16u; i++) {
-            let world = 0xfffffff0u + i;
-            let frame = 1234u;
-            let animated = world + frame * SRC_FRAME_STRIDE;
-            result[3u * i] = src_primary_ray_index(animated, frame);
-            result[3u * i + 1u] = src_primary_ray_index(animated + SRC_FRAME_STRIDE, frame + 1u);
-            result[3u * i + 2u] = animated;
-        }
-    }
-  `;
-  const result = new Uint32Array(48);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_primary", 1, {
-    0: { 0: result },
-  });
-  const stride = 7685310;
-  let heldCount = 0;
-  for (let i = 0; i < 16; i++) {
-    const world = (0xfffffff0 + i) >>> 0;
-    const animated = (world + 1234 * stride) >>> 0;
-    const expectedHeld = ((world ^ 0xc2b2ae35) & 3) === 0;
-    assert.equal(result[3 * i + 2], animated);
-    assert.equal(result[3 * i], expectedHeld ? world : animated);
-    assert.equal(result[3 * i + 1], expectedHeld ? world : (animated + stride) >>> 0);
-    heldCount += Number(expectedHeld);
-  }
-  assert.equal(heldCount, 4);
-});
-
-test("RTGI separates six receiving faces while preserving the spacing LOD", () => {
-  const source = `
-    ${src_common}
-    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
-    @compute @workgroup_size(1) fn check_faces() {
-      for (var i = 0u; i < 6u; i++) {
-        var normal = vec3<f32>(0.001);
-        normal[i / 2u] = select(1.0, -1.0, i % 2u == 1u);
-        result[i] = src_receiver_key(11u, normal);
-        result[i+6u] = result[i] & SRC_LOD_MASK;
-      }
-    }
-  `;
-  const result = new Uint32Array(12);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_faces", 1, {
-    0: { 0: result },
-  });
-  assert.equal(new Set(result.subarray(0, 6)).size, 6);
-  assert.deepEqual([...result.subarray(6)], Array(6).fill(11));
-});
-
-test("RTGI isolates parallel trim inside a probe while retaining directional parent support", () => {
+test("RTGI separates stacked horizontal receivers only at the leaf, including shell overlap", () => {
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
     @compute @workgroup_size(1) fn check_layers() {
-      let normal = vec3<f32>(0.0, 0.0, -1.0);
-      let wall = vec3<f32>(0.0, 0.0, -0.12);
-      let trim = vec3<f32>(0.0, 0.0, -0.145);
-      result[0] = src_layer_key(0u, normal, wall);
-      result[1] = src_layer_key(0u, normal, trim);
-      result[2] = src_layer_key(0u, normal, wall + vec3<f32>(0.1, 0.3, 0.00001));
-      result[3] = result[0] & SRC_FACE_LOD_MASK;
-      result[4] = result[1] & SRC_FACE_LOD_MASK;
-      result[5] = src_layer_key(0u, -normal, wall) & SRC_FACE_LOD_MASK;
+      let up = vec3<f32>(0.0, 1.0, 0.0);
+      let roof = vec3<f32>(0.0, 0.1, 0.0);
+      result[0] = src_leaf_key(14u, up, roof);
+      result[1] = src_leaf_key(14u, -up, roof);
+      result[2] = src_leaf_key(14u, up, roof - up);
+      result[3] = src_leaf_key(15u, up, roof - up);
+      result[4] = src_parent_lod(result[2]);
+      result[5] = src_parent_lod(result[3]);
+      result[6] = src_leaf_key(14u, vec3<f32>(1.0,0.0,0.0), roof);
     }
   `;
-  const result = new Uint32Array(6);
+  const result = new Uint32Array(7);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_layers", 1, {
     0: { 0: result },
   });
-  assert.notEqual(result[0], result[1]);
-  assert.equal(result[0], result[2]);
-  assert.equal(result[3], result[4]);
-  assert.notEqual(result[3], result[5]);
+  assert.equal(new Set(result.slice(0, 3)).size, 3);
+  assert.equal(result[2] + 1, result[3]);
+  assert.deepEqual([...result.slice(4)], [14, 15, 14]);
 });
 
-test("RTGI keeps a ceiling on one grid slice and reproduces a linear field through a strafe", () => {
-  const shade = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+test("RTGI blends linearly into the next camera shell and stops at the maximum LOD", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_shells(@builtin(global_invocation_id) id: vec3<u32>) {
+      let upper = exp2(f32(id.x));
+      for (var i = 0u; i <= 4u; i++) {
+        let lod = src_shell_lod(upper * (0.9 + f32(i) / 40.0));
+        result[id.x * 5u + i] = f32(lod.base) + lod.blend;
+      }
+    }
+  `;
+  const result = new Float32Array(16 * 5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_shells", 16, {
+    0: { 0: result },
+  });
+  for (let shell = 0; shell < 16; shell++) {
+    assert.deepEqual(
+      [...result.subarray(shell * 5, shell * 5 + 5)],
+      [0, 0.25, 0.5, 0.75, 1].map((blend) => Math.min(15, shell + blend))
+    );
+  }
+});
+
+test("RTGI ray issue adds sibling offsets to the root and assigns contiguous indices", () => {
+  const prepare = readFileSync(
+    new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url),
     "utf8"
   );
   const source = `
+    const INVALID_IDX = 0xffffffffu;
     ${src_common}
-    ${shade.slice(shade.indexOf("fn src_plane_kernel"), shade.indexOf("fn src_sample_lod"))}
-    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
-    @compute @workgroup_size(1) fn check_plane(@builtin(global_invocation_id) id: vec3<u32>) {
-      let n = vec3<f32>(0.0, -1.0, 0.0);
-      let pos = vec3<f32>(f32(id.x) / 16.0 - 1.0, select(-0.00001, 0.00001, id.x % 2u == 0u), -0.17);
-      let grid = src_grid_position(pos, 1.0, src_layer_key(0u, n, pos));
-      let base = floor(grid);
-      var sum = vec2<f32>(0.0);
-      for (var i = 0; i < 9; i++) {
-        let center = base + vec3<f32>(f32(i % 3) - 0.5, 0.5, f32(i / 3) - 0.5);
-        sum += vec2<f32>(1.0, center.x) * src_plane_kernel(center - grid);
-      }
-      result[3u * id.x] = grid.y;
-      result[3u * id.x + 1u] = sum.x;
-      result[3u * id.x + 2u] = sum.y;
-    }
-  `;
-  const result = new Float32Array(33 * 3);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_plane", 33, {
-    0: { 0: result },
+    fn hash(x: u32) -> u32 {return x;}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
+    @compute @workgroup_size(1) fn check(){
+      for(var i=0u; i<5u; i++) {ray_indices[i] = src_reserve_ray(i);}
+    }`;
+  const slots = 352256;
+  const ranges = new Uint32Array(slots + 344064 + 88064 + 1);
+  const pixels = new Uint32Array([0, 1, 1, 0, 1]);
+  ranges[slots] = ranges[slots + 1] = 262144;
+  ranges[slots + 262144] = 327680;
+  ranges[slots + 327680] = 344064;
+  ranges[1] = 2;
+  ranges[262144] = 5;
+  ranges[327680] = 8;
+  ranges[344064] = 100;
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
+    1: { 8: ranges, 9: pixels },
   });
-  for (let i = 0; i < 33; i++) {
-    assert.equal(result[3 * i], 0.5);
-    assert.ok(Math.abs(result[3 * i + 1] - 1) < 1e-6);
-    assert.ok(Math.abs(result[3 * i + 2] - (i / 16 - 1)) < 1e-6);
-  }
+  assert.deepEqual([...pixels], [113, 115, 116, 114, 117]);
 });
 
 test("RTGI analytic resampling preserves unequal light energy across candidate rotations", () => {
@@ -719,7 +710,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     ),
     "utf8"
   );
-  const buckets = Number(cache.match(/const EMITTER_BUCKETS = (\d+)/)[1]);
+  const records = Number(cache.match(/const EMITTER_BUCKET_RECORDS = (\d+)/)[1]);
   const words = Number(cache.match(/const RAY_WORDS = (\d+)/)[1]);
   const source = `
     const INVALID_IDX = 0xffffffffu;
@@ -751,24 +742,27 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up);
       result[3] = before.hit_support;
       result[4] = after.hit_support;
-      result[5] = rtgi_emitter_support(28.0 * 28.0, rtgi_emitter_width(19.2));
-      result[6] = rtgi_emitter_support(32.0 * 32.0, rtgi_emitter_width(19.2));
+      result[5] = rtgi_emitter_support(vec3<f32>(-30.0, 0.0, 0.0), rtgi_emitter_width(19.2));
+      result[6] = rtgi_emitter_support(vec3<f32>(0.0, 0.0, 32.0), rtgi_emitter_width(19.2));
+      result[7] = rtgi_emitter_support(vec3<f32>(5.0, -5.0, 5.0), rtgi_emitter_width(1.0));
     }
   `;
-  const work = new Uint32Array((buckets + 2) * words);
+  const work = new Uint32Array((records + 2) * words);
   // Both grids contain only cell (0, 0, 0), with inverted sign-biased minima.
   work.fill(0x7fffffff, 0, 3);
   work.fill(0x80000000, 4, 7);
   work.copyWithin(words, 0, words);
+  work.fill(0x01000000, 2 * words, 3 * words + 3);
   work[2 * words] = 1;
-  work[3 * words - 1] = 2;
-  const result = new Float32Array(7);
+  work[3 * words + 3] = 2;
+  const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_candidates", 1, {
     0: { 0: work, 1: result },
   });
   assert.deepEqual([...result.subarray(0, 5)], [2, 0.75, 0.5, 1, 1]);
   assert.ok(result[5] > 0 && result[5] < 1);
   assert.equal(result[6], 0);
+  assert.equal(result[7], 1);
 });
 
 test("TAA limits isolated spikes without clipping axial or diagonal highlights", () => {
@@ -857,135 +851,208 @@ test("TAA removes unequal jitter from resolved history but not previous G-buffer
   );
 });
 
-test("RTGI keeps stationary history through a noisy sample but rejects unreliable history", () => {
-  const shade = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+const src_resolve_source = readFileSync(
+  new URL("../../assets/engine/shaders/gi/src_resolve.wgsl", import.meta.url),
+  "utf8"
+);
+
+function create_rtgi() {
+  const source = readFileSync(
+    new URL("../../engine/src/renderer/global_illumination/rtgi.js", import.meta.url),
     "utf8"
-  ).replace(/^#include.*$/gm, "");
-  const source = `
-    ${src_common}
-    ${shade}
-    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
-    @compute @workgroup_size(1) fn check_history() {
-        result[0] = src_history_count(16.0, 0.0, 1.0, 1.0);
-        result[1] = src_history_count(16.0, 1.0, 1.0, 1.0);
-        result[2] = src_history_count(16.0, 0.0, 0.0, 0.0);
-        result[3] = src_history_count(1.0, 0.0, 1.0, 0.0);
-        let base = vec3<f32>(0.25);
-        let neon = vec3<f32>(0.0, 100.0, 100.0);
-        let flash = src_accumulate(base, neon, 8.0, 0.0, 0.0);
-        let next_count = src_history_count(flash.w, 0.0, 1.0, 1.0);
-        result[4] = flash.y;
-        result[5] = src_accumulate(flash.xyz, neon, next_count, 0.0, src_history_trend(flash.w)).y;
-        result[6] = src_accumulate(base, neon, 1.0, 1.0, 0.0).y;
-        result[7] = src_accumulate(base, vec3<f32>(0.0), 8.0, 0.0, 0.0).y;
-        var steady = vec4<f32>(base, 7.5);
-        var alternating = steady;
-        for (var i = 0u; i < 8u; i++) {
-            steady = src_accumulate(steady.xyz, vec3<f32>(0.375), 8.0, 0.0, src_history_trend(steady.w));
-            let sample = select(0.375, 0.125, i % 2u == 1u);
-            alternating = src_accumulate(alternating.xyz, vec3<f32>(sample), 8.0, 0.0, src_history_trend(alternating.w));
-            result[8] = max(result[8], abs(alternating.x - base.x));
-        }
-        result[9] = steady.x;
-        result[10] = src_motion_sample(neon, vec4<f32>(base, 4.0), 1.0, 1.0).y;
-        result[11] = src_motion_sample(neon, vec4<f32>(base, 1.0), 1.0, 1.0).y;
-        result[12] = src_motion_sample(neon, vec4<f32>(base, 4.0), 1.0, 0.25).y;
-        let dark = vec3<f32>(0.002);
-        result[13] = f32(src_stale_highlight(neon, dark, 0.25, false, 0.0));
-        result[14] = f32(src_stale_highlight(neon, dark, 1.0, true, 0.0));
-        result[15] = f32(src_stale_highlight(neon, dark, 1.0, false, 0.0));
-        result[16] = f32(src_stale_highlight(neon, dark, 1.0, false, -0.51));
-        result[17] = f32(src_stale_highlight(dark, neon, 0.25, true, 0.0));
-        result[18] = f32(src_stale_highlight(base, base * 0.5, 0.0, false, 0.0));
-        let moving_count = src_history_count(8.0, 1.0, 1.0, 0.28);
-        result[19] = moving_count;
-        var moving = vec4<f32>(base, 7.5);
-        for (var i = 0u; i < 8u; i++) {
-            moving = src_accumulate(moving.rgb, vec3<f32>(0.375), moving_count, 1.0, src_history_trend(moving.w));
-            if i == 0u {
-                result[20] = moving.x;
-            }
-        }
-        result[21] = moving.x;
+  );
+  const RTGI = runInNewContext(
+    source.slice(source.indexOf("const INTERVAL_KEY_WORDS")).replace("export class", "class") +
+      "\nRTGI;",
+    {
+      SurfaceRadianceCache: class {},
+      GPUTextureUsage: {},
+      GPUBufferUsage: {},
+      RenderPassFlags: { Compute: 1 },
     }
-  `;
-  const result = new Float32Array(22);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_history", 1, {
-    0: { 0: result },
-  });
-  assert.deepEqual([...result.subarray(0, 4)], [8, 1, 1, 2]);
-  assert.ok(result[4] > 0.25 && result[4] < 0.5);
-  assert.ok(result[5] > 10);
-  assert.equal(result[6], 100);
-  assert.equal(result[7], 0.21875);
-  assert.ok(result[8] < 0.01, `alternating sample drift: ${result[8]}`);
-  assert.ok(result[9] > 0.33 && result[9] <= 0.375, `eight-frame response: ${result[9]}`);
-  assert.ok(result[10] > 0.25 && result[10] < 1);
-  assert.deepEqual([...result.subarray(11, 13)], [100, 100]);
-  assert.deepEqual([...result.subarray(13, 19)], [1, 1, 0, 1, 0, 0]);
-  assert.equal(result[19], 8);
-  assert.ok(result[20] > 0.25 && result[20] < 0.26, `moving spike: ${result[20]}`);
-  assert.ok(result[21] > 0.33 && result[21] <= 0.375, `moving response: ${result[21]}`);
+  );
+  return new RTGI();
+}
+
+test("RTGI replay matches signed world grids and deposits the original overlapping shells independently", () => {
+  const shader = (file) =>
+    readFileSync(new URL(`../../assets/engine/shaders/gi/${file}.wgsl`, import.meta.url), "utf8");
+  const interval = shader("src_interval");
+  const replay = shader("src_replay");
+  const code = `
+    const INVALID_IDX = 0xffffffffu;
+    ${src_common}
+    ${surface_cache_source}
+    ${interval.slice(0, interval.indexOf("struct SrcHistory"))}
+    ${interval.slice(interval.indexOf("fn src_quantize_radiance"), interval.indexOf("fn src_deposit_lod"))}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    fn src_deposit_lod(grid:vec3<i32>,bin:u32,rgb:vec3<u32>,level:u32,lod:u32,guided:vec3<u32>,history:bool)->u32{
+      let base = (lod-5u)*5u;
+      result[base] += 1u;
+      result[base+1u] = u32(-grid.x);
+      result[base+2u] = bin;
+      result[base+3u] = level;
+      result[base+4u] = rgb.x;
+      return 0u;
+    }
+    ${replay.slice(replay.indexOf("fn src_replay"), replay.indexOf("@compute"))}
+    @compute @workgroup_size(1) fn check(){
+      let key = SrcProbe(vec3<i32>(-7,0,0),5u);
+      let path = 65535u | (2047u << 16u) | (3u << 27u) | (2u << 29u) | 0x80000000u;
+      src_replay(SrcObservation(path,0u,0u),key);
+      src_replay(SrcObservation(path,surface_cache_encode(vec3<f32>(0.0)),0u),key);
+    }`;
+  const result = new Uint32Array(10);
+  new WgslExec(new WgslParser().parse(code)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [1, 7, 2047, 3, 0, 1, 4, 2047, 2, 0]);
 });
 
-test("RTGI limits isolated neon hits without desaturating them or clipping supported light", () => {
+test("RTGI rotates three independent world-space streams and discards expired observations", () => {
+  const gi = create_rtgi();
+  const ages = new Map();
+  const bindings = new Map();
+  const replayed = [];
+  let frame = 0;
+  const graph = {
+    create_buffer: (config) => config.name,
+    add_pass(name, flags, pass) {
+      if (name.endsWith("_replay")) replayed.push(ages.get(pass.inputs[7]));
+      if (name === "rtgi_src_deposit") {
+        const key = pass.bind_group_cache_key;
+        if (!bindings.has(key)) bindings.set(key, pass.inputs[12]);
+        assert.equal(bindings.get(key), pass.outputs[5]);
+        ages.set(bindings.get(key), frame);
+      }
+    },
+  };
+  for (; frame < 12; frame++) {
+    gi.output_config.force = frame === 8;
+    replayed.length = 0;
+    gi.bind_interval_history(graph, 13 * 11);
+    gi.add_deposit_merge_and_shade(graph, {});
+    const start = Math.max(frame >= 8 ? 8 : 0, frame - 3);
+    assert.deepEqual(
+      replayed.sort((a, b) => a - b),
+      Array.from({ length: frame - start }, (_, i) => start + i)
+    );
+  }
+  assert.equal(bindings.size, 3);
+  gi.set_accumulation("off");
+  gi.bind_interval_history(graph, 13 * 11);
+  assert.equal(gi.interval_count, 0);
+});
+
+test("RTGI cached resolve bindings alternate read and write buffers every frame", () => {
+  const gi = create_rtgi();
+  gi.raw_config.width = 13;
+  gi.raw_config.height = 11;
+  const groups = new Map();
+  let last_write;
+  const graph = {
+    create_buffer: (config) => config.name,
+    add_pass(name, flags, pass) {
+      assert.equal(name, "rtgi_src_resolve");
+      const key = pass.bind_group_cache_key ?? name;
+      if (!groups.has(key)) groups.set(key, pass.inputs.slice(6, 8));
+      const [read, write] = groups.get(key);
+      assert.notEqual(read, write);
+      if (last_write) assert.equal(read, last_write);
+      assert.equal(write, pass.outputs[0]);
+      last_write = write;
+    },
+  };
+  for (let frame = 0; frame < 12; ++frame) gi.add_resolve_passes(graph, {});
+  assert.equal(groups.size, 2);
+});
+
+test("RTGI reprojects exactly three independent ages and never queues its temporal average", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage, read_write> next_history: array<u32>;
+    @group(0) @binding(1) var<storage, read_write> result: array<vec4<f32>>;
+    ${src_resolve_source.slice(src_resolve_source.indexOf("const SRC_MIN_HISTORY_WEIGHT"), src_resolve_source.indexOf("@compute"))}
+    @compute @workgroup_size(1) fn check_window() {
+      var samples: array<vec4<f32>, 3>;
+      let black = vec4<f32>(0.0,0.0,0.0,1.0);
+      let unit = vec4<f32>(1.0);
+      result[0] = src_window(black,samples,0u);
+      samples[0] = unit * 0.124;
+      result[1] = src_window(unit,samples,3u);
+      samples[0] = unit * 0.125;
+      samples[1] = vec4<f32>(2.0,2.0,2.0,1.0);
+      samples[2] = vec4<f32>(3.0,3.0,3.0,1.0);
+      result[2] = src_window(black,samples,6u);
+      result[3] = vec4<f32>(surface_cache_decode(next_history[6]).x, surface_cache_decode(next_history[7]).x, surface_cache_decode(next_history[8]).x, 0.0);
+      samples[1] = unit;
+      samples[2] = unit;
+      let neon = vec4<f32>(0.0,100.0,0.0,1.0);
+      result[4] = src_window(neon,samples,9u);
+      samples[0] = neon;
+      result[5] = src_window(neon,samples,12u);
+      result[6] = src_window(vec4<f32>(0.0),samples,15u);
+    }
+  `;
+  const next = new Uint32Array(18);
+  const result = new Float32Array(28);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_window", 1, {
+    0: { 0: next, 1: result },
+  });
+  assert.deepEqual([...result.slice(0, 12)], [0, 0, 0, 1, 1, 1, 1, 1, 1.5, 1.5, 1.5, 4]);
+  assert.notEqual(next[0], 0);
+  assert.equal(next[4], 0);
+  assert.equal(result[12], 0);
+  assert.ok(Math.abs(result[13] - 1) < 0.01 && Math.abs(result[14] - 2) < 0.02);
+  assert.ok(result[17] < 2 && result[17] > 1);
+  assert.equal(result[21], 50.5);
+  assert.equal(next[15], 0);
+  assert.equal(result[27], 3);
+});
+
+test("RTGI preserves constant radiance and ignores zero-count directions even with a bright parent", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check(){
+      let light = vec3<u32>(1024u, 2048u, 102400u);
+      for(var i=0u; i<6u;i++) {
+        let count = 1u << i;
+        let passes = count / 2u;
+        let raw = vec4<u32>(light * (count-passes), count + (passes << 16u));
+        result[i] = src_merge_interval(raw, vec4<f32>(0.25, 0.5, 25.0, 0.25));
+      }
+      let parent = vec4<f32>(0.25, 0.5, 25.0, 0.25);
+      result[6] = src_merge_interval(vec4<u32>(0u), parent);
+      result[8] = src_merge_interval(vec4<u32>(0u), vec4<f32>(0.0));
+      result[9] = src_merge_interval(vec4<u32>(0u,0u,0u,65537u), parent);
+      result[7] = src_merge_interval(vec4<u32>(0u,0u,0u,1u),vec4<f32>(0.0));
+    }`;
+  const result = new Float32Array(40);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  for (let i = 0; i < 6; i++) assert.deepEqual([...result.slice(i * 4, i * 4 + 4)], [1, 2, 100, 1]);
+  assert.deepEqual([...result.slice(24, 28)], [0, 0, 0, 0]);
+  assert.deepEqual([...result.slice(28)], [0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 100, 1]);
+});
+
+test("RTGI atlas preserves cosine support through interpolation including opaque black", () => {
   const merge = readFileSync(
     new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
     "utf8"
   ).replace(/^#include.*$/gm, "");
   const source = `
-    ${src_common}
     ${merge}
     @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
-    @compute @workgroup_size(1) fn check_limit() {
-        let neon = vec3<f32>(100.0, 25.0, 0.0);
-        result[0] = vec4<f32>(src_limit_direction(neon, 1.0, 5.0), 0.0);
-        result[1] = vec4<f32>(src_limit_direction(neon, 16.0, 5.0), 0.0);
-        result[2] = vec4<f32>(src_limit_direction(neon, 1.0, 120.0), 0.0);
+    @compute @workgroup_size(1) fn check() {
+        let a = src_atlas_integral(vec3<f32>(2.0), 1.0, vec3<f32>(1.0));
+        let b = src_atlas_integral(vec3<f32>(14.0), 7.0, vec3<f32>(1.0));
+        result[0] = a + b;
+        result[1] = a + src_atlas_integral(vec3<f32>(0.0), 7.0, vec3<f32>(0.0));
+        result[2] = src_atlas_integral(vec3<f32>(0.0), 0.0, vec3<f32>(1.0));
     }
   `;
   const result = new Float32Array(12);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_limit", 1, {
-    0: { 0: result },
-  });
-  assert.deepEqual([...result], [5, 1.25, 0, 0, 100, 25, 0, 0, 100, 25, 0, 0]);
-});
-
-test("RTGI fades viewport entry history without changing static or interior retention", () => {
-  const shade = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
-    "utf8"
-  ).replace(/^#include.*$/gm, "");
-  const source = `
-    ${src_common}
-    ${shade}
-    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
-    @compute @workgroup_size(1) fn check_viewport_history() {
-        let size = vec2<u32>(1024u, 512u);
-        let half_left = vec2<f32>(14.0 / 1024.0, 0.5);
-        let half_right = vec2<f32>(1.0 - half_left.x, 0.5);
-        let half_top = vec2<f32>(0.5, 14.0 / 512.0);
-        let half_bottom = vec2<f32>(0.5, 1.0 - half_top.y);
-        result[0] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(-4.0, 0.0));
-        result[1] = src_viewport_history_count(7.0, half_left, size, vec2<f32>(-4.0, 0.0));
-        result[2] = src_viewport_history_count(7.0, half_right, size, vec2<f32>(4.0, 0.0));
-        result[3] = src_viewport_history_count(7.0, half_top, size, vec2<f32>(0.0, -4.0));
-        result[4] = src_viewport_history_count(7.0, half_bottom, size, vec2<f32>(0.0, 4.0));
-        result[5] = src_viewport_history_count(7.0, half_left, size, vec2<f32>(4.0, 0.0));
-        result[6] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(-0.25, 0.0));
-        result[7] = src_viewport_history_count(7.0, vec2<f32>(0.0, 0.5), size, vec2<f32>(0.0));
-        result[8] = src_viewport_history_count(7.0, vec2<f32>(0.5), size, vec2<f32>(4.0, 4.0));
-        result[9] = src_viewport_history_count(1.0, half_left, size, vec2<f32>(-4.0, 0.0));
-        result[10] = src_viewport_history_count(3.0, vec2<f32>(0.0, 0.0), size, vec2<f32>(-8.0, -8.0));
-        result[11] = src_viewport_history_count(3.0, half_left, size, vec2<f32>(-4.0, 0.0));
-    }
-  `;
-  const result = new Float32Array(12);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_viewport_history", 1, {
-    0: { 0: result },
-  });
-  assert.deepEqual([...result], [1, 4.5, 4.5, 4.5, 4.5, 7, 7, 7, 7, 1, 1, 3]);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [3, 3, 3, 1, 0.375, 0.375, 0.375, 1, 0, 0, 0, 0]);
 });
 
 test("RTGI octahedral atlas gutters mirror the same edge without cross-seam light", () => {
@@ -1017,46 +1084,24 @@ test("RTGI octahedral atlas gutters mirror the same edge without cross-seam ligh
   assert.deepEqual(rows[7], [5, 35, 34, 33, 32, 31, 30, 0]);
 });
 
-test("RTGI weights Morton children by octahedral solid angle at every merge level", () => {
-  const merge = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_merge.wgsl", import.meta.url),
-    "utf8"
-  );
+test("RTGI equal-area centers round trip and all 2048 Morton bins inherit the right C0 cone", () => {
   const source = `
+    const PI = 3.14159265;
     ${src_common}
-    ${merge.slice(merge.indexOf("fn src_weight_direction"), merge.indexOf("fn src_far_complete"))}
-    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
-    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        let level = id.z + 1u;
-        let dim = 4u << level;
-        if id.x >= dim || id.y >= dim { return; }
-        let uv = (vec2<f32>(id.xy) + 0.5) / f32(dim);
-        let d = src_dir_index(uv, level);
-        let light = src_weight_direction(d, level, vec4<f32>(2.0, 0.0, 0.0, 1.0));
-        let black = src_weight_direction(d, level, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        let missing = src_weight_direction(d, level, vec4<f32>(0.0));
-        result[id.z * 1024u + id.y * dim + id.x] = vec4<f32>(light.r, light.w, black.w, missing.w);
-    }
-  `;
-  const result = new Float32Array(3 * 1024 * 4);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [32, 32, 3], {
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>){
+      let uv = (vec2<f32>(id.xy)+0.5)/vec2<f32>(64.0,32.0);
+      let d = src_dir_index(src_encode_sphere(src_decode_sphere(uv)),3u);
+      let p = src_dir_index(uv,0u);
+      let valid = (d >> 6u) == p && src_dir_index(src_c0_uv(p),0u) == p;
+      result[id.y*64u+id.x] = select(2048u,d,valid);
+    }`;
+  const result = new Uint32Array(2048);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", [64, 32, 1], {
     0: { 0: result },
   });
-  for (let level = 1; level <= 3; level++) {
-    const dim = 4 << level;
-    for (let i = 0; i < dim * dim; i++) {
-      const x = Math.abs((2 * (i % dim) + 1) / dim - 1);
-      const y = Math.abs((2 * Math.floor(i / dim) + 1) / dim - 1);
-      const z = 1 - x - y;
-      const length = z < 0 ? Math.hypot(1 - y, 1 - x, z) : Math.hypot(x, y, z);
-      const offset = ((level - 1) * 1024 + i) * 4;
-      const weight = result[offset + 1];
-      assert.ok(Math.abs(weight - length ** -3) < 1e-5, `C${level} bin ${i}: ${weight}`);
-      assert.equal(result[offset], 2 * weight);
-      assert.equal(result[offset + 2], weight);
-      assert.equal(result[offset + 3], 0);
-    }
-  }
+  assert.equal(new Set(result).size, 2048);
+  assert.ok(Math.max(...result) < 2048);
 });
 
 test("RTGI near-field interpolation reproduces child centers across negative grid coordinates", () => {
@@ -1081,13 +1126,13 @@ test("RTGI near-field interpolation reproduces child centers across negative gri
   }
 });
 
-test("RTGI visits each pixel exactly once per cycle, including partial edge tiles", () => {
+test("RTGI visits each pixel exactly once per frame at odd resolutions", () => {
   const source = `
     fn hash(x: u32) -> u32 { return x; }
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> visits: array<u32>;
     @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        let pixel = src_sample_pixel(id.x, id.y, id.z);
+        let pixel = src_ray_pixel(id.x, 7u);
         if pixel.x < 7 && pixel.y < 5 {
             let index = pixel.y * 7 + pixel.x;
             visits[index] = visits[index] + 1u;
@@ -1095,7 +1140,7 @@ test("RTGI visits each pixel exactly once per cycle, including partial edge tile
     }
   `;
   const visits = new Uint32Array(35);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", [4, 5, 2], {
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 35, {
     0: { 0: visits },
   });
   assert.deepEqual([...visits], Array(35).fill(1));
@@ -1175,6 +1220,7 @@ function probe_cas_writer(shader) {
   }
   body = body.slice(0, a) + "if res.exchanged { publish(slot); return; }" + body.slice(cursor);
   body = body
+    .replace("return INVALID_IDX;", "return;")
     .replace(/let slot = .*?;/, "let slot = probe;")
     .replace(/atomicCompareExchangeWeak\(&hashmaps\[slot\]\.tag, 0u, kh.y\)/g, "cas(slot,kh.y)")
     .replace(/(\d)u\b/g, "$1")

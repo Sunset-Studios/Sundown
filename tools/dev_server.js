@@ -392,10 +392,10 @@ async function create_dev_server() {
     }
   });
 
-  const port = Number(process.env.PORT || 3000);
+  let port = Number(process.env.PORT || 3000);
   const lan_enabled = process.argv.includes("--lan");
   const host = lan_enabled ? "0.0.0.0" : "127.0.0.1";
-  server.listen(port, host, () => {
+  server.once("listening", () => {
     const listening_port = server.address().port;
     process.send?.({ type: "listening", port: listening_port });
     console.log(`Sundown Vite dev server running at http://127.0.0.1:${listening_port}/`);
@@ -404,10 +404,19 @@ async function create_dev_server() {
     }
   });
   server.on("error", (server_error) => {
+    if (server_error.code === "EADDRINUSE" && !process.env.PORT && port !== 0) {
+      console.warn(`Port ${port} is in use; requesting a free port.`);
+      port = 0;
+      server.listen(port, host);
+      return;
+    }
     console.error("Failed to listen for dev requests:", server_error);
     process.exit(1);
   });
+  server.listen(port, host);
 }
+
+if (process.send) process.once("disconnect", () => process.exit(0));
 
 create_dev_server().catch((err) => {
   console.error("Failed to start dev server:", err);
