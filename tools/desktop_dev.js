@@ -5,7 +5,6 @@ import electron from "electron";
 const project_root = fileURLToPath(new URL("../", import.meta.url));
 const server = spawn(process.execPath, ["tools/dev_server.js"], {
   cwd: project_root,
-  env: { ...process.env, PORT: "3000" },
   stdio: ["ignore", "inherit", "inherit", "ipc"],
 });
 let desktop = null;
@@ -21,7 +20,7 @@ function stop(exit_code = 0) {
 
 server.once("message", (message) => {
   if (message.type !== "listening" || stopping) return;
-  const environment = { ...process.env };
+  const environment = { ...process.env, SUNDOWN_DEV_PORT: String(message.port) };
   delete environment.ELECTRON_RUN_AS_NODE;
   desktop = spawn(electron, [".", "--development", ...process.argv.slice(2)], {
     cwd: project_root,

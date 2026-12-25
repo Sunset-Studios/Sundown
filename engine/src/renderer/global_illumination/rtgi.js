@@ -5,22 +5,35 @@ import {
   SurfaceRadianceCache,
 } from "./radiance_caches/surface_cache.js";
 
+const INTERVAL_KEY_WORDS = 65536 * 4;
 const HASH_WORDS = (262144 + 65536 + 16384 + 8192) * 2;
 const PROBE_WORDS = (65536 + 16384 + 4096 + 2048) * 4;
-const CASCADE_SLOTS = [65536 * 17, 16384 * 64, 4096 * 256, 2048 * 1024];
+const CASCADE_SLOTS = [65536 * 33, 16384 * 128, 4096 * 512, 2048 * 2048];
 const COUNTER_WORDS = 12;
 const THREAD_DISPATCH_OFFSET = 16;
 const PROBE_DISPATCH_OFFSET = 32;
-const CASCADE_DIRS = [16, 64, 256, 1024];
+const CASCADE_DIRS = [32, 128, 512, 2048];
 
 const init_c0_shader = { pipeline_shaders: { compute: { path: "gi/src_init_c0.wgsl" } } };
 const init_parent_shader = { pipeline_shaders: { compute: { path: "gi/src_init_parent.wgsl" } } };
 const deposit_shader = { pipeline_shaders: { compute: { path: "gi/src_deposit.wgsl" } } };
+const cascade_debug_shader = { pipeline_shaders: { compute: { path: "gi/src_debug.wgsl" } } };
+const cascade_debug_names = CASCADE_DIRS.map((_, level) => `rtgi_src_debug_${level}`);
+const cascade_metrics = [
+  "off",
+  "radiance",
+  "transmittance",
+  "samples",
+  "coverage",
+  "occupancy",
+  "cones",
+];
 const merge_shader = { pipeline_shaders: { compute: { path: "gi/src_merge.wgsl" } } };
 const merge_c0_shader = { pipeline_shaders: { compute: { path: "gi/src_merge_c0.wgsl" } } };
+const resolve_shader = { pipeline_shaders: { compute: { path: "gi/src_resolve.wgsl" } } };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/src_shade.wgsl" } } };
 
-/** Checkerboard world-space Split Radiance Cascades with a recurrent multibounce cache. */
+/** Full-rate world-space Split Radiance Cascades with a recurrent multibounce cache. */
 export class RTGI {
   constructor() {
     this.radiance_cache = new SurfaceRadianceCache();
@@ -34,17 +47,31 @@ export class RTGI {
         GPUTextureUsage.TEXTURE_BINDING |
         GPUTextureUsage.COPY_SRC,
     };
-    this.history_config = {
-      name: "rtgi_diffuse_history",
-      format: "rgba16float",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    };
-    this.history_pass = { inputs: Array(1), outputs: Array(1) };
-    this.edge_config = { name: "rtgi_edge_history", size: 0, usage: GPUBufferUsage.STORAGE };
-    this.store_history = (graph, _frame_data, encoder) => {
-      graph
-        .get_physical_image(this.frame.history)
-        .copy_texture(encoder, graph.get_physical_image(this.frame.output));
+    this.raw_config = { ...this.output_config, name: "rtgi_src_raw" };
+    this.history_configs = [0, 1].map((index) => ({
+      name: `rtgi_src_history_${index}`,
+      size: 0,
+      usage: GPUBufferUsage.STORAGE,
+    }));
+    this.history_index = 0;
+    this.resolve_pass = { shader_setup: resolve_shader, inputs: Array(9), outputs: Array(2) };
+    this.interval_configs = [0, 1, 2].map((age) => ({
+      name: `rtgi_src_intervals_${age}`,
+      size: 0,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    }));
+    this.intervals = Array(3);
+    this.interval_index = 0;
+    this.interval_count = 0;
+    this.accumulation = "interval";
+    this.copy_interval_keys = (graph, _frame_data, encoder) => {
+      encoder.copyBufferToBuffer(
+        graph.get_physical_buffer(this.probes).buffer,
+        0,
+        graph.get_physical_buffer(this.deposit_pass.outputs[5]).buffer,
+        0,
+        INTERVAL_KEY_WORDS * 4
+      );
     };
     this.atlas_config = {
       name: "rtgi_src_irradiance_atlas",
@@ -69,7 +96,7 @@ export class RTGI {
     this.probes_config = {
       name: "rtgi_src_probes",
       size: PROBE_WORDS,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     };
     this.counter_configs = [0, 1, 2, 3].map((level) => ({
       name: `rtgi_src_counter_${level}`,
@@ -93,16 +120,39 @@ export class RTGI {
     this.cascades = Array(4);
     this.stages = Array(4);
 
-    this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(6), outputs: Array(3) };
-    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(11), outputs: Array(5) };
+    this.ranges_config = {
+      name: "rtgi_src_ray_ranges",
+      size: HASH_WORDS / 2 + (262144 + 65536 + 16384) + PROBE_WORDS / 4 + 1,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    };
+    this.indices_config = { name: "rtgi_src_ray_indices", size: 0, usage: GPUBufferUsage.STORAGE };
+    this.offset_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_ray_offsets.wgsl" } } },
+      inputs: Array(2),
+      outputs: Array(1),
+      execute: (graph, frame_data) =>
+        graph
+          .get_physical_pass(frame_data.current_pass)
+          .dispatch_indirect(graph.get_physical_buffer(this.counters[3]), THREAD_DISPATCH_OFFSET),
+    };
+    this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(8), outputs: Array(5) };
+    this.replay_passes = this.interval_configs.map((config) => ({
+      name: `${config.name}_replay`,
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_replay.wgsl" } } },
+      inputs: Array(8),
+      outputs: Array(4),
+    }));
+    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(13), outputs: Array(6) };
+    this.debug_level = -1;
+    this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(8), outputs: Array(1) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(6), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(15), outputs: Array(2) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(10), outputs: Array(1) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
       shader_setup: init_parent_shader,
-      inputs: Array(5),
-      outputs: Array(3),
+      inputs: Array(6),
+      outputs: Array(4),
       execute: (graph, frame_data) =>
         graph
           .get_physical_pass(frame_data.current_pass)
@@ -126,14 +176,6 @@ export class RTGI {
           ),
     }));
 
-    this.dispatch_samples = (graph, frame_data) =>
-      graph
-        .get_physical_pass(frame_data.current_pass)
-        .dispatch(
-          Math.ceil(this.output_config.width / 16),
-          Math.ceil(this.output_config.height / 8),
-          1
-        );
     this.dispatch_screen = (graph, frame_data) =>
       graph
         .get_physical_pass(frame_data.current_pass)
@@ -147,14 +189,38 @@ export class RTGI {
         .get_physical_pass(frame_data.current_pass)
         .dispatch_indirect(graph.get_physical_buffer(this.counters[0]), PROBE_DISPATCH_OFFSET);
     this.clear_state = (graph, _frame_data, encoder) => {
+      encoder.clearBuffer(graph.get_physical_buffer(this.frame.ray_ranges).buffer);
       encoder.clearBuffer(graph.get_physical_buffer(this.hashmaps).buffer);
       for (let i = 0; i < 4; ++i) {
         encoder.clearBuffer(graph.get_physical_buffer(this.cascades[i]).buffer);
         graph.get_physical_buffer(this.counters[i]).write_raw(this.counter_init_data);
-        graph.get_physical_buffer(this.stages[i]).write_raw(this.stage_data[i]);
+        if (i < 3 || this.debug_level < 0 || this.debug_level === i) {
+          graph.get_physical_buffer(this.stages[i]).write_raw(this.stage_data[i]);
+        }
       }
     };
     this.reset();
+  }
+
+  /** Benchmark modes are mutually exclusive: never accumulate a temporal result twice. */
+  set_accumulation(mode) {
+    if (!["interval", "screen", "off"].includes(mode))
+      throw new RangeError(`Invalid SRC accumulation: ${mode}`);
+    if (mode === this.accumulation) return;
+    this.accumulation = mode;
+    this.final_gi_texture_indirect_diffuse = null;
+  }
+
+  /** Inspect raw probe data in GI_Diffuse, bypassing merge and temporal history. */
+  set_cascade_debug(metric = "off", level = 0, next_shell = false) {
+    const index = cascade_metrics.indexOf(metric);
+    if (index < 0 || !Number.isInteger(level) || level < 0 || level > 3) {
+      throw new RangeError(`Invalid RTGI cascade view: ${metric} C${level}`);
+    }
+    if (this.debug_level >= 0 && !index) this.final_gi_texture_indirect_diffuse = null;
+    this.debug_level = index ? level : -1;
+    this.stage_data[level][2] = index;
+    this.stage_data[level][3] = next_shell ? 1 : 0;
   }
 
   add_passes(
@@ -166,7 +232,7 @@ export class RTGI {
     normal,
     prev_normal,
     albedo,
-    smra,
+    _smra,
     motion,
     tlas_bounds,
     tlas_info,
@@ -189,17 +255,14 @@ export class RTGI {
     force_recreate ||= width !== this.output_config.width || height !== this.output_config.height;
     this.output_config.width = width;
     this.output_config.height = height;
-    this.output_config.force = force_recreate;
 
     const frame = this.frame;
-    frame.output = graph.create_image(this.output_config);
-    this.history_config.force = force_recreate || this.final_gi_texture_indirect_diffuse == null;
-    this.history_config.width = width;
-    this.history_config.height = height;
-    frame.history = graph.create_image(this.history_config);
-    this.edge_config.size = Math.ceil(width / 8) * Math.ceil(height / 8) * 32;
-    this.edge_config.force = this.history_config.force;
-    frame.edge_history = graph.create_buffer(this.edge_config);
+    this.raw_config.width = width;
+    this.raw_config.height = height;
+    this.raw_config.force = force_recreate;
+    frame.output = graph.create_image(this.raw_config);
+    this.output_config.force = force_recreate || this.final_gi_texture_indirect_diffuse == null;
+    frame.history = graph.create_image(this.output_config);
     frame.prev_depth = prev_depth;
     frame.prev_normal = prev_normal;
     frame.force_recreate = force_recreate;
@@ -216,9 +279,13 @@ export class RTGI {
     frame.dense_lights = dense_lights;
     frame.emissive_lights = emissive_lights;
 
+    const pixel_count = width * height;
+    this.indices_config.force = force_recreate;
+    this.indices_config.size = pixel_count;
+    frame.ray_indices = graph.create_buffer(this.indices_config);
+    frame.ray_ranges = graph.create_buffer(this.ranges_config);
+    this.bind_interval_history(graph, pixel_count);
     this.add_probe_init(graph, frame);
-
-    const pixel_count = Math.ceil(width / 2) * height;
     this.radiance_cache.begin_frame(graph, width, height, pixel_count, emissive_lights);
     const batch_count = Math.ceil(pixel_count / RTGI_PIXEL_BATCH_SIZE);
     for (let index = 0; index < batch_count; ++index) {
@@ -233,11 +300,11 @@ export class RTGI {
     }
     this.radiance_cache.add_passes(graph, frame);
 
-    this.add_deposit_merge_and_shade(graph, frame, smra);
+    this.add_deposit_merge_and_shade(graph, frame);
 
     const black = graph.create_image(this.black_config);
     this.final_gi_texture_direct = black;
-    this.final_gi_texture_indirect_diffuse = frame.output;
+    this.final_gi_texture_indirect_diffuse = this.debug_level >= 0 ? frame.output : frame.history;
     this.final_gi_texture_indirect_specular = black;
     this.debug_texture = null;
   }
@@ -261,11 +328,13 @@ export class RTGI {
     init_c0[3] = this.init_c0_pass.outputs[0] = this.hashmaps;
     init_c0[4] = this.init_c0_pass.outputs[1] = this.probes;
     init_c0[5] = this.init_c0_pass.outputs[2] = this.counters[0];
+    init_c0[6] = this.init_c0_pass.outputs[3] = frame.ray_ranges;
+    init_c0[7] = this.init_c0_pass.outputs[4] = frame.ray_indices;
     graph.add_pass(
       "rtgi_src_init_c0",
       RenderPassFlags.Compute,
       this.init_c0_pass,
-      this.dispatch_samples
+      this.dispatch_screen
     );
 
     for (let level = 0; level < 3; ++level) {
@@ -275,11 +344,25 @@ export class RTGI {
       pass.inputs[2] = pass.outputs[1] = this.probes;
       pass.inputs[3] = this.counters[level];
       pass.inputs[4] = pass.outputs[2] = this.counters[level + 1];
+      pass.inputs[5] = pass.outputs[3] = frame.ray_ranges;
       graph.add_pass(pass.name, RenderPassFlags.Compute, pass, pass.execute);
     }
+    const offsets = this.offset_pass;
+    offsets.inputs[0] = this.counters[3];
+    offsets.inputs[1] = offsets.outputs[0] = frame.ray_ranges;
+    graph.add_pass("rtgi_src_ray_offsets", RenderPassFlags.Compute, offsets, offsets.execute);
   }
 
-  add_deposit_merge_and_shade(graph, frame, smra) {
+  add_deposit_merge_and_shade(graph, frame) {
+    for (let age = 0; age < this.interval_count; age++) {
+      const replay = this.replay_passes[age];
+      replay.inputs[0] = frame.depth;
+      replay.inputs[1] = this.hashmaps;
+      replay.inputs[2] = this.probes;
+      for (let i = 0; i < 4; i++) replay.inputs[i + 3] = replay.outputs[i] = this.cascades[i];
+      replay.inputs[7] = this.intervals[age];
+      graph.add_pass(replay.name, RenderPassFlags.Compute, replay, this.dispatch_screen);
+    }
     const dep = this.deposit_pass.inputs;
     dep[0] = frame.output;
     dep[1] = frame.depth;
@@ -291,19 +374,40 @@ export class RTGI {
     dep[7] = this.deposit_pass.outputs[1] = this.cascades[1];
     dep[8] = this.deposit_pass.outputs[2] = this.cascades[2];
     dep[9] = this.deposit_pass.outputs[3] = this.cascades[3];
-    dep[10] = this.deposit_pass.outputs[4] = this.radiance_cache.ray_work;
+    dep[11] = frame.history;
+    dep[10] = this.deposit_pass.outputs[4] = frame.ray_indices;
     graph.add_pass(
       "rtgi_src_deposit",
       RenderPassFlags.Compute,
       this.deposit_pass,
-      this.dispatch_samples
+      this.dispatch_screen
     );
 
-    const far_merged = graph.create_buffer({
-      name: "rtgi_src_far_merged",
-      size: 2048 * 256 * 4,
-      usage: GPUBufferUsage.STORAGE,
-    });
+    if (this.accumulation === "interval" && this.debug_level < 0) {
+      this.interval_count = Math.min(3, this.interval_count + 1);
+      this.interval_index = (this.interval_index + 1) % 3;
+      graph.add_pass("rtgi_src_save_keys", RenderPassFlags.GraphLocal, {}, this.copy_interval_keys);
+    }
+
+    if (this.debug_level >= 0) {
+      const inputs = this.debug_pass.inputs;
+      inputs[0] = this.stages[this.debug_level];
+      inputs[1] = frame.depth;
+      inputs[2] = frame.normal;
+      inputs[3] = frame.motion;
+      inputs[4] = this.hashmaps;
+      inputs[5] = this.probes;
+      inputs[6] = this.cascades[this.debug_level];
+      inputs[7] = this.debug_pass.outputs[0] = frame.output;
+      graph.add_pass(
+        cascade_debug_names[this.debug_level],
+        RenderPassFlags.Compute,
+        this.debug_pass,
+        this.dispatch_screen
+      );
+      return;
+    }
+
     for (let i = 0; i < this.merge_passes.length; ++i) {
       const pass = this.merge_passes[i];
       const level = pass.level;
@@ -311,8 +415,8 @@ export class RTGI {
       pass.inputs[1] = this.hashmaps;
       pass.inputs[2] = this.probes;
       pass.inputs[3] = this.counters[level];
-      pass.inputs[4] = level === 2 ? far_merged : this.cascades[Math.min(3, level + 1)];
-      pass.inputs[5] = pass.outputs[0] = level === 3 ? far_merged : this.cascades[level];
+      pass.inputs[4] = this.cascades[(level + 1) % 4];
+      pass.inputs[5] = pass.outputs[0] = this.cascades[level];
       graph.add_pass(pass.name, RenderPassFlags.Compute, pass, pass.execute);
     }
 
@@ -334,32 +438,66 @@ export class RTGI {
     shade[0] = frame.depth;
     shade[1] = frame.normal;
     shade[2] = frame.motion;
-    shade[3] = smra;
-    shade[4] = this.hashmaps;
-    shade[5] = this.probes;
-    shade[6] = this.atlas;
-    shade[7] = this.shade_pass.outputs[0] = frame.output;
-    shade[8] = frame.history;
-    shade[9] = frame.prev_depth;
-    shade[10] = frame.prev_normal;
-    shade[11] = this.shade_pass.outputs[1] = frame.edge_history;
-    shade[12] = this.radiance_cache.ray_work;
-    shade[13] = this.radiance_cache.params;
-    shade[14] = this.radiance_cache.cells;
+    shade[3] = this.hashmaps;
+    shade[4] = this.probes;
+    shade[5] = this.atlas;
+    const screen = this.accumulation === "screen";
+    this.shade_pass.bind_group_cache_key = screen ? "rtgi_src_shade_screen" : "rtgi_src_shade";
+    shade[6] = this.shade_pass.outputs[0] = screen ? frame.output : frame.history;
+    shade[7] = frame.ray_indices;
+    shade[8] = this.radiance_cache.params;
+    shade[9] = this.radiance_cache.cells;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,
       this.shade_pass,
       this.dispatch_screen
     );
-    this.history_pass.inputs[0] = frame.output;
-    this.history_pass.outputs[0] = frame.history;
+    if (screen) this.add_resolve_passes(graph, frame);
+  }
+
+  /** Legacy screen-space control for comparison against world-space replay. */
+  add_resolve_passes(graph, frame) {
+    const previous = this.history_configs[this.history_index];
+    this.history_index ^= 1;
+    const next = this.history_configs[this.history_index];
+    previous.size = next.size = this.raw_config.width * this.raw_config.height * 3;
+    previous.force = next.force = this.output_config.force;
+    this.resolve_pass.bind_group_cache_key = previous.name;
+    const resolve = this.resolve_pass.inputs;
+    resolve[0] = frame.depth;
+    resolve[1] = frame.normal;
+    resolve[2] = frame.motion;
+    resolve[3] = frame.output;
+    resolve[4] = frame.prev_depth;
+    resolve[5] = frame.prev_normal;
+    resolve[6] = graph.create_buffer(previous);
+    resolve[7] = this.resolve_pass.outputs[0] = graph.create_buffer(next);
+    resolve[8] = this.resolve_pass.outputs[1] = frame.history;
     graph.add_pass(
-      "rtgi_store_history",
-      RenderPassFlags.GraphLocal,
-      this.history_pass,
-      this.store_history
+      "rtgi_src_resolve",
+      RenderPassFlags.Compute,
+      this.resolve_pass,
+      this.dispatch_screen
     );
+  }
+
+  /** Rotate the oldest raw observation out only after replaying all three ages. */
+  bind_interval_history(graph, pixel_count) {
+    const enabled = this.accumulation === "interval" && this.debug_level < 0;
+    if (this.output_config.force || !enabled) {
+      this.interval_index = 0;
+      this.interval_count = 0;
+    }
+    const pass = this.deposit_pass;
+    pass.bind_group_cache_key = this.interval_configs[this.interval_index].name;
+    for (let age = 0; age < (enabled ? 3 : 1); ++age) {
+      const config = this.interval_configs[age];
+      config.size = INTERVAL_KEY_WORDS + pixel_count * 3;
+      config.force = this.output_config.force;
+      this.intervals[age] = graph.create_buffer(config);
+    }
+    pass.outputs[5] = pass.inputs[12] = this.intervals[this.interval_index];
   }
 
   add_debug_passes(graph, _width, _height, _normal, _depth, scene_color, debug_view) {

@@ -127,17 +127,21 @@ and report details.
   falloff (bounded at 0.1 world units); radius controls the smooth cutoff,
   with nonpositive values meaning unlimited reach. To match an older light
   at half its radius, multiply intensity by `0.16 * radius * radius`.
-  RTGI covers each 2×2 tile in two frames. Nearby receivers share emissive
-  triangle candidates and test visibility independently, with extra samples
+  RTGI traces a hemisphere ray per visible pixel each frame. Nearby receivers share emissive
+  triangle candidates within 6 m per axis (32 m for triangles of at least 3 m²)
+  and test visibility independently, with extra samples
   for bright emitters and newly exposed receivers. Multiple importance
   sampling combines those samples with hemisphere rays on both visible
   surfaces and cached bounces. Analytic lights are sampled by estimated
-  contribution. World-space Split Radiance Cascades keep differently oriented
-  faces separate and shade every pixel with up to eight effective frames of
-  diffuse history. The filter suppresses isolated flashes and responds faster
-  to sustained lighting changes. A distance-scaled surface cache reuses
-  later bounces. If a probe pool fills, RTGI retains the traced light in
-  the last available interval or gathers compatible checkerboard samples.
+  contribution. World-space Split Radiance Cascades use independent camera LODs,
+  hierarchical R2 sampling and 32 equal-area base directions. Only measured continuations
+  gather parent light; empty directions are ignored. Irradiance is normalized by
+  observed cosine weight after probe interpolation. RTGI pools up to four frames
+  of world-space interval observations before merging, without a screen-space
+  denoiser. A distance-scaled surface cache reuses
+  later bounces, bringing new cells up to their first estimate over four frames.
+  If a probe pool fills, RTGI retains the traced light in
+  the last available interval or gathers compatible pixel samples.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
 - **Reflections:** With `renderer.reflections.enabled=true`, screen-space

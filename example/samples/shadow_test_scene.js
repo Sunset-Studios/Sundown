@@ -22,7 +22,7 @@ export class ShadowTestScene extends Scene {
   entities = [];
   swaying_balls = [];
   swaying_ball_base_positions = [];
-  camera_replay = false;
+  camera_replay = new URLSearchParams(globalThis.location?.search).has("shadow_replay");
   // The city blocks are 35 m apart; the default 0.4 m does not stress their edges.
   smoke_camera_strafe_distance = 8.0;
 

@@ -25,6 +25,7 @@ export class BackroomsScene extends Scene {
   geometry_batches = new Map();
   cube_mesh = null;
   flicker_material = null;
+  fixed_lighting = new URLSearchParams(globalThis.location?.search).has("backrooms_replay");
   circuit_time = 0;
   circuit_dimmed = false;
 
@@ -80,6 +81,7 @@ export class BackroomsScene extends Scene {
 
   update(delta_time) {
     super.update(delta_time);
+    if (this.fixed_lighting) return;
     this.circuit_time = (this.circuit_time + delta_time) % 17;
     const dimmed =
       (this.circuit_time > 6 && this.circuit_time < 6.18) ||
