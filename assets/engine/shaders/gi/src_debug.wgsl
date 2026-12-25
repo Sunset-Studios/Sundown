@@ -18,8 +18,8 @@ fn src_parent_coverage(level: u32, p: SrcProbe) -> f32 {
     let taps = SRC_PARENT_TAPS;
     var present = 0u;
     for (var k = 0u; k < taps; k++) {
-        let parent = SrcProbe((p.grid >> vec3<u32>(1u)) + src_parent_offset(p.grid, k), src_parent_lod(p.lod));
-        present         += u32(src_lookup_local(level + 1u, parent.grid, parent.lod) != INVALID_IDX);
+        let parent = SrcProbe((p.grid >> vec3<u32>(1u)) + src_parent_offset(p.grid, k), p.lod);
+        present             += u32(src_lookup_local(level + 1u, parent.grid, parent.lod) != INVALID_IDX);
     }
     return f32(present) / f32(taps);
 }
@@ -28,14 +28,14 @@ fn src_parent_coverage(level: u32, p: SrcProbe) -> f32 {
 fn src_debug_occupancy(index: u32) -> vec3<f32> {
     var occupied = 0u;
     var cones = 0u;
-    for (var d = 0u; d < stage.dirs; d   += 4u) {
+    for (var d = 0u; d < stage.dirs; d       += 4u) {
         var children = 0u;
         for (var i = 0u; i < 4u; i++) {
             let votes = slots[index * stage.dirs + d + i].w;
-            children   += u32((votes & 0xffffu) != 0u);
+            children       += u32((votes & 0xffffu) != 0u);
         }
-        occupied   += children;
-        cones   += u32(children != 0u);
+        occupied       += children;
+        cones       += u32(children != 0u);
     }
     let bins = select(occupied, cones * 4u, stage.debug_metric == 6u);
     return vec3<f32>(f32(bins) / f32(stage.dirs));
@@ -55,9 +55,9 @@ fn src_debug_probe(p: SrcProbe) -> vec3<f32> {
     var passes = 0u;
     for (var d = 0u; d < stage.dirs; d++) {
         let raw = slots[index * stage.dirs + d];
-        total         += vec3<f32>(raw.rgb);
-        samples         += raw.w & 0xffffu;
-        passes         += raw.w >> 16u;
+        total             += vec3<f32>(raw.rgb);
+        samples             += raw.w & 0xffffu;
+        passes             += raw.w >> 16u;
     }
     if samples == 0u { return vec3<f32>(0.0, 1.0, 1.0); }
     if stage.debug_metric == 1u { return total * (SRC_RADIANCE_INV_SCALE / f32(samples)); }
@@ -83,7 +83,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let lod = shell.base + stage.debug_next;
-    let key = select(lod, src_leaf_key(lod, data.xyz, position), stage.level == 0u);
+    let key = src_leaf_key(lod, data.xyz, position);
     let p = SrcProbe(vec3<i32>(floor(position / src_spacing(stage.level, lod))), key);
     textureStore(result, pixel, vec4<f32>(src_debug_probe(p), 1.0));
 }

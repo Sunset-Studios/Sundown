@@ -22,11 +22,10 @@ fn src_quantize_radiance(rgb: vec3<f32>) -> vec3<u32> {
 // allocation miss the current bin owns the remainder of the ray instead.
 fn src_deposit_lod(g0: vec3<i32>, direction_bin: u32, q_rgb: vec3<u32>, terminal: u32, key: u32, guided: vec3<u32>, replay: bool) -> u32 {
     let p0 = src_lookup_local(0u, g0, key);
-    let lod = src_parent_lod(key);
     let g1 = g0 >> vec3<u32>(1u);
     var p1 = INVALID_IDX;
     if terminal > 0u {
-        p1 = src_lookup_local(1u, g1, lod);
+        p1 = src_lookup_local(1u, g1, key);
     }
     let has_radiance = any(q_rgb != vec3<u32>(0u));
     if !replay && p0 == INVALID_IDX { return INVALID_IDX; }
@@ -40,7 +39,7 @@ fn src_deposit_lod(g0: vec3<i32>, direction_bin: u32, q_rgb: vec3<u32>, terminal
             atomicAdd(&cascade_0[extra].b, guided.z);
         }
         let s0 = p0 * 32u + (direction_bin >> 6u);
-        let increment0 = select(1u, 0x00010001u, terminal > 0u && (replay || p1 != INVALID_IDX));
+        let increment0 = select(1u, 0x00010001u, terminal > 0u && p1 != INVALID_IDX);
         let count0 = atomicAdd(&cascade_0[s0].beta_count, increment0) & 0xffffu;
         if count0 < SRC_MAX_SLOT_SAMPLES {
             if increment0 == 1u && has_radiance {
@@ -52,16 +51,16 @@ fn src_deposit_lod(g0: vec3<i32>, direction_bin: u32, q_rgb: vec3<u32>, terminal
             atomicSub(&cascade_0[s0].beta_count, increment0);
         }
     }
-    if terminal == 0u || (!replay && p1 == INVALID_IDX) { return p0; }
+    if terminal == 0u || (p0 != INVALID_IDX && p1 == INVALID_IDX) { return p0; }
 
     let g2 = g1 >> vec3<u32>(1u);
     var p2 = INVALID_IDX;
     if terminal > 1u {
-        p2 = src_lookup_local(2u, g2, lod);
+        p2 = src_lookup_local(2u, g2, key);
     }
     if p1 != INVALID_IDX {
         let s1 = p1 * 128u + (direction_bin >> 4u);
-        let increment1 = select(1u, 0x00010001u, terminal > 1u && (replay || p2 != INVALID_IDX));
+        let increment1 = select(1u, 0x00010001u, terminal > 1u && p2 != INVALID_IDX);
         let count1 = atomicAdd(&cascade_1[s1].beta_count, increment1) & 0xffffu;
         if count1 < SRC_MAX_SLOT_SAMPLES {
             if increment1 == 1u && has_radiance {
@@ -73,16 +72,16 @@ fn src_deposit_lod(g0: vec3<i32>, direction_bin: u32, q_rgb: vec3<u32>, terminal
             atomicSub(&cascade_1[s1].beta_count, increment1);
         }
     }
-    if terminal == 1u || (!replay && p2 == INVALID_IDX) { return p0; }
+    if terminal == 1u || (p1 != INVALID_IDX && p2 == INVALID_IDX) { return p0; }
 
     let g3 = g2 >> vec3<u32>(1u);
     var p3 = INVALID_IDX;
     if terminal > 2u {
-        p3 = src_lookup_local(3u, g3, lod);
+        p3 = src_lookup_local(3u, g3, key);
     }
     if p2 != INVALID_IDX {
         let s2 = p2 * 512u + (direction_bin >> 2u);
-        let increment2 = select(1u, 0x00010001u, terminal > 2u && (replay || p3 != INVALID_IDX));
+        let increment2 = select(1u, 0x00010001u, terminal > 2u && p3 != INVALID_IDX);
         let count2 = atomicAdd(&cascade_2[s2].beta_count, increment2) & 0xffffu;
         if count2 < SRC_MAX_SLOT_SAMPLES {
             if increment2 == 1u && has_radiance {

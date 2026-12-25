@@ -21,10 +21,11 @@ fn src_reserve_ray(pixel_index: u32) -> u32 {
     var index = atomicAdd(&ranges.cursor[slot], 1u);
     for (var level = 1u; level <= 3u; level++) {
         slot = ranges.parent[slot];
+        if slot == INVALID_IDX { return index; }
         if slot < src_hash_offset(level) || slot >= src_hash_offset(level) + src_hash_size(level) {
             return hash(pixel_index);
         }
-        index       += atomicLoad(&ranges.cursor[slot]);
+        index = index + atomicLoad(&ranges.cursor[slot]);
     }
     return index;
 }
@@ -148,9 +149,12 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
     if lane <= INACTIVE_BIN {
         var sum = start;
         for (var k = 0u; k < lane; k++) {
-            sum                 += atomicLoad(&counts[k]);
+            sum = sum + atomicLoad(&counts[k]);
         }
         offsets[lane] = sum;
+        if lane == INACTIVE_BIN && ranges.collect_stats != 0u {
+            atomicAdd(&ranges.traced_rays[batch.cache_mode], sum - start);
+        }
     }
     workgroupBarrier();
     for (var i = 0u; i < 4u; i++) {

@@ -532,7 +532,7 @@ test("RTGI covers the azimuth on consecutive frames within one history window", 
   assert.ok(quadrants.size >= 3);
 });
 
-test("RTGI separates stacked horizontal receivers only at the leaf, including shell overlap", () => {
+test("RTGI separates signed planes at base spacing independently of camera shell", () => {
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
@@ -545,16 +545,30 @@ test("RTGI separates stacked horizontal receivers only at the leaf, including sh
       result[3] = src_leaf_key(15u, up, roof - up);
       result[4] = src_parent_lod(result[2]);
       result[5] = src_parent_lod(result[3]);
-      result[6] = src_leaf_key(14u, vec3<f32>(1.0,0.0,0.0), roof);
+      let right = vec3<f32>(1.0, 0.0, 0.0);
+      let front = vec3<f32>(0.0, 0.0, 1.0);
+      result[6] = src_leaf_key(14u, up, roof);
+      result[7] = src_leaf_key(14u, -up, roof);
+      result[8] = src_leaf_key(14u, right, roof);
+      result[9] = src_leaf_key(14u, -right, roof);
+      result[10] = src_leaf_key(14u, front, roof);
+      result[11] = src_leaf_key(14u, -front, roof);
+      result[12] = src_leaf_key(14u, right, roof + right * 0.1);
+      result[13] = src_leaf_key(14u, front, roof - front * 0.1);
+      result[14] = src_leaf_key(14u, vec3<f32>(0.6, 0.8, 0.0), roof);
     }
   `;
-  const result = new Uint32Array(7);
+  const result = new Uint32Array(15);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_layers", 1, {
     0: { 0: result },
   });
   assert.equal(new Set(result.slice(0, 3)).size, 3);
   assert.equal(result[2] + 1, result[3]);
-  assert.deepEqual([...result.slice(4)], [14, 15, 14]);
+  assert.deepEqual([...result.slice(4, 6)], [14, 15]);
+  assert.equal(new Set(result.slice(6, 12)).size, 6);
+  assert.notEqual(result[12], result[8]);
+  assert.notEqual(result[13], result[10]);
+  assert.equal(result[14], 14);
 });
 
 test("RTGI blends linearly into the next camera shell and stops at the maximum LOD", () => {
@@ -592,11 +606,13 @@ test("RTGI ray issue adds sibling offsets to the root and assigns contiguous ind
     fn hash(x: u32) -> u32 {return x;}
     ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
     @compute @workgroup_size(1) fn check(){
-      for(var i=0u; i<5u; i++) {ray_indices[i] = src_reserve_ray(i);}
+      for(var i=0u; i<7u; i++) {ray_indices[i] = src_reserve_ray(i);}
     }`;
   const slots = 352256;
   const ranges = new Uint32Array(slots + 344064 + 88064 + 1);
-  const pixels = new Uint32Array([0, 1, 1, 0, 1]);
+  const pixels = new Uint32Array([0, 1, 1, 0, 1, 2, 2]);
+  ranges[slots + 2] = 0xffffffff;
+  ranges[2] = 42;
   ranges[slots] = ranges[slots + 1] = 262144;
   ranges[slots + 262144] = 327680;
   ranges[slots + 327680] = 344064;
@@ -607,7 +623,7 @@ test("RTGI ray issue adds sibling offsets to the root and assigns contiguous ind
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
     1: { 8: ranges, 9: pixels },
   });
-  assert.deepEqual([...pixels], [113, 115, 116, 114, 117]);
+  assert.deepEqual([...pixels], [113, 115, 116, 114, 117, 42, 43]);
 });
 
 test("RTGI analytic resampling preserves unequal light energy across candidate rotations", () => {
@@ -865,6 +881,7 @@ function create_rtgi() {
     source.slice(source.indexOf("const INTERVAL_KEY_WORDS")).replace("export class", "class") +
       "\nRTGI;",
     {
+      queueMicrotask,
       SurfaceRadianceCache: class {},
       GPUTextureUsage: {},
       GPUBufferUsage: {},
@@ -873,6 +890,45 @@ function create_rtgi() {
   );
   return new RTGI();
 }
+
+test("RTGI samples ray and probe counters once at their shader offsets", async () => {
+  const gi = create_rtgi();
+  const layout = new WgslReflect(src_common).structs.find((s) => s.name === "SrcRayRanges");
+  assert.equal(gi.ranges_config.size * 4, layout.size);
+  const rays = layout.members.find((field) => field.name === "traced_rays");
+  const flag = layout.members.find((field) => field.name === "collect_stats");
+  const ranges = { size: layout.size };
+  gi.frame.ray_ranges = ranges;
+  gi.counters = [0, 1, 2, 3];
+  const graph = { get_physical_buffer: (buffer) => ({ buffer, write_raw() {} }) };
+  const copies = [];
+  let clear_size;
+  const encoder = {
+    clearBuffer(buffer, offset, size) {
+      if (buffer === ranges) clear_size = size;
+    },
+    copyBufferToBuffer(...args) {
+      copies.push(args);
+    },
+  };
+  let reads = 0;
+  const buffer = new Uint32Array(6);
+  const limits = gi.request_stats({ buffer, read: () => reads++ });
+  assert.deepEqual(Array.from(limits), [65536, 16384, 4096, 2048]);
+  gi.clear_state(graph, null, encoder);
+  assert.equal(clear_size, flag.offset);
+  gi.capture_stats(graph, null, encoder);
+  assert.equal(reads, 0);
+  assert.deepEqual(copies, [
+    [ranges, rays.offset, buffer, 0, 8],
+    ...gi.counters.map((level) => [level, 0, buffer, 8 + level * 4, 4]),
+  ]);
+  await Promise.resolve();
+  assert.equal(reads, 1);
+  assert.equal(gi.stats_request, null);
+  gi.clear_state(graph, null, encoder);
+  assert.equal(clear_size, layout.size);
+});
 
 test("RTGI replay matches signed world grids and deposits the original overlapping shells independently", () => {
   const shader = (file) =>

@@ -7,7 +7,9 @@ import {
 
 const INTERVAL_KEY_WORDS = 65536 * 4;
 const HASH_WORDS = (262144 + 65536 + 16384 + 8192) * 2;
-const PROBE_WORDS = (65536 + 16384 + 4096 + 2048) * 4;
+const PROBE_LIMITS = [65536, 16384, 4096, 2048];
+const PROBE_WORDS = PROBE_LIMITS.reduce((total, limit) => total + limit, 0) * 4;
+const STATS_ENABLED = new Uint32Array([1]);
 const CASCADE_SLOTS = [65536 * 33, 16384 * 128, 4096 * 512, 2048 * 2048];
 const COUNTER_WORDS = 12;
 const THREAD_DISPATCH_OFFSET = 16;
@@ -101,7 +103,11 @@ export class RTGI {
     this.counter_configs = [0, 1, 2, 3].map((level) => ({
       name: `rtgi_src_counter_${level}`,
       size: COUNTER_WORDS,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.INDIRECT |
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.COPY_SRC,
     }));
     this.cascade_configs = [0, 1, 2, 3].map((level) => ({
       name: `rtgi_src_cascade_${level}`,
@@ -122,8 +128,8 @@ export class RTGI {
 
     this.ranges_config = {
       name: "rtgi_src_ray_ranges",
-      size: HASH_WORDS / 2 + (262144 + 65536 + 16384) + PROBE_WORDS / 4 + 1,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      size: HASH_WORDS / 2 + (262144 + 65536 + 16384) + PROBE_WORDS / 4 + 1 + 3,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     };
     this.indices_config = { name: "rtgi_src_ray_indices", size: 0, usage: GPUBufferUsage.STORAGE };
     this.offset_pass = {
@@ -189,7 +195,10 @@ export class RTGI {
         .get_physical_pass(frame_data.current_pass)
         .dispatch_indirect(graph.get_physical_buffer(this.counters[0]), PROBE_DISPATCH_OFFSET);
     this.clear_state = (graph, _frame_data, encoder) => {
-      encoder.clearBuffer(graph.get_physical_buffer(this.frame.ray_ranges).buffer);
+      const ranges = graph.get_physical_buffer(this.frame.ray_ranges);
+      const flag_offset = ranges.buffer.size - 4;
+      encoder.clearBuffer(ranges.buffer, 0, this.stats_request ? flag_offset : ranges.buffer.size);
+      if (this.stats_request) ranges.write_raw(STATS_ENABLED, flag_offset);
       encoder.clearBuffer(graph.get_physical_buffer(this.hashmaps).buffer);
       for (let i = 0; i < 4; ++i) {
         encoder.clearBuffer(graph.get_physical_buffer(this.cascades[i]).buffer);
@@ -198,6 +207,18 @@ export class RTGI {
           graph.get_physical_buffer(this.stages[i]).write_raw(this.stage_data[i]);
         }
       }
+    };
+    this.stats_request = null;
+    this.capture_stats = (graph, _frame_data, encoder) => {
+      const request = this.stats_request;
+      const ranges = graph.get_physical_buffer(this.frame.ray_ranges).buffer;
+      encoder.copyBufferToBuffer(ranges, ranges.size - 12, request.buffer, 0, 8);
+      for (let i = 0; i < this.counters.length; i++) {
+        const counter = graph.get_physical_buffer(this.counters[i]).buffer;
+        encoder.copyBufferToBuffer(counter, 0, request.buffer, 8 + i * 4, 4);
+      }
+      this.stats_request = null;
+      queueMicrotask(request.read);
     };
     this.reset();
   }
@@ -301,6 +322,9 @@ export class RTGI {
     this.radiance_cache.add_passes(graph, frame);
 
     this.add_deposit_merge_and_shade(graph, frame);
+    if (this.stats_request) {
+      graph.add_pass("rtgi_stats", RenderPassFlags.GraphLocal, {}, this.capture_stats);
+    }
 
     const black = graph.create_image(this.black_config);
     this.final_gi_texture_direct = black;
@@ -508,7 +532,14 @@ export class RTGI {
     return this.debug_texture;
   }
 
+  /** One frame only. The graph submits synchronously before the readback microtask. */
+  request_stats(request) {
+    this.stats_request = request;
+    return PROBE_LIMITS;
+  }
+
   reset() {
+    this.stats_request = null;
     if (this.final_gi_texture_indirect_diffuse != null) {
       this.radiance_cache.invalidate();
     }

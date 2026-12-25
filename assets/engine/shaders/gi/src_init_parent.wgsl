@@ -44,6 +44,8 @@ fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
+// End sparse plane ranges locally as angular resolution quadruples. A sibling
+// may still supply a compatible parent for interval deposit.
 @compute @workgroup_size(64, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let level = stage.level;
@@ -53,12 +55,19 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let index = src_probe_offset(level) + gid.x;
     let p = probes[index];
-    let parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), src_parent_lod(p.lod));
     let slot = ranges.slot[index];
     let count_rays = atomicLoad(&ranges.cursor[slot]);
-    ranges.parent[slot] = parent;
-    if parent != INVALID_IDX {
-        let start = atomicAdd(&ranges.cursor[parent], count_rays);
-        atomicStore(&ranges.cursor[slot], start);
+    let min_rays = 4u << (2u * level);
+    var parent = INVALID_IDX;
+    if p.lod <= SRC_MAX_LOD || count_rays >= min_rays {
+        parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
     }
+    ranges.parent[slot] = parent;
+    var start: u32;
+    if parent == INVALID_IDX {
+        start = atomicAdd(&ranges.global_cursor, count_rays);
+    } else {
+        start = atomicAdd(&ranges.cursor[parent], count_rays);
+    }
+    atomicStore(&ranges.cursor[slot], start);
 }
