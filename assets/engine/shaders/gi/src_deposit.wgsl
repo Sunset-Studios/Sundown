@@ -42,9 +42,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureLoad(motion_texture, pixel, 0).z,
         u32(frame_info.view_index)
     );
-    let position = src_probe_position(pixel, size, raster_position, normal);
     let receiver = src_receiver(pixel, size, shading_normal, depth, raster_position, depth_texture, motion_texture);
-    let lod = src_select_lod(position, normal, size.y, true);
+    let address_normal = src_address_normal(normal, receiver.normal, receiver.planar);
+    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let lod = src_select_lod(position, address_normal, size.y, true);
     let direction = src_primary_direction(indices_and_samples[index], receiver.normal);
     let direction_bin = src_dir_index(src_encode_sphere(direction), 3u);
     let q_rgb = src_quantize_radiance(select(ray.rgb, vec3<f32>(1.0), SRC_UNIT_RADIANCE));
@@ -55,7 +56,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cosine = max(dot(direction, receiver.normal), 0.0);
     indices_and_samples[index] = surface_cache_encode(ray.rgb * (2.0 * cosine) + vec3<f32>(guided) * SRC_RADIANCE_INV_SCALE);
     let terminal = src_rank_terminal(ray.w, lod.base);
-    let key = src_leaf_key(lod.base, normal, position);
+    let key = src_leaf_key(lod.base, address_normal, position);
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let leaf = src_deposit_lod(grid, direction_bin, q_rgb, terminal, key, guided, false);
     var path = leaf | (direction_bin << 16u) | (terminal << 27u);

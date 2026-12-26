@@ -119,10 +119,12 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     let uv = coord_to_uv(pixel, size);
     let motion = textureLoad(motion_texture, pixel, 0);
     let raster_position = visibility_reconstruct_corrected_position(uv, depth, motion.z, u32(frame_info.view_index));
-    let position = src_probe_position(pixel, size, raster_position, normal_data.xyz);
+    let receiver = src_receiver(pixel, size, safe_normalize(normal_data.xyz), depth, raster_position, depth_texture, motion_texture);
+    let address_normal = src_address_normal(normal_data.xyz, receiver.normal, receiver.planar);
+    let position = src_probe_position(pixel, size, raster_position, address_normal);
     let oct_local = vec2<f32>(1.0) + encode_octahedral_normalized(normal) * 6.0;
-    let lod = src_select_lod(position, normal_data.xyz, size.y, false);
-    let key = src_leaf_key(lod.base, normal_data.xyz, position);
+    let lod = src_select_lod(position, address_normal, size.y, false);
+    let key = src_leaf_key(lod.base, address_normal, position);
     var estimate = src_sample_lod(position, oct_local, key);
     if lod.base < SRC_MAX_LOD && lod.blend > 0.0 {
         let hi = src_sample_lod(position, oct_local, key + 1u);
@@ -137,7 +139,6 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     if valid && (SRC_LIGHTING_VIEW != 0u || support_weight >= 0.15) {
         return vec4<f32>(min(irr, vec3<f32>(65504.0)), max(0.001, support_weight));
     }
-    let receiver = src_receiver(pixel, size, normal, depth, raster_position, depth_texture, motion_texture);
     let geom_normal = receiver.normal;
     if !valid {
         let local = src_recover_receiver(pixel, size, raster_position, normal, geom_normal, src_spacing(0u, lod.base));
