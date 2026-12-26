@@ -122,7 +122,9 @@ and report details.
   Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
   baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,
   dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
-  ray casting. Set `renderer.gi.enabled=true` to use the default strategy
+  ray casting. The reference tracer checks sky visibility at the last shaded
+  bounce, but does not continue through additional surfaces.
+  Set `renderer.gi.enabled=true` to use the default strategy
   (`renderer.gi.strategy=rtgi`). Point and spot intensity uses inverse-square
   falloff (bounded at 0.1 world units); radius controls the smooth cutoff,
   with nonpositive values meaning unlimited reach. To match an older light
@@ -133,8 +135,9 @@ and report details.
   for bright emitters and newly exposed receivers. Multiple importance
   sampling combines those samples with hemisphere rays on both visible
   surfaces and cached bounces. Analytic lights are sampled by estimated
-  contribution. World-space Split Radiance Cascades use independent camera LODs,
-  hierarchical R2 sampling and 32 equal-area base directions. Only measured continuations
+  contribution. World-space Split Radiance Cascades adjust camera LODs for
+  projected probe coverage on axis-aligned planes at grazing angles. They use
+  world-seeded per-probe R2 sampling and 32 equal-area base directions. Only measured continuations
   gather parent light; empty directions are ignored. Irradiance is normalized by
   observed cosine weight after probe interpolation. RTGI pools up to four frames
   of world-space interval observations before merging, without a screen-space

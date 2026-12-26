@@ -15,19 +15,10 @@
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
 
 // Overlap pixels trace one ray from the base shell and deposit it into both.
-fn src_reserve_ray(pixel_index: u32) -> u32 {
-    var slot = ray_indices[pixel_index];
+fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> u32 {
+    let slot = ray_indices[pixel_index];
     if slot == INVALID_IDX { return hash(pixel_index); }
-    var index = atomicAdd(&ranges.cursor[slot], 1u);
-    for (var level = 1u; level <= 3u; level++) {
-        slot = ranges.parent[slot];
-        if slot == INVALID_IDX { return index; }
-        if slot < src_hash_offset(level) || slot >= src_hash_offset(level) + src_hash_size(level) {
-            return hash(pixel_index);
-        }
-        index = index + atomicLoad(&ranges.cursor[slot]);
-    }
-    return index;
+    return atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
 }
 
 const INACTIVE_BIN = 64u;
@@ -85,18 +76,20 @@ fn prepare_ray(local_index: u32) -> u32 {
             depth_texture,
             motion_texture
         );
+        if receiver.planar {
+            position = src_probe_position(pixel, params.resolution, position, receiver.normal);
+        }
     }
 
     let normal = receiver.normal;
     var light_sample: f32;
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
-        let primary_index = src_reserve_ray(source_index);
+        let primary_index = src_ray_sequence(source_index, pixel);
         ray_indices[source_index] = primary_index;
         direction = src_primary_direction(primary_index, normal);
-        let ray_index = primary_index + u32(frame_info.frame_index) * SRC_FRAME_STRIDE;
-        emitter_sequence = ray_index;
-        light_sample = uint_to_normalized_float(hash(ray_index ^ 0x2c1b3c6du));
+        emitter_sequence = primary_index;
+        light_sample = uint_to_normalized_float(hash(primary_index ^ 0x2c1b3c6du));
     } else {
         let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
         let sequence = hash(source_index) + visit;

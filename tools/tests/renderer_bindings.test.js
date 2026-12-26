@@ -511,8 +511,9 @@ test("RTGI rough metal receives broad reflected light without adding a diffuse f
   assert.ok(Math.abs(result[4] - (result[0] + result[3]) / 2) < 1e-6);
 });
 
-test("RTGI covers the azimuth on consecutive frames within one history window", () => {
+test("RTGI repeats the same hemisphere directions across frames for a leaf range", () => {
   const source = `
+    const PI = 3.14159265;
     struct Frame { frame_index: f32, };
     var<private> frame_info: Frame;
     fn hash(x: u32) -> u32 { return x; }
@@ -520,16 +521,14 @@ test("RTGI covers the azimuth on consecutive frames within one history window", 
     @group(0) @binding(0) var<storage, read_write> samples: array<vec2<f32>>;
     @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         frame_info.frame_index = f32(id.x);
-        let index = u32(frame_info.frame_index) * SRC_FRAME_STRIDE;
-        samples[id.x] = src_r2(index);
+        let direction = src_primary_direction(id.x % 8u, vec3<f32>(0.0, 1.0, 0.0));
+        samples[id.x] = direction.xy;
     }
   `;
   const samples = new Float32Array(32);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 16, { 0: { 0: samples } });
-  assert.equal(new Set(samples.filter((_, i) => i % 2 === 0)).size, 16);
-  const quadrants = new Set();
-  for (let i = 0; i < 8; i += 2) quadrants.add(Math.floor(samples[i] * 4));
-  assert.ok(quadrants.size >= 3);
+  assert.deepEqual(samples.slice(0, 16), samples.slice(16));
+  assert.equal(new Set(samples.filter((_, i) => i % 2 === 0)).size, 8);
 });
 
 test("RTGI separates signed planes at base spacing independently of camera shell", () => {
@@ -571,6 +570,51 @@ test("RTGI separates signed planes at base spacing independently of camera shell
   assert.equal(result[14], 14);
 });
 
+test("RTGI plane coordinates stay centered across depth roundoff and negative parent grids", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let up = vec3<f32>(0.0, 1.0, 0.0);
+      let position = vec3<f32>(0.0, -0.3, 0.0);
+      let key = src_leaf_key(0u, up, position);
+      result[0] = src_probe_coords(position + up * 0.00001, 0u, key).y;
+      result[1] = src_probe_coords(position - up * 0.00001, 0u, key).y;
+      result[2] = src_probe_coords(position, 1u, key).y;
+      result[3] = src_probe_coords(position, 0u, key + 1u).y;
+      result[4] = src_probe_coords(position, 0u, 0u).y;
+    }`;
+  const result = new Float32Array(5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result], [-3.5, -3.5, -1.5, -1.5, -4]);
+});
+
+test("RTGI planar shells respond to foreshortening and bound horizon coarsening", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_projection() {
+      let span = SRC_BASE_SPACING * 0.125;
+      result[0] = src_plane_radius(1.0, vec2<f32>(span, 1.0));
+      result[1] = src_plane_radius(1.0, vec2<f32>(span, 0.125));
+      result[2] = src_plane_radius(1.0, vec2<f32>(span, 0.025));
+      result[3] = src_plane_radius(1.0, vec2<f32>(span * 0.5, 0.125));
+      let forward = vec3<f32>(0.6, 0.0, 0.8);
+      result[4] = src_plane_slope(forward * 6.0, forward, 1u, 12.0);
+      result[5] = src_plane_slope(forward * 6.0, forward, 2u, 6.0);
+    }
+  `;
+  const result = new Float32Array(6);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_projection", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result.slice(0, 4)], [1, 2, 2.5, 1]);
+  assert.ok(Math.abs(result[4] - 4.2) < 1e-5);
+  assert.equal(result[5], 1);
+});
+
 test("RTGI blends linearly into the next camera shell and stops at the maximum LOD", () => {
   const source = `
     ${src_common}
@@ -595,7 +639,34 @@ test("RTGI blends linearly into the next camera shell and stops at the maximum L
   }
 });
 
-test("RTGI ray issue adds sibling offsets to the root and assigns contiguous indices", () => {
+test("RTGI collects both shells across the full corner interpolation footprint", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_guard(@builtin(global_invocation_id) id: vec3<u32>) {
+      let upper = exp2(f32(id.x));
+      let cell = SRC_BASE_SPACING / SRC_LOD0_DIST_1080P;
+      for (var i = 0u; i < 4u; i++) {
+        let reach = select(1.99, 2.01, i == 0u || i == 3u);
+        let radius = select(0.9 - 2.0 * cell * reach, 1.0 + cell * reach, i >= 2u);
+        let lod = src_observation_lod(radius * upper, cell);
+        result[4u * id.x + i] = 2u * lod.base + u32(lod.blend);
+      }
+    }
+  `;
+  const result = new Uint32Array(16 * 4);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_guard", 16, {
+    0: { 0: result },
+  });
+  for (let shell = 0; shell < 16; shell++) {
+    assert.deepEqual(
+      [...result.subarray(shell * 4, shell * 4 + 4)],
+      [0, 1, 1, 2].map((offset) => Math.min(30, shell * 2 + offset))
+    );
+  }
+});
+
+test("RTGI leaf lattice is independent of issue order and tracks integer camera pans", () => {
   const prepare = readFileSync(
     new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url),
     "utf8"
@@ -606,24 +677,24 @@ test("RTGI ray issue adds sibling offsets to the root and assigns contiguous ind
     fn hash(x: u32) -> u32 {return x;}
     ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
     @compute @workgroup_size(1) fn check(){
-      for(var i=0u; i<7u; i++) {ray_indices[i] = src_reserve_ray(i);}
+      let pixel = vec2<i32>(7, 4);
+      let pan = vec2<i32>(-9, 3);
+      ray_indices[0] = src_ray_sequence(0u, pixel);
+      ray_indices[1] = src_ray_sequence(1u, pixel + vec2<i32>(1, 0));
+      ray_indices[2] = src_ray_sequence(2u, pixel);
+      ray_indices[3] = src_ray_sequence(3u, pixel + pan) - src_lattice_index(pan);
+      ray_indices[4] = src_ray_sequence(4u, pixel);
+      ray_indices[5] = src_ray_sequence(5u, pixel);
     }`;
-  const slots = 352256;
-  const ranges = new Uint32Array(slots + 344064 + 88064 + 1);
-  const pixels = new Uint32Array([0, 1, 1, 0, 1, 2, 2]);
-  ranges[slots + 2] = 0xffffffff;
-  ranges[2] = 42;
-  ranges[slots] = ranges[slots + 1] = 262144;
-  ranges[slots + 262144] = 327680;
-  ranges[slots + 327680] = 344064;
-  ranges[1] = 2;
-  ranges[262144] = 5;
-  ranges[327680] = 8;
-  ranges[344064] = 100;
+  const ranges = new Uint32Array(352256 + 88064 + 3);
+  const pixels = new Uint32Array([0, 0, 0, 0, 1, 0xffffffff]);
+  ranges.set([113, 217, 42]);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
     1: { 8: ranges, 9: pixels },
   });
-  assert.deepEqual([...pixels], [113, 115, 116, 114, 117, 42, 43]);
+  const first = pixels[0];
+  assert.deepEqual([...pixels], [first, first + 1, first, first, first + 104, 5]);
+  assert.equal(ranges[0], 113);
 });
 
 test("RTGI analytic resampling preserves unequal light energy across candidate rotations", () => {
@@ -1117,6 +1188,45 @@ test("RTGI atlas preserves cosine support through interpolation including opaque
   assert.deepEqual([...result], [3, 3, 3, 1, 0.375, 0.375, 0.375, 1, 0, 0, 0, 0]);
 });
 
+test("RTGI planar reconstruction preserves constants and joins across cell faces", () => {
+  const shade = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${shade}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+      let w = src_plane_weights(f32(id.x) * 0.5);
+      result[id.x] = vec4<f32>(w, w.x + w.y + w.z);
+    }
+  `;
+  const result = new Float32Array(12);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 3, { 0: { 0: result } });
+  assert.deepEqual([...result], [0.5, 0.5, 0, 1, 0.125, 0.75, 0.125, 1, 0, 0.5, 0.5, 1]);
+});
+
+test("RTGI shell overlap distinguishes sparse bright probes, measured black and missing data", () => {
+  const shade = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_shade.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    ${shade}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+        let bright = vec4<f32>(8.0, 4.0, 2.0, 0.125);
+        let black = vec4<f32>(0.0, 0.0, 0.0, 0.875);
+        result[0] = src_blend_lod(black, bright, 0.5);
+        result[1] = src_blend_lod(vec4<f32>(0.0), bright, 0.25);
+        result[2] = src_blend_lod(black, vec4<f32>(0.0), 0.75);
+    }
+  `;
+  const result = new Float32Array(12);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [1, 0.5, 0.25, 0.5, 8, 4, 2, 0.125, 0, 0, 0, 0.875]);
+});
+
 test("RTGI octahedral atlas gutters mirror the same edge without cross-seam light", () => {
   const merge = readFileSync(
     new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
@@ -1542,6 +1652,58 @@ test("path tracer multi-sample parameters remain distinct through one GPU submis
     passes.find((p) => p.name === "path_trace_output").config.inputs[0],
     init.at(-1).config.inputs[0]
   );
+});
+
+test("sky gain scales only the diffuse share of a mixed BSDF", () => {
+  const sky = readFileSync(
+    new URL("../../assets/engine/shaders/sky_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    const SKY_DIFFUSE_INTENSITY: f32 = 1.5;
+    ${sky.match(/fn diffuse_sky_gain[^}]+}/)[0]}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      let diffuse = vec3<f32>(1.0, 0.0, 0.25);
+      let response = diffuse + vec3<f32>(0.0, 0.5, 0.75);
+      let gain = diffuse_sky_gain(diffuse, response);
+      result[0] = vec4<f32>(response * (1.0 + gain), 0.0);
+      result[1] = vec4<f32>(diffuse_sky_gain(vec3<f32>(0.0), vec3<f32>(0.0)), 0.0);
+    }`;
+  const result = new Float32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [1.5, 0.5, 1.125, 0, 0, 0, 0, 0]);
+});
+
+test("terminal BSDF rays resolve sky only on escape, after the last shadow query", () => {
+  const hit = readFileSync(
+    new URL("../../assets/engine/shaders/raytracing/path_trace_hit.wgsl", import.meta.url),
+    "utf8"
+  );
+  const shade = readFileSync(
+    new URL("../../assets/engine/shaders/raytracing/path_trace_shade.wgsl", import.meta.url),
+    "utf8"
+  );
+  const start = hit.indexOf("if path_state[pixel_index].state_u32.x > pt_params.max_bounces");
+  assert.ok(start > hit.indexOf("let has_hit = trace_ray_any"));
+  const terminal = hit.slice(start, hit.indexOf("let hit_result = trace_ray_closest"));
+  const source = `
+    struct Path { state_u32: vec4<u32> };
+    struct Params { max_bounces: u32 };
+    @group(0) @binding(0) var<storage, read_write> path_state: array<Path>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+      let pixel_index = id.x;
+      let pt_params = Params(2u);
+      let blocked = id.x == 2u;
+      ${terminal.replace("trace_ray_any(&ray)", "blocked")}
+      path_state[pixel_index].state_u32.y = 2u;
+    }
+  `;
+  const result = new Uint32Array([2, 1, 0, 0, 3, 1, 0, 0, 3, 1, 0, 0]);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 3, { 0: { 0: result } });
+  assert.deepEqual([result[1], result[5], result[9]], [2, 1, 0]);
+  assert.match(shade, /state_u32.x = current_bounce \+ 1u/);
+  assert.match(shade, /sky_radiance \* path_state\[pixel_index\].path_weight.xyz/);
 });
 
 test("path tracer preserves traversal barycentrics at an asymmetric triangle hit", () => {

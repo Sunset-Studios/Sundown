@@ -3,6 +3,9 @@
 // Shared atmospheric scattering model for skybox and path tracing
 // =============================================================================
 
+// Artistic gain for diffuse environment misses only. Use 1.0 for reference transport.
+const SKY_DIFFUSE_INTENSITY: f32 = 1.5;
+
 // Constants for atmospheric scattering
 const E: f32 = 2.71828182845904523536028747135266249775724709369995957;
 const EE: f32 = 1000.0;
@@ -27,8 +30,6 @@ const THREE_OVER_SIXTEEN_PI: f32 = 0.05968310365946075;
 const ONE_OVER_FOUR_PI: f32 = 0.07957747154594767;
 const RAYLEIGH_ZENITH_LENGTH: f32 = 8.4E3;
 const MIE_ZENITH_LENGTH: f32 = 1.25E3;
-const WHITE_SCALE: f32 = 1.0748724675633854; // 1.0 / u2_filmic_tonemapping(1000.0)
-
 // Scene lighting parameters
 struct SceneLightingData {
     skybox_color: vec4<f32>,
@@ -56,7 +57,7 @@ fn total_mie(t: f32) -> vec3<f32> {
 
 /// Calculates Rayleigh phase function
 fn rayleigh_phase(cos_theta: f32) -> f32 {
-    return THREE_OVER_SIXTEEN_PI * (1.0 + pow(cos_theta, 2.0));
+    return THREE_OVER_SIXTEEN_PI * (1.0 + cos_theta * cos_theta);
 }
 
 /// Calculates Henyey-Greenstein phase function for Mie scattering
@@ -66,12 +67,12 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return ONE_OVER_FOUR_PI * ((1.0 - g2) * inverse);
 }
 
-/// Evaluates the analytical sky color for a given view direction
-/// Returns RGB sky radiance
+/// Scene-linear atmosphere. Direct lighting samples the sun separately; only camera rays see the disk.
 fn evaluate_sky(
     view_dir: vec3<f32>,
     sun_dir: vec3<f32>,
-    scene_lighting: SceneLightingData
+    scene_lighting: SceneLightingData,
+    include_disk: bool
 ) -> vec3<f32> {
     // Calculate sun intensity and fade
     let sun_e = sun_intensity(dot(sun_dir, world_up));
@@ -83,7 +84,7 @@ fn evaluate_sky(
     let beta_m = total_mie(scene_lighting.atmospheric_turbidity) * scene_lighting.mie_coefficient;
     
     // Calculate optical length through atmosphere
-    let zenith_angle = acos(max(0.0, dot(world_up, view_dir)));
+    let zenith_angle = acos(clamp(dot(world_up, view_dir), 0.0, 1.0));
     let inverse = (cos(zenith_angle) + 0.15 * pow(93.885 - ((zenith_angle * 180.0) / PI), -1.253));
     let sr = RAYLEIGH_ZENITH_LENGTH / inverse;
     let sm = MIE_ZENITH_LENGTH / inverse;
@@ -92,10 +93,10 @@ fn evaluate_sky(
     let f_ex = exp(-(beta_r * sr + beta_m * sm));
     
     // Calculate inscattering
-    let cos_theta = dot(view_dir, sun_dir);
+    let cos_theta = clamp(dot(view_dir, sun_dir), -1.0, 1.0);
     
     // Rayleigh scattering
-    let r_phase = rayleigh_phase(cos_theta * 0.5 + 0.5);
+    let r_phase = rayleigh_phase(cos_theta);
     let beta_r_theta = beta_r * r_phase;
     
     // Mie scattering
@@ -103,36 +104,14 @@ fn evaluate_sky(
     let beta_m_theta = beta_m * m_phase;
     
     // Combine scattering contributions
-    let beta_delta = (beta_r_theta + beta_m_theta) / (beta_r + beta_m);
-    var lin = pow(sun_e * beta_delta * (1.0 - f_ex), vec3<f32>(1.5));
-    
-    // Apply atmospheric perspective
-    lin *= mix(
-        vec3<f32>(1.0), 
-        pow(sun_e * beta_delta * f_ex, vec3<f32>(0.5)), 
-        clamp(pow(1.0 - dot(world_up, sun_dir), 5.0), 0.0, 1.0)
-    );
-    
-    // Calculate night sky contribution
-    let l0 = vec3<f32>(0.1) * f_ex;
-    
-    // Add solar disk
-    let sundisk = smoothstep(
-        scene_lighting.sunlight_angular_radius, 
-        scene_lighting.sunlight_angular_radius + 0.00002, 
-        cos_theta
-    );
-    let l0_final = l0 + (sun_e * 19000.0 * f_ex) * sundisk;
-    
-    // Combine all contributions
-    let tex_color = (lin + l0_final) * 0.04 + vec3<f32>(0.0, 0.0003, 0.00075);
-    
-    // Apply tonemapping and final adjustments
-    let curr = u2_filmic_tonemapping(tex_color, log2(2.0 / (scene_lighting.sunlight_intensity / 2.0)));
-    var color = curr * WHITE_SCALE;
-    color = pow(color, vec3<f32>(1.0 / (1.2 + (1.2 * sun_fade))));
-
-    return color;
+    let beta_delta = (beta_r_theta + beta_m_theta) / max(beta_r + beta_m, vec3<f32>(1e-12));
+    let scattered = sun_e * beta_delta * (1.0 - f_ex);
+    let night = 0.1 * f_ex + vec3<f32>(0.0, 0.0075, 0.01875);
+    let radius_cos = scene_lighting.sunlight_angular_radius;
+    let disk = select(0.0, smoothstep(radius_cos, radius_cos + 0.00002, cos_theta), include_disk);
+    let disk_area = max(2.0 * PI * (1.0 - radius_cos), 1e-6);
+    let solar = (sun_e / EE) * f_ex * disk / disk_area;
+    return (0.04 * (scattered + night) + solar) * max(scene_lighting.sunlight_intensity, 0.0);
 }
 
 /// Samples a skybox cube texture for a given direction
@@ -140,7 +119,7 @@ fn evaluate_sky(
 fn sample_skybox(
     view_dir: vec3<f32>,
     skybox_tex: texture_cube<f32>,
-    scene_lighting: SceneLightingData 
+    scene_lighting: SceneLightingData
 ) -> vec3<f32> {
     // Sample the cube texture with the view direction
     let sampled_color = textureSampleLevel(skybox_tex, global_sampler, view_dir, 0.0);
@@ -149,17 +128,33 @@ fn sample_skybox(
 
 /// Unified environment sampling function
 /// Chooses between skybox and skydome based on sky_type flag
+fn sample_environment(
+    view_dir: vec3<f32>,
+    sun_dir: vec3<f32>,
+    scene_lighting: SceneLightingData,
+    skybox_tex: texture_cube<f32>,
+    include_disk: bool,
+) -> vec3<f32> {
+    // sky_type: 0 = skybox, 1 = skydome
+    return select(
+        evaluate_sky(view_dir, sun_dir, scene_lighting, include_disk),
+        sample_skybox(view_dir, skybox_tex, scene_lighting),
+        scene_lighting.sky_type < 1.0
+    );
+}
+
+
 fn evaluate_environment(
     view_dir: vec3<f32>,
     sun_dir: vec3<f32>,
     scene_lighting: SceneLightingData,
     skybox_tex: texture_cube<f32>,
 ) -> vec3<f32> {
-    // sky_type: 0 = skybox, 1 = skydome
-    return select(
-        evaluate_sky(view_dir, sun_dir, scene_lighting),
-        sample_skybox(view_dir, skybox_tex, scene_lighting),
-        scene_lighting.sky_type < 1.0
-    );
+    return sample_environment(view_dir, sun_dir, scene_lighting, skybox_tex, false);
 }
 
+// Extra gain per channel for a mixed BSDF, excluding the specular response.
+fn diffuse_sky_gain(diffuse: vec3<f32>, response: vec3<f32>) -> vec3<f32> {
+    let fraction = saturate(diffuse / max(response, vec3<f32>(1e-12)));
+    return fraction * (SKY_DIFFUSE_INTENSITY - 1.0);
+}

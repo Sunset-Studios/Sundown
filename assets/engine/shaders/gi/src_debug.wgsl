@@ -1,5 +1,5 @@
 #include "common.wgsl"
-#include "visibility/visibility_position_correction.wgsl"
+#include "gi/src_receiver.wgsl"
 #include "gi/src_common.wgsl"
 
 @group(1) @binding(0) var<uniform> stage: SrcStageParams;
@@ -19,7 +19,7 @@ fn src_parent_coverage(level: u32, p: SrcProbe) -> f32 {
     var present = 0u;
     for (var k = 0u; k < taps; k++) {
         let parent = SrcProbe((p.grid >> vec3<u32>(1u)) + src_parent_offset(p.grid, k), p.lod);
-        present             += u32(src_lookup_local(level + 1u, parent.grid, parent.lod) != INVALID_IDX);
+        present = present + u32(src_lookup_local(level + 1u, parent.grid, parent.lod) != INVALID_IDX);
     }
     return f32(present) / f32(taps);
 }
@@ -28,14 +28,14 @@ fn src_parent_coverage(level: u32, p: SrcProbe) -> f32 {
 fn src_debug_occupancy(index: u32) -> vec3<f32> {
     var occupied = 0u;
     var cones = 0u;
-    for (var d = 0u; d < stage.dirs; d       += 4u) {
+    for (var d = 0u; d < stage.dirs; d = d + 4u) {
         var children = 0u;
         for (var i = 0u; i < 4u; i++) {
             let votes = slots[index * stage.dirs + d + i].w;
-            children       += u32((votes & 0xffffu) != 0u);
+            children = children + u32((votes & 0xffffu) != 0u);
         }
-        occupied       += children;
-        cones       += u32(children != 0u);
+        occupied = occupied + children;
+        cones = cones + u32(children != 0u);
     }
     let bins = select(occupied, cones * 4u, stage.debug_metric == 6u);
     return vec3<f32>(f32(bins) / f32(stage.dirs));
@@ -55,9 +55,9 @@ fn src_debug_probe(p: SrcProbe) -> vec3<f32> {
     var passes = 0u;
     for (var d = 0u; d < stage.dirs; d++) {
         let raw = slots[index * stage.dirs + d];
-        total             += vec3<f32>(raw.rgb);
-        samples             += raw.w & 0xffffu;
-        passes             += raw.w >> 16u;
+        total = total + vec3<f32>(raw.rgb);
+        samples = samples + (raw.w & 0xffffu);
+        passes = passes + (raw.w >> 16u);
     }
     if samples == 0u { return vec3<f32>(0.0, 1.0, 1.0); }
     if stage.debug_metric == 1u { return total * (SRC_RADIANCE_INV_SCALE / f32(samples)); }
@@ -76,14 +76,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(result, pixel, vec4<f32>(0.0));
         return;
     }
-    let position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, textureLoad(motion_texture, pixel, 0).z, u32(frame_info.view_index));
-    let shell = src_select_lod(position, size.y);
+    let raster_position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, textureLoad(motion_texture, pixel, 0).z, u32(frame_info.view_index));
+    let position = src_probe_position(pixel, size, raster_position, data.xyz);
+    let shell = src_select_lod(position, data.xyz, size.y, false);
     if stage.debug_next != 0u && shell.blend == 0.0 {
         textureStore(result, pixel, vec4<f32>(0.0));
         return;
     }
     let lod = shell.base + stage.debug_next;
     let key = src_leaf_key(lod, data.xyz, position);
-    let p = SrcProbe(vec3<i32>(floor(position / src_spacing(stage.level, lod))), key);
+    let p = SrcProbe(vec3<i32>(floor(src_probe_coords(position, stage.level, key))), key);
     textureStore(result, pixel, vec4<f32>(src_debug_probe(p), 1.0));
 }

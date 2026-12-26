@@ -44,8 +44,24 @@ fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
-// End sparse plane ranges locally as angular resolution quadruples. A sibling
-// may still supply a compatible parent for interval deposit.
+// Anchor the sampling lattice to the unjittered projected leaf, not the viewport. An
+// integer pan then preserves direction and light choices at the same point.
+fn src_lattice_origin(p: SrcProbe) -> u32 {
+    var center = (vec3<f32>(p.grid) + 0.5) * src_spacing(0u, src_parent_lod(p.lod));
+    let axis = (p.lod >> 4u) & 3u;
+    if axis != 0u {
+        center[axis - 1u] = f32(bitcast<i32>(p.lod) >> 7u) * SRC_BASE_SPACING;
+    }
+    let view = u32(frame_info.view_index);
+    let local = view_buffer[view].view_matrix * vec4<f32>(center, 1.0);
+    let projection = view_buffer[view].projection_matrix;
+    let w = local.z * projection[2].w + projection[3].w;
+    let ndc = local.xy * vec2<f32>(projection[0].x, projection[1].y) / max(w, 1e-5);
+    let uv = ndc * vec2<f32>(0.5, -0.5) + 0.5;
+    let anchor = vec2<i32>(floor(uv * frame_info.resolution.xy));
+    return src_probe_key_hash(p.grid, p.lod).x - src_lattice_index(anchor);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let level = stage.level;
@@ -58,16 +74,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = ranges.slot[index];
     let count_rays = atomicLoad(&ranges.cursor[slot]);
     let min_rays = 4u << (2u * level);
-    var parent = INVALID_IDX;
     if p.lod <= SRC_MAX_LOD || count_rays >= min_rays {
-        parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
+        let parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
+        if parent != INVALID_IDX { atomicAdd(&ranges.cursor[parent], count_rays); }
     }
-    ranges.parent[slot] = parent;
-    var start: u32;
-    if parent == INVALID_IDX {
-        start = atomicAdd(&ranges.global_cursor, count_rays);
-    } else {
-        start = atomicAdd(&ranges.cursor[parent], count_rays);
+    if level == 0u {
+        atomicStore(&ranges.cursor[slot], src_lattice_origin(p));
     }
-    atomicStore(&ranges.cursor[slot], start);
 }

@@ -66,12 +66,10 @@ struct SrcProbe {
 };
 
 // Hash slots are visible before a winning insertion publishes its dense index.
-// Reserve child ranges by slot, then accumulate relative offsets at ray issue.
+// Count observations by slot, then reuse C0 counts as world-seeded R2 origins.
 struct SrcRayRanges {
     cursor: array<atomic<u32>, SRC_HASH_OFFSET_3 + SRC_HASH_SIZE_3>,
-    parent: array<u32, SRC_HASH_OFFSET_3>,
     slot: array<u32, SRC_PROBE_OFFSET_3 + SRC_MAX_PROBES_3>,
-    global_cursor: atomic<u32>,
     traced_rays: array<atomic<u32>, 2>,
     collect_stats: u32,
 };
@@ -205,13 +203,44 @@ fn src_pixel_footprint(relative: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(span, max(incidence, 0.025));
 }
 
-fn src_select_lod(position: vec3<f32>, height: u32) -> SrcLod {
+// A planar cell covers spacing squared times incidence / pixel span squared
+// pixels. Aim for at least 32 primary rays (two per C0 hemisphere bin) at
+// the shell edge, with bounded coarsening at the horizon.
+fn src_plane_radius(radius: f32, footprint: vec2<f32>) -> f32 {
+    let projected = footprint.x * sqrt(32.0 / footprint.y) / SRC_BASE_SPACING;
+    return clamp(projected, radius, 2.5 * radius);
+}
+
+// On a fixed plane the projected radius grows as axial depth ^ 1.5.
+// Both tangent coordinates can vary by a full guard width at a corner.
+fn src_plane_slope(relative: vec3<f32>, forward: vec3<f32>, axis: u32, radius: f32) -> f32 {
+    let depth = max(abs(dot(relative, forward)), 1e-5);
+    let tangent = abs(forward[(axis + 1u) % 3u]) + abs(forward[(axis + 2u) % 3u]);
+    return max(1.0, 1.5 * tangent * radius / depth);
+}
+
+fn src_select_lod(position: vec3<f32>, normal: vec3<f32>, height: u32, collecting: bool) -> SrcLod {
     if SRC_FORCE_LOD >= 0 {
         return SrcLod(u32(clamp(SRC_FORCE_LOD, 0, 15)), 0.0);
     }
-    let delta = abs(position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
+    let view = view_buffer[u32(frame_info.view_index)];
+    let relative = position - view.view_position.xyz;
+    let delta = abs(relative);
     let shell_end = SRC_LOD0_DIST_1080P * (f32(height) / 1080.0);
-    return src_shell_lod(max(delta.x, max(delta.y, delta.z)) / shell_end);
+    let ratio = max(delta.x, max(delta.y, delta.z)) / shell_end;
+    let cell_ratio = SRC_BASE_SPACING / shell_end;
+    let axis = src_plane_axis(normal);
+    if axis < 3u && abs(view.projection_matrix[3].w) < 0.5 {
+        let footprint = src_pixel_footprint(relative, normal);
+        let adjusted = src_plane_radius(ratio, footprint);
+        if collecting {
+            let slope = src_plane_slope(relative, view.view_direction.xyz, axis, adjusted * shell_end);
+            return src_observation_lod(adjusted, cell_ratio * slope);
+        }
+        return src_shell_lod(adjusted);
+    }
+    if collecting { return src_observation_lod(ratio, cell_ratio); }
+    return src_shell_lod(ratio);
 }
 
 fn src_shell_lod(ratio: f32) -> SrcLod {
@@ -222,6 +251,16 @@ fn src_shell_lod(ratio: f32) -> SrcLod {
     let upper = exp2(f32(lod));
     let blend = select(0.0, clamp(10.0 * ratio / upper - 9.0, 0.0, 1.0), lod < SRC_MAX_LOD);
     return SrcLod(lod, blend);
+}
+
+// A planar tap can reach 1.5 cells to its center and another half to its
+// far face. The incoming shell has twice the spacing. Cap the guard so
+// even tiny render targets need at most the two shells encoded per ray.
+fn src_observation_lod(ratio: f32, cell_ratio: f32) -> SrcLod {
+    let guard = min(2.0 * cell_ratio, 0.15);
+    let base = src_shell_lod(ratio / (1.0 + guard)).base;
+    let overlap = base < SRC_MAX_LOD && ratio >= (0.9 - 2.0 * guard) * exp2(f32(base));
+    return SrcLod(base, f32(overlap));
 }
 
 // Very rough conductors reflect a broad lobe that the irradiance atlas can
@@ -272,19 +311,37 @@ fn src_reduce_cone(sum: vec4<f32>) -> vec4<f32> {
     return sum * 0.25;
 }
 
-// Keep signed axis and plane fixed through merges and replay. Only the
-// low four bits change when the receiver overlaps two camera shells.
-fn src_leaf_key(lod: u32, normal: vec3<f32>, position: vec3<f32>) -> u32 {
+fn src_plane_axis(normal: vec3<f32>) -> u32 {
     let n = abs(normal);
     let axis = select(select(2u, 0u, n.x >= 0.999), 1u, n.y >= 0.999);
     let off_axis = n.yzx + n.zxy;
-    if n[axis] < 0.999 || off_axis[axis] > 0.0001 { return lod; }
+    return select(3u, axis, n[axis] >= 0.999 && off_axis[axis] <= 0.0001);
+}
+
+// Keep signed axis and plane fixed through merges and replay. Only the
+// low four bits change when the receiver overlaps two camera shells.
+fn src_leaf_key(lod: u32, normal: vec3<f32>, position: vec3<f32>) -> u32 {
+    let axis = src_plane_axis(normal);
+    if axis == 3u { return lod; }
     let layer = i32(round(position[axis] / SRC_BASE_SPACING));
     return lod | ((axis + 1u) << 4u) | (u32(normal[axis] < 0.0) << 6u) | (bitcast<u32>(layer) << 7u);
 }
 
 fn src_parent_lod(key: u32) -> u32 {
     return key & 15u;
+}
+
+// The key already identifies the plane. Center that axis in its cell so
+// depth roundoff cannot split one surface or attenuate its atlas support.
+fn src_probe_coords(position: vec3<f32>, level: u32, key: u32) -> vec3<f32> {
+    let lod = src_parent_lod(key);
+    var coords = position / src_spacing(level, lod);
+    let axis = (key >> 4u) & 3u;
+    if axis != 0u {
+        let layer = bitcast<i32>(key) >> (7u + level + lod);
+        coords[axis - 1u] = f32(bitcast<i32>(layer)) + 0.5;
+    }
+    return coords;
 }
 
 fn src_probe_key_hash(grid: vec3<i32>, lod: u32) -> vec2<u32> {
@@ -333,20 +390,23 @@ fn src_c0_uv(d: u32) -> vec2<f32> {
     return (vec2<f32>(f32(ix), f32(iy)) + 0.5) / vec2<f32>(8.0, 4.0);
 }
 
+// Keep adjacent columns consecutive. This row stride maximizes the minimum
+// distance in R2 space scaled by pixel separation for offsets up to 16 pixels
+// among strides 16384..65535, without aliasing adjacent WebGPU rows.
+fn src_lattice_index(pixel: vec2<i32>) -> u32 {
+    return bitcast<u32>(pixel.x) + 34364u * bitcast<u32>(pixel.y);
+}
+
 fn src_r2(index: u32) -> vec2<f32> {
     let x = index * 3242174889u + 2147483648u;
     let y = index * 2447445413u + 2147483648u;
     return vec2<f32>(f32(x), f32(y)) * (1.0 / 4294967296.0);
 }
 
-// Two steps advance R2 by (0.7543, 0.5708) mod 1, close to a single R2 step.
-const SRC_FRAME_STRIDE = 7685310u;
-
-// Algorithm 3: the same frame-wide R2 translation applies to every range.
 // Decode one canonical hemisphere of undirected lines before folding them
 // into the receiver hemisphere; antipodal duplicates no longer consume ranks.
 fn src_primary_direction(index: u32, normal: vec3<f32>) -> vec3<f32> {
-    let uv = fract(src_r2(index + u32(frame_info.frame_index) * SRC_FRAME_STRIDE));
+    let uv = fract(src_r2(index));
     let direction = src_decode_sphere(vec2<f32>(uv.x * 0.5, uv.y));
     return select(direction, -direction, dot(direction, normal) < 0.0);
 }

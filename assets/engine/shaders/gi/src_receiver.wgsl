@@ -104,3 +104,12 @@ fn src_unjittered_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32
     }
     return projected;
 }
+
+// Use the same subpixel-stable probe address in allocation, deposit and lookup.
+// Only the geometric receiver plane is safe for moving an actual trace origin.
+fn src_probe_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let projection = view_buffer[u32(frame_info.view_index)].projection_matrix;
+    if all(projection[2].xy == vec2<f32>(0.0)) { return position; }
+    let lod = src_select_lod(position, normal, size.y, false);
+    return src_unjittered_position(pixel, size, position, normal, src_spacing(0u, lod.base));
+}
