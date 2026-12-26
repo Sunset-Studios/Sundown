@@ -70,9 +70,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureLoad(motion_texture, pixel, 0).z,
         u32(frame_info.view_index)
     );
-    let position = src_probe_position(pixel, size, raster_position, normal_data.xyz);
-    let lod = src_select_lod(position, normal_data.xyz, size.y, true);
-    let key = src_leaf_key(lod.base, normal_data.xyz, position);
+    let receiver = src_receiver(pixel, size, safe_normalize(normal_data.xyz), depth, raster_position, depth_texture, motion_texture);
+    let address_normal = src_address_normal(normal_data.xyz, receiver.normal, receiver.planar);
+    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let lod = src_select_lod(position, address_normal, size.y, true);
+    let key = src_leaf_key(lod.base, address_normal, position);
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let slot = src_insert_c0(grid, key);
     ray_indices[gid.y * size.x + gid.x] = slot;

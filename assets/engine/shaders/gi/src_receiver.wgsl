@@ -113,3 +113,16 @@ fn src_probe_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, no
     let lod = src_select_lod(position, normal, size.y, false);
     return src_unjittered_position(pixel, size, position, normal, src_spacing(0u, lod.base));
 }
+
+// Probe identity follows the actual axis-aligned surface, not its normal map.
+// Only use a reconstructed normal where the local depth plane is reliable.
+fn src_address_normal(shading: vec3<f32>, geometric: vec3<f32>, planar: bool) -> vec3<f32> {
+    if src_plane_axis(shading) < 3u || !planar { return shading; }
+    let n = abs(geometric);
+    let axis = select(select(2u, 0u, n.x >= n.z), 1u, n.y >= max(n.x, n.z));
+    let off_axis = n.yzx + n.zxy;
+    if n[axis] < 0.99999 || off_axis[axis] > 0.003 { return shading; }
+    var result = vec3<f32>(0.0);
+    result[axis] = sign(geometric[axis]);
+    return result;
+}

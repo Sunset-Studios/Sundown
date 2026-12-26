@@ -44,10 +44,14 @@ fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     return INVALID_IDX;
 }
 
-// Anchor the sampling lattice to the unjittered projected leaf, not the viewport. An
-// integer pan then preserves direction and light choices at the same point.
+// Anchor the sampling lattice to the unjittered projected world cell. Planar
+// descendants share one physical phase across LOD 0..4; other leaves keep their
+// own phase. Integer pans cancel without an issue-order-dependent ray rank.
 fn src_lattice_origin(p: SrcProbe) -> u32 {
-    var center = (vec3<f32>(p.grid) + 0.5) * src_spacing(0u, src_parent_lod(p.lod));
+    let lod = src_parent_lod(p.lod);
+    let phase_level = src_plane_phase_level(p.lod);
+    let phase_grid = src_phase_grid(p.grid, phase_level);
+    var center = (vec3<f32>(phase_grid) + 0.5) * src_spacing(phase_level, lod);
     let axis = (p.lod >> 4u) & 3u;
     if axis != 0u {
         center[axis - 1u] = f32(bitcast<i32>(p.lod) >> 7u) * SRC_BASE_SPACING;
@@ -59,7 +63,7 @@ fn src_lattice_origin(p: SrcProbe) -> u32 {
     let ndc = local.xy * vec2<f32>(projection[0].x, projection[1].y) / max(w, 1e-5);
     let uv = ndc * vec2<f32>(0.5, -0.5) + 0.5;
     let anchor = vec2<i32>(floor(uv * frame_info.resolution.xy));
-    return src_probe_key_hash(p.grid, p.lod).x - src_lattice_index(anchor);
+    return src_probe_key_hash(phase_grid, (p.lod & ~15u) | (lod + phase_level)).x - src_lattice_index(anchor);
 }
 
 @compute @workgroup_size(64, 1, 1)

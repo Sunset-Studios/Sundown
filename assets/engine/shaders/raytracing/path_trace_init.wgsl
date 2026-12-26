@@ -126,6 +126,13 @@ fn load_visibility_first_hit(
     return VisibilityFirstHit(true, world_position, geometric_normal);
 }
 
+// The visibility mesh can be simplified relative to the traced BLAS. Move
+// the first ray outside the full geometric error bound, including rounding.
+fn pt_gbuffer_spawn_bias(position: vec3<f32>, normal: vec3<f32>, correction: f32, lod_error: f32) -> f32 {
+    let rounding_margin = dot(abs(position), abs(normal)) * (4.0 / 8388608.0);
+    return max(0.001 + abs(correction) / 2048.0, rounding_margin) + max(lod_error, 0.0);
+}
+
 // =============================================================================
 // Main Compute Shader
 // =============================================================================
@@ -183,9 +190,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         if accumulated_frame_count >= max_frame_count {
             let retained_frame_count = max_frame_count - 1.0;
             let history_scale = retained_frame_count / max(accumulated_frame_count, 1.0);
-            path_state[pixel_index].rng_sample_count.y     *= history_scale;
+            path_state[pixel_index].rng_sample_count.y         *= history_scale;
             path_state[pixel_index].rng_sample_count.z = retained_frame_count;
-            path_state[pixel_index].accumulated_radiance     *= history_scale;
+            path_state[pixel_index].accumulated_radiance         *= history_scale;
         }
     }
     
@@ -240,7 +247,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             path_state[pixel_index].hit_attr1 = vec4<f32>(smra_data.b, smra_data.r, emissive_data, smra_data.a); // metallic, reflectance, emissive, ao
             path_state[pixel_index].state_u32 = vec4<u32>(0u, 1u, 0u, 0x0u); // bounce=0, alive=1, gbuffer marker
             path_state[pixel_index].primary_albedo = vec4<f32>(albedo_data.rgb, 1.0);
-            path_state[pixel_index].shadow_origin = vec4<f32>(spawn_normal, 0.0);
+            let correction = textureLoad(gbuffer_motion_emissive, pixel_coord, 0).z;
+            let spawn_bias = pt_gbuffer_spawn_bias(hit_pos, spawn_normal, correction, -albedo_data.a);
+            path_state[pixel_index].shadow_origin = vec4<f32>(spawn_normal, spawn_bias);
         } else {
             // No geometry - shoot ray to evaluate sky
             let dims = vec2<f32>(f32(res.x), f32(res.y));

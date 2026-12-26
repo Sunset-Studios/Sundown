@@ -344,6 +344,18 @@ fn src_probe_coords(position: vec3<f32>, level: u32, key: u32) -> vec3<f32> {
     return coords;
 }
 
+// Adjacent camera shells share one physical phase cell on keyed planes.
+// Unlayered probes keep their original local phase; large LODs need no shift.
+fn src_plane_phase_level(key: u32) -> u32 {
+    let lod = src_parent_lod(key);
+    let plane = ((key >> 4u) & 3u) != 0u;
+    return select(0u, 4u - min(lod, 4u), plane);
+}
+
+fn src_phase_grid(grid: vec3<i32>, level: u32) -> vec3<i32> {
+    return vec3<i32>(grid.x >> level, grid.y >> level, grid.z >> level);
+}
+
 fn src_probe_key_hash(grid: vec3<i32>, lod: u32) -> vec2<u32> {
     let gx = bitcast<u32>(grid.x);
     let gy = bitcast<u32>(grid.y);

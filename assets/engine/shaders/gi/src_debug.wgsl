@@ -77,14 +77,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let raster_position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, textureLoad(motion_texture, pixel, 0).z, u32(frame_info.view_index));
-    let position = src_probe_position(pixel, size, raster_position, data.xyz);
-    let shell = src_select_lod(position, data.xyz, size.y, false);
+    let receiver = src_receiver(pixel, size, safe_normalize(data.xyz), depth, raster_position, depth_texture, motion_texture);
+    let address_normal = src_address_normal(data.xyz, receiver.normal, receiver.planar);
+    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let shell = src_select_lod(position, address_normal, size.y, false);
     if stage.debug_next != 0u && shell.blend == 0.0 {
         textureStore(result, pixel, vec4<f32>(0.0));
         return;
     }
     let lod = shell.base + stage.debug_next;
-    let key = src_leaf_key(lod, data.xyz, position);
+    let key = src_leaf_key(lod, address_normal, position);
     let p = SrcProbe(vec3<i32>(floor(src_probe_coords(position, stage.level, key))), key);
     textureStore(result, pixel, vec4<f32>(src_debug_probe(p), 1.0));
 }

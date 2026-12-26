@@ -106,7 +106,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         
         // Sky directly visible - no demodulation needed since primary_albedo is (1,1,1) for sky hits
         let sky_contrib = safe_clamp_vec3_max(sky_radiance, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance               += vec4<f32>(sky_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance                   += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -125,6 +125,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let hit_pos = path_state[pixel_index].origin_tmin.xyz;
     let n = path_state[pixel_index].normal_section_index.xyz;
+    let spawn_normal = path_state[pixel_index].shadow_origin.xyz;
+    let spawn_bias = path_state[pixel_index].shadow_origin.w;
+    let spawn_origin = hit_pos + spawn_normal * spawn_bias;
 
     let v_dir = -normalize(path_state[pixel_index].direction_tmax.xyz);
     
@@ -138,7 +141,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Demodulate: divide by primary albedo since output will multiply it back
         let demod_emissive = demodulate(emissive_radiance, primary_albedo);
         let emissive_contrib = safe_clamp_vec3(demod_emissive * path_state[pixel_index].path_weight.xyz);
-        path_state[pixel_index].accumulated_radiance               += vec4<f32>(emissive_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance                   += vec4<f32>(emissive_contrib, 0.0);
     }
     
     // ─────────────────────────────────────────────────────────────────────────
@@ -173,10 +176,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let demod_light_contrib = demodulate(raw_light_contrib, primary_albedo);
         let light_contrib = safe_clamp_vec3_max(demod_light_contrib, MAX_NEE_LUMINANCE);
 
-        let light_distance = select(1e30, length(light.position.xyz - hit_pos), light.light_type != 0.0);
-        path_state[pixel_index].shadow_origin = vec4<f32>(hit_pos + n * sign(dot(n, light_dir)) * 0.001, 0.0001);
-        path_state[pixel_index].shadow_direction = vec4<f32>(light_dir, light_distance * 0.999);
-        path_state[pixel_index].shadow_radiance = vec4<f32>(light_contrib, 1.0);
+        let to_light = select(light_dir, light.position.xyz - spawn_origin, light.light_type != 0.0);
+        let light_distance = select(1e30, length(to_light), light.light_type != 0.0);
+        path_state[pixel_index].shadow_origin = vec4<f32>(spawn_origin, 0.0001);
+        path_state[pixel_index].shadow_direction = vec4<f32>(safe_normalize(to_light), light_distance * 0.999);
+        path_state[pixel_index].shadow_radiance = vec4<f32>(light_contrib, f32(dot(spawn_normal, light_dir) > 0.0));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -201,15 +205,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Demodulate: divide BRDF by primary albedo so path_weight doesn't include it
     // This ensures all subsequent bounce contributions are also demodulated
     let demod_brdf = demodulate(brdf_value, primary_albedo);
-    let throughput_update = demod_brdf / safe_pdf;
+    let throughput_update = select(vec3<f32>(0.0), demod_brdf / safe_pdf, dot(spawn_normal, next_dir) > 0.0);
     let new_path_weight = path_state[pixel_index].path_weight.xyz * throughput_update;
 
     path_state[pixel_index].hit_attr0 = vec4<f32>(diffuse_sky_gain(lobes.diffuse, response), 0.0);
     path_state[pixel_index].path_weight = vec4<f32>(new_path_weight, 0.0);
-    path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * sign(dot(n, next_dir)) * 0.001, 0.0001);
+    path_state[pixel_index].origin_tmin = vec4<f32>(spawn_origin, 0.0001);
     path_state[pixel_index].direction_tmax = vec4<f32>(next_dir, 1e30);
     path_state[pixel_index].state_u32.x = 1u; // Move to bounce 1
-    path_state[pixel_index].state_u32.y = 1u; // Still alive
+    path_state[pixel_index].state_u32.y = u32(any(new_path_weight > vec3<f32>(0.0)));
     path_state[pixel_index].state_u32.w = 0xffffffffu; // Mark as needing intersection test
     path_state[pixel_index].rng_sample_count.x = f32(rng);
 }
