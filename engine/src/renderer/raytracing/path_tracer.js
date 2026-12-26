@@ -150,20 +150,18 @@ export class PathTracer extends RayTracer {
         max_accumulation_frames < 1 ||
         max_accumulation_frames > 0xffffffff)
     ) {
-      throw new RangeError(
-        "max_accumulation_frames must be a positive uint32 integer or Infinity"
-      );
+      throw new RangeError("max_accumulation_frames must be a positive uint32 integer or Infinity");
     }
 
     super.setup(render_graph, width, height, force_recreate);
 
-    const num_bounce_passes = max_bounces;
+    const last_bounce = use_gbuffer ? max_bounces : Math.max(0, max_bounces - 1);
+    const num_bounce_passes = max_bounces + 1;
     const num_rays = width * height;
     const sampling_grid = get_sampling_grid(trace_rate);
     const normalized_trace_rate = sampling_grid.rate;
     const active_pixel_count =
-      Math.ceil(width / sampling_grid.tile_width) *
-      Math.ceil(height / sampling_grid.tile_height);
+      Math.ceil(width / sampling_grid.tile_width) * Math.ceil(height / sampling_grid.tile_height);
     const sampling_frame = this.frame_phase;
 
     const view_index = SharedFrameInfoBuffer.get_view_index();
@@ -244,17 +242,20 @@ export class PathTracer extends RayTracer {
       force: force_recreate,
     });
 
-    const pt_params = render_graph.create_buffer({
-      name: "pt_params",
-      size: this.params.length,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      force: force_recreate,
-    });
+    let output_params = null;
 
     // ═══════════════════════════════════════════════════════════════════════
     // SAMPLE LOOP: Multiple samples per pixel per frame
     // ═══════════════════════════════════════════════════════════════════════
     for (let sample_idx = 0; sample_idx < samples_per_pixel; sample_idx++) {
+      const pt_params = render_graph.create_buffer({
+        name: `pt_params_${sample_idx}`,
+        size: this.params.length,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        force: force_recreate,
+      });
+      output_params = pt_params;
+
       // ═════════════════════════════════════════════════════════════════════
       // PASS: Parameter Update for this sample
       // ═════════════════════════════════════════════════════════════════════
@@ -264,7 +265,7 @@ export class PathTracer extends RayTracer {
         {},
         (graph, frame_data) => {
           const params_buffer = graph.get_physical_buffer(pt_params);
-          this.params[0] = num_bounce_passes;
+          this.params[0] = last_bounce;
           this.params[1] = view_moved ? 1 : 0;
           this.params[2] = use_gbuffer ? 1 : 0;
           this.params[3] = normalized_trace_rate;
@@ -272,8 +273,7 @@ export class PathTracer extends RayTracer {
           this.params[5] = samples_per_pixel;
           this.params[6] = sample_idx;
           this.params[7] = sampling_grid.tile_width;
-          this.params[8] =
-            max_accumulation_frames === Infinity ? 0 : max_accumulation_frames;
+          this.params[8] = max_accumulation_frames === Infinity ? 0 : max_accumulation_frames;
           params_buffer.write_raw(this.params);
         }
       );
@@ -419,7 +419,7 @@ export class PathTracer extends RayTracer {
       "path_trace_output",
       RenderPassFlags.Compute,
       {
-        inputs: [pt_params, path_state, this.output_texture],
+        inputs: [output_params, path_state, this.output_texture],
         outputs: [this.output_texture],
         shader_setup: path_tracer_output_shader_setup,
       },

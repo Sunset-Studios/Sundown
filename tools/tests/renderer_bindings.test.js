@@ -736,6 +736,12 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
     struct RTGIRayWork { a: vec4<u32>, b: vec4<u32> }
     struct Light { triangle: vec4<u32>, position_radius: vec4<f32>, normal_area: vec4<f32>, radiance_weight: vec4<f32> }
+    alias EmissiveLight = Light;
+    var<private> vertex_buffer: array<vec3<f32>, 3>;
+    var<private> compact_transforms: array<u32, 3>;
+    fn vertex_position(p: vec3<f32>) -> vec3<f32> { return p; }
+    fn transform_local_point_from_instance(t: u32, p: vec3<f32>) -> vec3<f32> { return p; }
+    fn safe_normalize(v: vec3<f32>) -> vec3<f32> { return v / max(length(v), 1e-12); }
     struct Lights { lights: array<Light, 3> }
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
@@ -749,13 +755,13 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       let hit = RTGIRayWork(vec4<u32>(1u), vec4<u32>(bitcast<u32>(2.0)));
       emitters.lights[1] = Light(hit.a, vec4<f32>(up * 2.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(1.0));
       emitters.lights[2] = Light(vec4<u32>(2u), vec4<f32>(up * 3.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(3.0));
-      let choice = rtgi_select_emitter(vec3<f32>(0.0), up, 0u, hit, up);
+      let choice = rtgi_select_emitter(vec3<f32>(0.0), up, 0u, hit, up, true);
       result[0] = f32(choice.index);
       result[1] = choice.weight / choice.total;
       result[2] = choice.hit_density / choice.total;
       emitters.lights[1] = Light(hit.a, vec4<f32>(up * 14.0, 0.0), vec4<f32>(-up, 19.2), vec4<f32>(1.0));
-      let before = rtgi_select_emitter(vec3<f32>(-0.001, 0.0, 0.0), up, 0u, hit, up);
-      let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up);
+      let before = rtgi_select_emitter(vec3<f32>(-0.001, 0.0, 0.0), up, 0u, hit, up, true);
+      let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up, true);
       result[3] = before.hit_support;
       result[4] = after.hit_support;
       result[5] = rtgi_emitter_support(vec3<f32>(-30.0, 0.0, 0.0), rtgi_emitter_width(19.2));
@@ -1407,4 +1413,210 @@ test("sparse GPU workgroups retain row addresses across empty chunks and scene r
     first.destroy();
     second.destroy();
   }
+});
+
+test("RTGI classifies at full precision before the half-float round trip", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+      let lod = id.x;
+      let t = src_interval_limit(lod);
+      for (var i = 0u; i < 3u; i++) {
+        let boundary = t * exp2(f32(i * 2u));
+        let bits = bitcast<u32>(boundary);
+        for (var j = 0u; j < 3u; j++) {
+          let x = bitcast<f32>(bits + j - 1u);
+          let rank = src_distance_rank(x);
+          result[lod * 9u + i * 3u + j] = src_rank_terminal(rank, lod);
+        }
+      }
+    }`;
+  const result = new Uint32Array(16 * 9);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 16, {
+    0: { 0: result },
+  });
+  for (let lod = 0; lod < 16; lod++) {
+    assert.deepEqual([...result.slice(lod * 9, lod * 9 + 9)], [0, 0, 1, 1, 1, 2, 2, 2, 3]);
+  }
+});
+
+test("RTGI retains cone coverage instead of assigning one valid child full confidence", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      result[0] = src_reduce_cone(vec4<f32>(8.0,4.0,2.0,1.0));
+      result[1] = src_reduce_cone(vec4<f32>(0.0,0.0,0.0,4.0));
+      result[2] = src_reduce_cone(vec4<f32>(0.0));
+      result[3] = result[0] + result[1];
+    }`;
+  const result = new Float32Array(16);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [2, 1, 0.5, 0.25, 0, 0, 0, 1, 0, 0, 0, 0, 2, 1, 0.5, 1.25]);
+  assert.equal(result[12] / result[15], 1.6);
+});
+
+test("RTGI canonical line sampler covers both sides of the world azimuth after hemisphere folding", () => {
+  const source = `
+    const PI = 3.14159265;
+    ${src_common.replace("u32(frame_info.frame_index)", "0u")}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+      let n = vec3<f32>(0.0,1.0,0.0);
+      let direction = src_primary_direction(id.x, n);
+      result[id.x] = select(0xffffffffu, src_dir_index(src_encode_sphere(direction),1u), dot(direction,n) >= 0.0);
+    }`;
+  const result = new Uint32Array(128);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 128, {
+    0: { 0: result },
+  });
+  assert.ok([...result].every((i) => i < 128));
+  assert.ok(
+    new Set(result).size >= 50,
+    "canonical line sampling should cover most of an equal-area hemisphere"
+  );
+});
+
+test("path tracer multi-sample parameters remain distinct through one GPU submission", () => {
+  const source = readFileSync(
+    new URL("../../engine/src/renderer/raytracing/path_tracer.js", import.meta.url),
+    "utf8"
+  );
+  const named = (name) => ({ config: { name } });
+  const PathTracer = runInNewContext(
+    source.slice(source.indexOf("const material_offsets_name")).replace("export class", "class") +
+      "\nPathTracer;",
+    {
+      Name: { from: (x) => x },
+      RayTracer: class {
+        setup() {
+          this.output_texture = "output";
+        }
+      },
+      SharedFrameInfoBuffer: { get_view_index: () => 0 },
+      SharedViewBuffer: { was_moved: () => true },
+      SharedEnvironmentData: {
+        get_skydome_data: () => named("sky"),
+        get_skybox: () => named("skybox"),
+      },
+      MaterialAllocationTable: {
+        params_buffer: named("materials"),
+        palette_buffer: named("palette"),
+      },
+      EntityManager: { get_fragment_gpu_buffer: () => ({ buffer: named("offsets") }) },
+      StaticMeshFragment: {},
+      Texture: { default_array: () => named("default") },
+      ResourceCache: { get: () => ({ fetch: () => null }) },
+      CacheTypes: { IMAGE: 0 },
+      RenderPassFlags: { GraphLocal: 1, Compute: 2 },
+      GPUBufferUsage: { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 },
+    }
+  );
+  const tracer = new PathTracer();
+  const passes = [],
+    buffers = new Map();
+  const graph = {
+    create_buffer: (config) => {
+      const id = config.name;
+      buffers.set(id, { write_raw: (values) => (buffers.get(id).values = Array.from(values)) });
+      return id;
+    },
+    register_buffer: (x) => x,
+    register_image: (x) => x,
+    add_pass: (name, flags, config, execute) => passes.push({ name, flags, config, execute }),
+    get_physical_buffer: (id) => buffers.get(id),
+  };
+  tracer.add_passes(graph, 8, 8, 2, 1, 4, true);
+  // Simulate queue.writeBuffer calls before submission; all dispatches read after the writes.
+  for (const pass of passes.filter((p) => p.name.startsWith("path_trace_params_")))
+    pass.execute(graph, {});
+  const init = passes.filter((p) => p.name.startsWith("path_trace_init_"));
+  assert.equal(new Set(init.map((p) => p.config.inputs[0])).size, 4);
+  assert.deepEqual(
+    init.map((p) => buffers.get(p.config.inputs[0]).values[6]),
+    [0, 1, 2, 3]
+  );
+  assert.ok(init.every((p) => buffers.get(p.config.inputs[0]).values[1] === 1));
+  assert.equal(
+    passes.find((p) => p.name === "path_trace_output").config.inputs[0],
+    init.at(-1).config.inputs[0]
+  );
+});
+
+test("path tracer preserves traversal barycentrics at an asymmetric triangle hit", () => {
+  const hit = readFileSync(
+    new URL("../../assets/engine/shaders/raytracing/path_trace_hit.wgsl", import.meta.url),
+    "utf8"
+  );
+  const fragment = hit.slice(
+    hit.indexOf("let u_bc = hit_result.barycentrics.x;"),
+    hit.indexOf("// Interpolate and transform normals")
+  );
+  const source = `
+    struct Hit { barycentrics:vec2<f32> };
+    struct Vertex { uv:vec2<f32> };
+    @group(0) @binding(0) var<storage,read_write> result:array<vec2<f32>>;
+    @compute @workgroup_size(1) fn cs() {
+      let hit_result=Hit(vec2<f32>(0.2,0.7));
+      let vertex0=Vertex(vec2<f32>(0.0,0.0));
+      let vertex1=Vertex(vec2<f32>(1.0,0.0));
+      let vertex2=Vertex(vec2<f32>(0.0,1.0));
+      ${fragment}
+      result[0]=uv_hit;
+    }`;
+  const result = new Float32Array(2);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.ok(Math.abs(result[0] - 0.2) < 1e-6 && Math.abs(result[1] - 0.7) < 1e-6);
+});
+
+test("RTGI spherical emitter proposals preserve projected energy and horizon support", () => {
+  const prepare = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_prepare.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    fn safe_normalize(v: vec3<f32>) -> vec3<f32> { return v / max(length(v), 1e-12); }
+    ${prepare.slice(prepare.indexOf("struct EmitterTriangle"), prepare.indexOf("// Compute the spherical excess"))}
+    ${prepare.slice(prepare.indexOf("fn rtgi_spherical_bary"), prepare.indexOf("fn rtgi_near_emitter"))}
+    ${prepare.slice(prepare.indexOf("fn rtgi_projected_solid_angle"), prepare.indexOf("// Spend a second visibility ray"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let normal = vec3<f32>(0.0, 1.0, 0.0);
+      let triangles = array<EmitterTriangle, 4>(
+        EmitterTriangle(vec3<f32>(-1.0,1.0,-1.0), vec3<f32>(1.0,1.0,-1.0), vec3<f32>(0.0,1.0,1.0), 1.2309594),
+        EmitterTriangle(vec3<f32>(-0.1,0.1,-0.1), vec3<f32>(1.0,0.1,-0.1), vec3<f32>(-0.1,0.1,1.0), 3.4342278),
+        EmitterTriangle(vec3<f32>(-1.0,-0.4,1.0), vec3<f32>(1.0,0.3,1.0), vec3<f32>(0.0,-0.2,2.0), 0.0404498),
+        EmitterTriangle(vec3<f32>(-1.0,-0.4,1.0), vec3<f32>(1.0,-1.0,1.0), vec3<f32>(0.0,-0.2,2.0), 0.3719298)
+      );
+      for (var k = 0u; k < 4u; k++) {
+        let triangle = triangles[k];
+        result[k * 3u] = rtgi_projected_solid_angle(triangle, normal);
+        var sum = 0.0;
+        var invalid = 0.0;
+        for (var x = 0u; x < 16u; x++) {
+          for (var y = 0u; y < 16u; y++) {
+            let u = (vec2<f32>(f32(x), f32(y)) + 0.5) / 16.0;
+            let bary = rtgi_spherical_bary(triangle, u);
+            let direction = safe_normalize(triangle.v0 + bary.x * (triangle.v1 - triangle.v0) + bary.y * (triangle.v2 - triangle.v0));
+            sum += max(dot(normal, direction), 0.0);
+            if any(bary < vec2<f32>(0.0)) || bary.x + bary.y > 1.00001 { invalid += 1.0; }
+          }
+        }
+        result[k * 3u + 1u] = sum * triangle.solid_angle / 256.0;
+        result[k * 3u + 2u] = invalid;
+      }
+    }
+  `;
+  const result = new Float32Array(12);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
+    0: { 0: result },
+  });
+  const expected = [1.0764848, 2.3150161, 0.000866795, 0];
+  for (let k = 0; k < 4; k++) {
+    assert.ok(Math.abs(result[k * 3] - expected[k]) < 0.00001);
+    assert.ok(Math.abs(result[k * 3 + 1] - expected[k]) < 0.012);
+    assert.equal(result[k * 3 + 2], 0);
+  }
+  assert.ok(result[6] > 0, "part of a triangle with a below-horizon centroid remains visible");
 });

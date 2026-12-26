@@ -44,7 +44,7 @@ fn cs(
             for (var k = 0u; k < SRC_PARENT_TAPS; k++) {
                 let nidx = shared_neighbor[k];
                 if nidx != INVALID_IDX {
-                    upper             += bitcast<vec4<f32>>(cascade_upper[nidx * (dirs * 4u) + d]) * shared_weight[k];
+                    upper               += bitcast<vec4<f32>>(cascade_upper[nidx * (dirs * 4u) + d]) * shared_weight[k];
                 }
             }
         }
@@ -58,10 +58,7 @@ fn cs(
             for (var s = 0u; s < 4u; s++) {
                 sum = sum + shared_chunk[cbase + s];
             }
-            var avg = vec4<f32>(0.0);
-            if sum.w > 0.0 {
-                avg = vec4<f32>(sum.rgb / sum.w, 1.0);
-            }
+            let avg = src_reduce_cone(sum);
             cascade_curr[probe_base + (base_d >> 2u) + lane] = bitcast<vec4<u32>>(avg);
         }
         workgroupBarrier();

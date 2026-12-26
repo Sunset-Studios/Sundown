@@ -237,6 +237,22 @@ fn src_interval_limit(lod: u32) -> f32 {
     return SRC_T0_RATIO * src_spacing(0u, lod);
 }
 
+// Rank a full-precision hit against the dyadic interval boundaries before
+// storing it in the half-float ray image. Each exact boundary stays in
+// its near interval; all 21 possible ranks are exactly representable.
+fn src_distance_rank(distance: f32) -> f32 {
+    if distance < 0.0 { return -1.0; }
+    let first = bitcast<u32>(src_interval_limit(0u));
+    let bits = bitcast<u32>(distance);
+    if bits <= first { return 0.0; }
+    return f32((bits - first + 0x007fffffu) >> 23u);
+}
+
+fn src_rank_terminal(rank: f32, lod: u32) -> u32 {
+    let level = f32(lod);
+    return u32(rank > level) + u32(rank > level + 2.0) + u32(rank > level + 4.0);
+}
+
 // Combine normalized interval radiance and transmittance. A missing continuation
 // cannot be treated as an opaque black observation.
 fn src_merge_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
@@ -248,6 +264,12 @@ fn src_merge_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
     let local = vec3<f32>(raw.rgb) * SRC_RADIANCE_INV_SCALE;
     let far = upper.rgb / max(upper.w, 1e-10);
     return vec4<f32>((local + f32(passes) * far) / f32(count), 1.0);
+}
+
+// Preserve both radiance numerator and observed angular coverage. Known black
+// remains valid, while a sparsely observed cone does not gain full confidence.
+fn src_reduce_cone(sum: vec4<f32>) -> vec4<f32> {
+    return sum * 0.25;
 }
 
 // Keep signed axis and plane fixed through merges and replay. Only the
@@ -321,7 +343,10 @@ fn src_r2(index: u32) -> vec2<f32> {
 const SRC_FRAME_STRIDE = 7685310u;
 
 // Algorithm 3: the same frame-wide R2 translation applies to every range.
+// Decode one canonical hemisphere of undirected lines before folding them
+// into the receiver hemisphere; antipodal duplicates no longer consume ranks.
 fn src_primary_direction(index: u32, normal: vec3<f32>) -> vec3<f32> {
-    let direction = src_decode_sphere(fract(src_r2(index + u32(frame_info.frame_index) * SRC_FRAME_STRIDE)));
+    let uv = fract(src_r2(index + u32(frame_info.frame_index) * SRC_FRAME_STRIDE));
+    let direction = src_decode_sphere(vec2<f32>(uv.x * 0.5, uv.y));
     return select(direction, -direction, dot(direction, normal) < 0.0);
 }

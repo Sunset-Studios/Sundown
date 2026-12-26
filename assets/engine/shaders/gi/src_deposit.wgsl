@@ -54,14 +54,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cosine = max(dot(direction, receiver.normal), 0.0);
     indices_and_samples[index] = surface_cache_encode(ray.rgb * (2.0 * cosine) + vec3<f32>(guided) * SRC_RADIANCE_INV_SCALE);
     let grid = vec3<i32>(floor(position / src_spacing(0u, lod.base)));
-    let terminal = src_terminal(ray.w, lod.base);
+    let terminal = src_rank_terminal(ray.w, lod.base);
     let key = src_leaf_key(lod.base, normal, position);
     let leaf = src_deposit_lod(grid, direction_bin, q_rgb, terminal, key, guided, false);
     var path = leaf | (direction_bin << 16u) | (terminal << 27u);
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
-        let next_terminal = src_terminal(ray.w, lod.base + 1u);
+        let next_terminal = src_rank_terminal(ray.w, lod.base + 1u);
         let next = src_deposit_lod(grid >> vec3<u32>(1u), direction_bin, q_rgb, next_terminal, key + 1u, guided, false);
-        if next != INVALID_IDX { path       |= 0x80000000u | (next_terminal << 29u); }
+        if next != INVALID_IDX { path         |= 0x80000000u | (next_terminal << 29u); }
     }
     if leaf != INVALID_IDX {
         oldest.observations[index] = SrcObservation(path, surface_cache_encode(ray.rgb), surface_cache_encode(vec3<f32>(guided) * SRC_RADIANCE_INV_SCALE));
