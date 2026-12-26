@@ -80,33 +80,33 @@ fn cs(
         pt_params.frame_phase,
         pt_params.sampling_tile_width
     );
-    
-    if (pixel_coords.x >= res.x || pixel_coords.y >= res.y) { return; }
-    
+
+    if pixel_coords.x >= res.x || pixel_coords.y >= res.y { return; }
+
     let pixel_index = pixel_coords.y * res.x + pixel_coords.x;
 
     var ray: Ray;
 
-    // Only process if path is alive
-    if (path_state[pixel_index].state_u32.y != 0u) {
-        // ─────────────────────────────────────────────────────────────────────
-        // Shadow Ray Trace (NEE visibility) - only if shadow ray is pending
-        // ─────────────────────────────────────────────────────────────────────
-        if (path_state[pixel_index].shadow_radiance.a > 0.0) {
-            ray.origin_and_tmin = path_state[pixel_index].shadow_origin;
-            ray.direction_and_tmax = path_state[pixel_index].shadow_direction;
-            ray.inv_direction = vec4<f32>(
-                1.0 / max(abs(ray.direction_and_tmax.x), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.x < 0.0),
-                1.0 / max(abs(ray.direction_and_tmax.y), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.y < 0.0),
-                1.0 / max(abs(ray.direction_and_tmax.z), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.z < 0.0),
-                0.0
-            );
-            
-            let has_hit = trace_ray_any(&ray);
-            path_state[pixel_index].state_u32.z = select(1u, 0u, has_hit);
-        }
+    // ─────────────────────────────────────────────────────────────────────
+    // Shadow Ray Trace (NEE visibility) - only if shadow ray is pending
+    // ─────────────────────────────────────────────────────────────────────
+    if path_state[pixel_index].shadow_radiance.a > 0.0 {
+        ray.origin_and_tmin = path_state[pixel_index].shadow_origin;
+        ray.direction_and_tmax = path_state[pixel_index].shadow_direction;
+        ray.inv_direction = vec4<f32>(
+            1.0 / max(abs(ray.direction_and_tmax.x), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.x < 0.0),
+            1.0 / max(abs(ray.direction_and_tmax.y), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.y < 0.0),
+            1.0 / max(abs(ray.direction_and_tmax.z), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.z < 0.0),
+            0.0
+        );
 
-        // ─────────────────────────────────────────────────────────────────────
+        let has_hit = trace_ray_any(&ray);
+        path_state[pixel_index].state_u32.z = select(1u, 0u, has_hit);
+        path_state[pixel_index].shadow_radiance.a = 0.0;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    if path_state[pixel_index].state_u32.y != 0u {
         // Primary/Bounce Ray Trace
         // ─────────────────────────────────────────────────────────────────────
         ray.origin_and_tmin = path_state[pixel_index].origin_tmin;
@@ -119,8 +119,8 @@ fn cs(
         );
 
         let hit_result = trace_ray_closest(&ray);
-        
-        if (hit_result.has_hit != 0u) {
+
+        if hit_result.has_hit != 0u {
             // ─────────────────────────────────────────────────────────────────
             // Process hit: compute barycentric coords and interpolate attributes
             // ─────────────────────────────────────────────────────────────────
@@ -147,49 +147,28 @@ fn cs(
             let vertex0 = decode_vertex(vertex_buffer[v0i]);
             let vertex1 = decode_vertex(vertex_buffer[v1i]);
             let vertex2 = decode_vertex(vertex_buffer[v2i]);
-            let v0 = vertex0.position.xyz;
-            let v1 = vertex1.position.xyz;
-            let v2 = vertex2.position.xyz;
 
-            // Compute barycentric coordinates
-            let e0 = v1 - v0;
-            let e1 = v2 - v0;
-            let vp = p_local - v0;
-            let d00 = dot(e0, e0);
-            let d01 = dot(e0, e1);
-            let d11 = dot(e1, e1);
-            let d20 = dot(vp, e0);
-            let d21 = dot(vp, e1);
-            let denom = max(d00 * d11 - d01 * d01, 1e-8);
-            let v_bc = (d00 * d21 - d01 * d20) / denom;
-            let u_bc = (d11 * d20 - d01 * d21) / denom;
+            let u_bc = hit_result.barycentrics.x;
+            let v_bc = hit_result.barycentrics.y;
             let w_bc = 1.0 - u_bc - v_bc;
 
             // Interpolate UVs
-            let uv_hit = vertex0.uv * w_bc + 
-                         vertex1.uv * u_bc + 
-                         vertex2.uv * v_bc;
+            let uv_hit = vertex0.uv * w_bc + vertex1.uv * u_bc + vertex2.uv * v_bc;
 
             // Interpolate and transform normals
-            let n_local = vertex0.normal.xyz * w_bc + 
-                          vertex1.normal.xyz * u_bc + 
-                          vertex2.normal.xyz * v_bc;
+            let n_local = vertex0.normal.xyz * w_bc + vertex1.normal.xyz * u_bc + vertex2.normal.xyz * v_bc;
             var world_n = safe_normalize(
                 transform_local_direction_from_instance(instance_transform, n_local)
             );
 
             // Interpolate and transform tangents
-            let t_local = vertex0.tangent.xyz * w_bc + 
-                          vertex1.tangent.xyz * u_bc + 
-                          vertex2.tangent.xyz * v_bc;
+            let t_local = vertex0.tangent.xyz * w_bc + vertex1.tangent.xyz * u_bc + vertex2.tangent.xyz * v_bc;
             var world_t = safe_normalize(
                 transform_local_direction_from_instance(instance_transform, t_local)
             );
 
             // Interpolate and transform bitangents
-            let b_local = vertex0.bitangent.xyz * w_bc + 
-                          vertex1.bitangent.xyz * u_bc + 
-                          vertex2.bitangent.xyz * v_bc;
+            let b_local = vertex0.bitangent.xyz * w_bc + vertex1.bitangent.xyz * u_bc + vertex2.bitangent.xyz * v_bc;
             var world_b = safe_normalize(
                 transform_local_direction_from_instance(instance_transform, b_local)
             );

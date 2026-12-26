@@ -184,7 +184,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
-            textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), hit_distance));
+            textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), src_distance_rank(hit_distance)));
             textureStore(guided_output, pixel, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
         }
     }

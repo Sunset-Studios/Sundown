@@ -32,6 +32,98 @@ struct EmitterChoice {
     total: f32,
 };
 
+struct EmitterTriangle {
+    v0: vec3<f32>,
+    v1: vec3<f32>,
+    v2: vec3<f32>,
+    solid_angle: f32,
+};
+
+// Compute the spherical excess from the three unit directions (Van Oosterom
+// and Strackee); only nearby, non-degenerate triangles take this path.
+fn rtgi_emitter_triangle(light: EmissiveLight, origin: vec3<f32>) -> EmitterTriangle {
+    let transform = compact_transforms[light.triangle.x];
+    let v0 = transform_local_point_from_instance(transform, vertex_position(vertex_buffer[light.triangle.y])) - origin;
+    let v1 = transform_local_point_from_instance(transform, vertex_position(vertex_buffer[light.triangle.z])) - origin;
+    let v2 = transform_local_point_from_instance(transform, vertex_position(vertex_buffer[light.triangle.w])) - origin;
+    let a = safe_normalize(v0);
+    let b = safe_normalize(v1);
+    let c = safe_normalize(v2);
+    let area = 2.0 * atan2(abs(dot(a, cross(b, c))), 1.0 + dot(a, b) + dot(b, c) + dot(c, a));
+    let ab = length(cross(a, b));
+    let ac = length(cross(a, c));
+    let sin_alpha = abs(dot(a, cross(b, c))) / max(ab * ac, 1e-12);
+    let valid = area > 0.01 && area < 6.0 && ab > 0.001 && ac > 0.001 && sin_alpha > 0.0001;
+    return EmitterTriangle(v0, v1, v2, select(0.0, area, valid));
+}
+
+// Arvo's spherical-triangle construction. Uniform subtriangle area fixes
+// the first arc, then a uniform cosine selects the second arc.
+fn rtgi_spherical_bary(tri: EmitterTriangle, uv: vec2<f32>) -> vec2<f32> {
+    let a = safe_normalize(tri.v0);
+    let b = safe_normalize(tri.v1);
+    let c = safe_normalize(tri.v2);
+    let ab = safe_normalize(cross(a, b));
+    let ac = safe_normalize(cross(a, c));
+    let ca = clamp(dot(ab, ac), -1.0, 1.0);
+    let sa = max(length(cross(ab, ac)), 1e-6);
+    let phi = uv.x * tri.solid_angle - atan2(sa, ca);
+    let cos_phi = cos(phi);
+    let sin_phi = sin(phi);
+    let u = cos_phi - ca;
+    let v = sin_phi + sa * dot(a, b);
+    let q = clamp(((v * cos_phi - u * sin_phi) * ca - v) / ((v * sin_phi + u * cos_phi) * sa), -1.0, 1.0);
+    let edge = q * a + sqrt(max(1.0 - q * q, 0.0)) * safe_normalize(c - dot(a, c) * a);
+    let z = 1.0 - uv.y * (1.0 - dot(edge, b));
+    let direction = z * b + sqrt(max(1.0 - z * z, 0.0)) * safe_normalize(edge - dot(edge, b) * b);
+    let e1 = tri.v1 - tri.v0;
+    let e2 = tri.v2 - tri.v0;
+    let s1 = cross(direction, e2);
+    let det = dot(s1, e1);
+    let bary = clamp(vec2<f32>(dot(-tri.v0, s1), dot(direction, cross(-tri.v0, e1))) / det, vec2<f32>(0.0), vec2<f32>(1.0));
+    return bary / max(1.0, bary.x + bary.y);
+}
+
+fn rtgi_near_emitter(light: EmissiveLight, origin: vec3<f32>) -> bool {
+    let delta = light.position_radius.xyz - origin;
+    return dot(delta, delta) < 16.0 * light.position_radius.w * light.position_radius.w;
+}
+
+// Integrate the cosine over the visible hemisphere portion of a spherical
+// triangle. A planar triangle crosses the horizon at at most two edge points.
+fn rtgi_projected_solid_angle(tri: EmitterTriangle, normal: vec3<f32>) -> f32 {
+    let vertices = array<vec3<f32>, 3>(tri.v0, tri.v1, tri.v2);
+    var clipped: array<vec3<f32>, 4>;
+    var count = 0u;
+    for (var i = 0u; i < 3u; i++) {
+        let a = vertices[i];
+        let b = vertices[(i + 1u) % 3u];
+        let da = dot(normal, a);
+        let db = dot(normal, b);
+        if da > 0.0 {
+            clipped[count] = safe_normalize(a);
+            count     += 1u;
+        }
+        let crosses_horizon = (da > 0.0) != (db > 0.0);
+        if crosses_horizon {
+            clipped[count] = safe_normalize(mix(a, b, da / (da - db)));
+            count     += 1u;
+        }
+    }
+    if count < 3u { return 0.0; }
+    var projected = 0.0;
+    for (var i = 0u; i < count; i++) {
+        let a = clipped[i];
+        let b = clipped[(i + 1u) % count];
+        let axis = cross(a, b);
+        let sine = length(axis);
+        if sine > 1e-7 {
+            projected     += atan2(sine, dot(a, b)) * dot(axis, normal) / sine;
+        }
+    }
+    return abs(projected) * 0.5;
+}
+
 // Spend a second visibility ray on strong emitters and receivers without stable support.
 fn rtgi_extra_sample(pixel: vec2<i32>, normal: vec3<f32>, importance: f32) -> bool {
     if importance > 0.5 {
@@ -52,7 +144,7 @@ fn rtgi_extra_sample(pixel: vec2<i32>, normal: vec3<f32>, importance: f32) -> bo
 // Evaluate both proposals against this receiver's entire candidate distribution.
 // Clip traversal to occupied bounds but retain the original 54-cell RNG indices.
 // The relative density of the primary hit must not depend on which triangle won.
-fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>) -> EmitterChoice {
+fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>, exact_geometry: bool) -> EmitterChoice {
     var choice = EmitterChoice(INVALID_IDX, 0.0, INVALID_IDX, 0.0, 0.0, 0.0, 0.0);
     let buckets = arrayLength(&ray_work) - RTGI_EMITTER_RECORDS;
     for (var layer = 0u; layer < RTGI_EMITTER_GRIDS; layer++) {
@@ -96,7 +188,7 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                             continue;
                         }
                         let delta = center - position;
-                        if dot(light.normal_area.xyz, delta) >= 0.0 || dot(normal, delta) <= 0.0 {
+                        if dot(light.normal_area.xyz, delta) >= 0.0 || dot(normal, delta) + select(0.0, light.position_radius.w, exact_geometry) <= 0.0 {
                             continue;
                         }
                         let support = rtgi_emitter_support(delta, width);
@@ -104,13 +196,25 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                         let distance_sq = max(dot(delta, delta), 1e-6);
                         let direction = delta * inverseSqrt(distance_sq);
                         let projected_area = emissive_projected_area(light, direction, distance_sq);
-                        let weight = support * luminance(light.radiance_weight.rgb) * min(projected_area, PI) * max(dot(normal, direction), 0.0);
-                        choice.total       += weight;
+                        var projected = min(projected_area, PI) * max(dot(normal, direction), 0.0);
+                        var triangle = EmitterTriangle(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+                        if exact_geometry && (rtgi_near_emitter(light, position) || dot(normal, delta) <= light.position_radius.w) {
+                            triangle = rtgi_emitter_triangle(light, position);
+                            projected = rtgi_projected_solid_angle(triangle, normal);
+                        }
+                        let weight = support * luminance(light.radiance_weight.rgb) * projected;
+                        choice.total           += weight;
                         if all(traced.a == light.triangle) {
                             let facing = -dot(primary, light.normal_area.xyz);
                             if facing > 0.0 {
                                 let distance = bitcast<f32>(traced.b.w);
-                                choice.hit_density = weight * rtgi_triangle_pdf(distance * distance, facing, light.normal_area.w);
+                                var density = rtgi_triangle_pdf(distance * distance, facing, light.normal_area.w);
+                                if exact_geometry && rtgi_near_emitter(light, position) {
+                                    if triangle.solid_angle > 0.0 {
+                                        density = 1.0 / triangle.solid_angle;
+                                    }
+                                }
+                                choice.hit_density = weight * density;
                                 choice.hit_support = support;
                             }
                         }
@@ -152,7 +256,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let normal = surface_cache_normal(receiver.a.w);
     let primary = surface_cache_normal(receiver.b.x);
     let sequence = receiver.b.w;
-    let choice = rtgi_select_emitter(origin, normal, hash(sequence ^ 0xa73349b9u), traced, primary);
+    let choice = rtgi_select_emitter(origin, normal, hash(sequence ^ 0xa73349b9u), traced, primary, !cache);
     if choice.index == INVALID_IDX {
         ray_work[output_index] = result;
         return;
@@ -177,13 +281,21 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         let uv = src_r2(hash(sequence ^ 0xd2511f53u) + i * 0x80000000u);
         let point = sqrt(uv.x) * vec2<f32>(1.0 - uv.y, uv.y);
         let center = light.position_radius.xyz - origin;
-        let radius = light.position_radius.w;
-        let strata = select(1u, 4u, dot(center, center) < 16.0 * radius * radius);
+        let near = rtgi_near_emitter(light, origin);
+        let strata = select(1u, 4u, near);
+        var triangle = EmitterTriangle(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+        if near && !cache {
+            triangle = rtgi_emitter_triangle(light, origin);
+        }
         var bary = vec2<f32>(0.0);
         var selected_delta = vec3<f32>(0.0);
         var weight = 0.0;
         for (var j = 0u; j < strata; j++) {
-            let candidate = select(point, rtgi_triangle_stratum(point, j), strata > 1u);
+            var candidate = select(point, rtgi_triangle_stratum(point, j), strata > 1u);
+            if triangle.solid_angle > 0.0 {
+                let stratum = (uv + vec2<f32>(f32(j & 1u), f32(j >> 1u))) * 0.5;
+                candidate = rtgi_spherical_bary(triangle, clamp(stratum, vec2<f32>(1e-5), vec2<f32>(0.99999)));
+            }
             let local = v0 + (v1 - v0) * candidate.x + (v2 - v0) * candidate.y;
             let delta = transform_local_point_from_instance(transform, local) - origin;
             let distance_sq = dot(delta, delta);
@@ -196,9 +308,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
             if cosine_pdf <= 0.0 || light_cosine <= 0.0 {
                 continue;
             }
-            let pdf = probability * rtgi_triangle_pdf(distance_sq, light_cosine, light.normal_area.w);
+            let pdf = probability * select(rtgi_triangle_pdf(distance_sq, light_cosine, light.normal_area.w), 1.0 / max(triangle.solid_angle, 1e-6), triangle.solid_angle > 0.0);
             let score = rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache), cosine_pdf, samples);
-            weight                       += score;
+            weight                           += score;
             if uint_to_normalized_float(hash(sequence ^ (0x7f4a7c15u + i * 4u + j))) * weight < score {
                 bary = candidate;
                 selected_delta = delta;
@@ -207,10 +319,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         if weight <= 0.0 {
             continue;
         }
-        weight       *= rtgi_emitter_support(center, rtgi_emitter_width(light.normal_area.w)) / f32(strata);
+        weight           *= rtgi_emitter_support(center, rtgi_emitter_width(light.normal_area.w)) / f32(strata);
         var ray = rtgi_ray(origin, normalize(selected_delta), length(selected_delta) * 0.9999);
         if !trace_ray_any(&ray) {
-            total                                 += weight;
+            total                                     += weight;
             if result.a.x == INVALID_IDX || uint_to_normalized_float(hash(sequence ^ 0x6284d7a1u)) * total < weight {
                 result.a = light.triangle;
                 result.b.x = pack2x16unorm(bary);
