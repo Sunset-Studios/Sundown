@@ -26,15 +26,14 @@
 
 #include "gi/surface_cache_lookup.wgsl"
 
-// Match DDGI's uniform-sky response (E) while keeping RTGI integration in E / PI.
-const RTGI_SKYLIGHT_GAIN: f32 = PI;
-
+// SRC and the cosine-sampled surface cache both integrate E / PI.
+// A constant environment must retain its radiance, as in the path tracer.
 fn rtgi_sky_radiance(direction: vec3<f32>) -> vec3<f32> {
     if scene_lighting_data.sky_type < 1.0 {
         return sample_skybox(direction, skybox_texture, scene_lighting_data);
     }
     let sun = safe_normalize(-view_buffer[u32(scene_lighting_data.view_index)].view_direction.xyz);
-    return evaluate_sky(direction, sun, scene_lighting_data);
+    return evaluate_sky(direction, sun, scene_lighting_data, false);
 }
 
 fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, light_weight: f32) -> RTGIRayWork {
@@ -161,8 +160,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     var shaded = RTGIRayWork(vec4<u32>(0u), vec4<u32>(0u));
     if traced.a.x == INVALID_IDX {
         let direction = bitcast<vec3<f32>>(traced.b.xyz);
-        let radiance = select(rtgi_sky_radiance(direction), vec3<f32>(0.0), SRC_LIGHTING_VIEW >= 6u && batch.cache_mode == 0u);
-        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance * RTGI_SKYLIGHT_GAIN)), 0u);
+        let radiance = select(rtgi_sky_radiance(direction) * SKY_DIFFUSE_INTENSITY, vec3<f32>(0.0), SRC_LIGHTING_VIEW >= 6u && batch.cache_mode == 0u);
+        shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), 0u);
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
     } else if traced.a.x != RTGI_INACTIVE {

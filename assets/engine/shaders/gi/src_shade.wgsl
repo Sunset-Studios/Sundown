@@ -19,35 +19,59 @@
 #include "gi/src_lookup.wgsl"
 
 // Atlas RGB and alpha carry the numerator and denominator of the same integral.
-fn src_sample_lod(position: vec3<f32>, oct_local: vec2<f32>, key: u32) -> vec4<f32> {
-    let u = position / src_spacing(0u, src_parent_lod(key)) - 0.5;
-    let base = vec3<i32>(floor(u));
-    let f = u - vec3<f32>(base);
+fn src_atlas_tap(grid: vec3<i32>, key: u32, oct_local: vec2<f32>) -> vec4<f32> {
+    let pid = src_lookup_local(0u, grid, key);
+    if pid == INVALID_IDX { return vec4<f32>(0.0); }
+    let tile = vec2<f32>(f32(pid % SRC_ATLAS_COLS), f32(pid / SRC_ATLAS_COLS));
+    let uv = (tile * 8.0 + oct_local) / vec2<f32>(SRC_ATLAS_WIDTH, SRC_ATLAS_HEIGHT);
+    return textureSampleLevel(irradiance_atlas, clamped_sampler, uv, 0.0);
+}
 
-    var sum = vec3<f32>(0.0);
-    var total_w = 0.0;
-    for (var k = 0u; k < 8u; k++) {
-        let offset = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
-        let delta = vec3<f32>(offset) - f;
-        let weights = vec3<f32>(1.0) - abs(delta);
-        let w = weights.x * weights.y * weights.z;
-        let corner = base + offset;
-        let pid = src_lookup_local(0u, corner, key);
-        if pid != INVALID_IDX {
-            let tile_x = f32(pid % SRC_ATLAS_COLS);
-            let tile_y = f32(pid / SRC_ATLAS_COLS);
-            let uv = vec2<f32>(tile_x * 8.0 + oct_local.x, tile_y * 8.0 + oct_local.y) / vec2<f32>(SRC_ATLAS_WIDTH, SRC_ATLAS_HEIGHT);
-            let s = textureSampleLevel(irradiance_atlas, clamped_sampler, uv, 0.0);
-            if s.w > 0.0 {
-                sum = sum + s.rgb * w;
-                total_w = total_w + w * s.w;
-            }
+// Quadratic B-spline weights for the previous, containing and next cell.
+fn src_plane_weights(f: f32) -> vec3<f32> {
+    let left = 0.5 * (1.0 - f) * (1.0 - f);
+    let right = 0.5 * f * f;
+    return vec3<f32>(left, 1.0 - left - right, right);
+}
+
+// A plane key has only two free coordinates. Spend the redundant normal-axis
+// taps on tangent support so one sparse probe cannot own the entire estimate.
+fn src_sample_lod(position: vec3<f32>, oct_local: vec2<f32>, key: u32) -> vec4<f32> {
+    let coords = src_probe_coords(position, 0u, key);
+    let plane = (key >> 4u) & 3u;
+    var sum = vec4<f32>(0.0);
+    if plane != 0u {
+        let x = plane % 3u;
+        let y = (plane + 1u) % 3u;
+        let wx = src_plane_weights(fract(coords[x]));
+        let wy = src_plane_weights(fract(coords[y]));
+        let center = vec3<i32>(floor(coords));
+        for (var k = 0u; k < 9u; k++) {
+            var offset = vec3<i32>(0);
+            offset[x] = i32(k % 3u) - 1;
+            offset[y] = i32(k / 3u) - 1;
+            sum = sum + src_atlas_tap(center + offset, key, oct_local) * (wx[k % 3u] * wy[k / 3u]);
+        }
+    } else {
+        let u = coords - 0.5;
+        let base = vec3<i32>(floor(u));
+        let f = fract(u);
+        for (var k = 0u; k < 8u; k++) {
+            let offset = vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u));
+            let weights = vec3<f32>(1.0) - abs(vec3<f32>(offset) - f);
+            sum = sum + src_atlas_tap(base + offset, key, oct_local) * (weights.x * weights.y * weights.z);
         }
     }
-    if total_w > 1e-6 {
-        return vec4<f32>(sum / total_w, total_w);
-    }
+    if sum.w > 1e-6 { return vec4<f32>(sum.rgb / sum.w, sum.w); }
     return vec4<f32>(0.0);
+}
+
+// Blend by measured cosine support, not just distance to the shell boundary.
+fn src_blend_lod(lo: vec4<f32>, hi: vec4<f32>, blend: f32) -> vec4<f32> {
+    if hi.w <= 0.0 { return lo; }
+    if lo.w <= 0.0 { return hi; }
+    let support = mix(lo.w, hi.w, blend);
+    return vec4<f32>(mix(lo.rgb, hi.rgb, blend * hi.w / support), support);
 }
 
 // Recover the actual pixel measurements when the sparse atlas has no
@@ -94,46 +118,42 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     let normal = safe_normalize(normal_data.xyz);
     let uv = coord_to_uv(pixel, size);
     let motion = textureLoad(motion_texture, pixel, 0);
-    let position = visibility_reconstruct_corrected_position(uv, depth, motion.z, u32(frame_info.view_index));
+    let raster_position = visibility_reconstruct_corrected_position(uv, depth, motion.z, u32(frame_info.view_index));
+    let position = src_probe_position(pixel, size, raster_position, normal_data.xyz);
     let oct_local = vec2<f32>(1.0) + encode_octahedral_normalized(normal) * 6.0;
-    let lod = src_select_lod(position, size.y);
+    let lod = src_select_lod(position, normal_data.xyz, size.y, false);
     let key = src_leaf_key(lod.base, normal_data.xyz, position);
-    let lo = src_sample_lod(position, oct_local, key);
-    var irr = lo.rgb;
-    var support_weight = lo.w;
-    var valid = lo.w > 0.0;
+    var estimate = src_sample_lod(position, oct_local, key);
     if lod.base < SRC_MAX_LOD && lod.blend > 0.0 {
         let hi = src_sample_lod(position, oct_local, key + 1u);
-        if hi.w > 0.0 && lo.w > 0.0 {
-            irr = mix(lo.rgb, hi.rgb, lod.blend);
-            support_weight = mix(lo.w, hi.w, lod.blend);
-        } else if hi.w > 0.0 {
-            irr = hi.rgb;
-            support_weight = hi.w;
-            valid = true;
-        }
+        estimate = src_blend_lod(estimate, hi, lod.blend);
     }
+    var irr = estimate.rgb;
+    let support_weight = estimate.w;
+    var valid = support_weight > 0.0;
     if SRC_UNIT_RADIANCE {
         return select(vec4<f32>(1.0, 0.0, 1.0, 1.0), vec4<f32>(irr * 0.5, 1.0), valid);
     }
     if valid && (SRC_LIGHTING_VIEW != 0u || support_weight >= 0.15) {
         return vec4<f32>(min(irr, vec3<f32>(65504.0)), max(0.001, support_weight));
     }
-    let receiver = src_receiver(pixel, size, normal, depth, position, depth_texture, motion_texture);
+    let receiver = src_receiver(pixel, size, normal, depth, raster_position, depth_texture, motion_texture);
     let geom_normal = receiver.normal;
     if !valid {
-        let local = src_recover_receiver(pixel, size, position, normal, geom_normal, src_spacing(0u, lod.base));
+        let local = src_recover_receiver(pixel, size, raster_position, normal, geom_normal, src_spacing(0u, lod.base));
         irr = local.rgb;
         valid = local.w > 0.0;
     }
-    if SRC_LIGHTING_VIEW == 0u && !receiver.planar {
-        let cached = surface_cache_lookup(position, surface_cache_pack_normal(geom_normal), params.max_ray_length, params.frame + 1u);
+    if SRC_LIGHTING_VIEW == 0u && (!receiver.planar || support_weight < 0.0625) {
+        let cached = surface_cache_lookup(raster_position, surface_cache_pack_normal(geom_normal), params.max_ray_length, params.frame + 1u);
         let reliability = smoothstep(0.5, 1.0, abs(cached.w));
         if reliability > 0.0 {
             let peak = max(irr.r, max(irr.g, irr.b));
             let cached_peak = max(cached.r, max(cached.g, cached.b));
+            let sparse = 1.0 - smoothstep(0.0, 0.0625, support_weight);
             let agreement = 1.0 - smoothstep(1.5, 3.0, cached_peak / (peak + 0.02));
-            let blend = select(1.0, agreement * reliability * (1.0 - smoothstep(0.0, 0.15, support_weight)), valid);
+            let compatible = select(agreement * (1.0 - smoothstep(0.0, 0.15, support_weight)), 0.0, receiver.planar);
+            let blend = select(1.0, max(sparse, compatible) * reliability, valid);
             irr = mix(irr, cached.rgb, blend);
             valid = true;
         }

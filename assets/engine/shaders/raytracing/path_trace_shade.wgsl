@@ -48,6 +48,7 @@ struct PathState {
     direction_tmax: vec4<f32>,
     normal_section_index: vec4<f32>,
     state_u32: vec4<u32>,
+    // In flight, xyz holds extra diffuse sky gain until a hit replaces it with tangent data.
     hit_attr0: vec4<f32>,
     hit_attr1: vec4<f32>,
     shadow_origin: vec4<f32>,
@@ -106,7 +107,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // ─────────────────────────────────────────────────────────────────────────
     if path_state[pixel_index].state_u32.z == 1u {
         let shadow_contrib = safe_clamp_vec3_max(path_state[pixel_index].shadow_radiance.rgb, MAX_NEE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance                   += vec4<f32>(shadow_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance                           += vec4<f32>(shadow_contrib, 0.0);
         path_state[pixel_index].shadow_radiance = vec4<f32>(0.0);
         path_state[pixel_index].state_u32.z = 0u;
     }
@@ -122,16 +123,18 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ray_dir = normalize(path_state[pixel_index].direction_tmax.xyz);
         
         // Evaluate environment radiance
-        let sky_radiance = evaluate_environment(
+        let sky_radiance = sample_environment(
             ray_dir, 
             sun_dir, 
             scene_lighting_data,
             skybox_texture,
+            current_bounce == 0u,
         );
         
         // Add sky contribution weighted by path throughput
-        let sky_contrib = safe_clamp_vec3_max(sky_radiance * path_state[pixel_index].path_weight.xyz, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance                   += vec4<f32>(sky_contrib, 0.0);
+        let gain = 1.0 + path_state[pixel_index].hit_attr0.xyz;
+        let sky_contrib = safe_clamp_vec3_max(sky_radiance * path_state[pixel_index].path_weight.xyz * gain, MAX_RADIANCE_LUMINANCE);
+        path_state[pixel_index].accumulated_radiance                           += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -252,7 +255,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 emissive_contribution = demodulate(emissive_contribution, primary_albedo);
             }
 
-            path_state[pixel_index].accumulated_radiance                   += vec4<f32>(
+            path_state[pixel_index].accumulated_radiance                           += vec4<f32>(
                 safe_clamp_vec3(emissive_contribution),
                 0.0
             );
@@ -315,12 +318,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let proposal = sample_surface(surface, n, v_dir, vec3<f32>(r1, r2, r3));
         let next_dir = proposal.xyz;
-        let response = evaluate_surface(surface, n, v_dir, next_dir);
+        let lobes = evaluate_lobes(surface, n, v_dir, next_dir);
+        let response = lobes.diffuse + lobes.specular;
         let brdf_value = select(vec3<f32>(0.0), response, proposal.w > 0.0);
         let safe_pdf = max(proposal.w, 1e-12);
 
         // Monte Carlo estimator: (BRDF * cos(theta)) / PDF
-        // Note: evaluate_surface already includes the cosine term
+        // Note: evaluate_lobes already includes the cosine term
         // At bounce 0: demodulate BRDF by primary_albedo so path_weight doesn't include it
         // This ensures all subsequent bounce contributions are also demodulated
         var throughput_brdf = brdf_value;
@@ -330,19 +334,12 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let throughput_update = throughput_brdf / safe_pdf;
         let new_path_weight = path_state[pixel_index].path_weight.xyz * throughput_update;
 
-        let reached_max_bounces = (path_state[pixel_index].state_u32.x + 1u) > pt_params.max_bounces;
-
-        if reached_max_bounces {
-            // Path terminates
-            path_state[pixel_index].state_u32.y = 0u;
-        } else {
-            // Spawn next ray
-            path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * sign(dot(n, next_dir)) * 0.001, 0.0001);
-            path_state[pixel_index].direction_tmax = vec4<f32>(next_dir, 1e30);
-            path_state[pixel_index].state_u32.x = path_state[pixel_index].state_u32.x + 1u;
-            path_state[pixel_index].state_u32.w = 0xffffffffu; // Mark as needing intersection test
-        }
-
+        path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * sign(dot(n, next_dir)) * 0.001, 0.0001);
+        path_state[pixel_index].direction_tmax = vec4<f32>(next_dir, 1e30);
+        path_state[pixel_index].state_u32.x = current_bounce + 1u;
+        path_state[pixel_index].state_u32.y = u32(any(new_path_weight > vec3<f32>(0.0)));
+        path_state[pixel_index].state_u32.w = 0xffffffffu;
+        path_state[pixel_index].hit_attr0 = vec4<f32>(diffuse_sky_gain(lobes.diffuse, response), 0.0);
         path_state[pixel_index].path_weight = vec4<f32>(new_path_weight, 0.0);
         path_state[pixel_index].rng_sample_count.x = f32(rng);
     }

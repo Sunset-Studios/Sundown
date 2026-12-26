@@ -1,5 +1,5 @@
 #include "common.wgsl"
-#include "visibility/visibility_position_correction.wgsl"
+#include "gi/src_receiver.wgsl"
 #include "gi/src_common.wgsl"
 
 @group(1) @binding(0) var depth_texture: texture_2d<f32>;
@@ -64,19 +64,21 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let position = visibility_reconstruct_corrected_position(
+    let raster_position = visibility_reconstruct_corrected_position(
         coord_to_uv(pixel, size),
         depth,
         textureLoad(motion_texture, pixel, 0).z,
         u32(frame_info.view_index)
     );
-    let lod = src_select_lod(position, size.y);
-    let grid = vec3<i32>(floor(position / src_spacing(0u, lod.base)));
+    let position = src_probe_position(pixel, size, raster_position, normal_data.xyz);
+    let lod = src_select_lod(position, normal_data.xyz, size.y, true);
     let key = src_leaf_key(lod.base, normal_data.xyz, position);
+    let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let slot = src_insert_c0(grid, key);
     ray_indices[gid.y * size.x + gid.x] = slot;
     if slot != INVALID_IDX { atomicAdd(&ranges.cursor[slot], 1u); }
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
-        src_insert_c0(grid >> vec3<u32>(1u), key + 1u);
+        let next = src_insert_c0(grid >> vec3<u32>(1u), key + 1u);
+        if next != INVALID_IDX { atomicAdd(&ranges.cursor[next], 1u); }
     }
 }

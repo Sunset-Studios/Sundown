@@ -64,6 +64,7 @@ struct PathState {
 // MAIN COMPUTE SHADER
 // =============================================================================
 
+// The final shadow pass also checks sky visibility for the last BSDF sample.
 @compute @workgroup_size(128, 1, 1)
 fn cs(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -117,6 +118,11 @@ fn cs(
             1.0 / max(abs(ray.direction_and_tmax.z), 1e-8) * select(1.0, -1.0, ray.direction_and_tmax.z < 0.0),
             0.0
         );
+
+        if path_state[pixel_index].state_u32.x > pt_params.max_bounces {
+            path_state[pixel_index].state_u32.y = u32(!trace_ray_any(&ray));
+            return;
+        }
 
         let hit_result = trace_ray_closest(&ray);
 

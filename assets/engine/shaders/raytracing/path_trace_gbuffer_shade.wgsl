@@ -45,6 +45,7 @@ struct PathState {
     direction_tmax: vec4<f32>,
     normal_section_index: vec4<f32>,
     state_u32: vec4<u32>,
+    // In flight, xyz holds extra diffuse sky gain until a hit replaces it with tangent data.
     hit_attr0: vec4<f32>,
     hit_attr1: vec4<f32>,
     shadow_origin: vec4<f32>,
@@ -95,16 +96,17 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ray_dir = normalize(path_state[pixel_index].direction_tmax.xyz);
         
         // Evaluate environment radiance
-        let sky_radiance = evaluate_environment(
+        let sky_radiance = sample_environment(
             ray_dir, 
             sun_dir, 
             scene_lighting_data,
             skybox_texture,
+            true,
         );
         
         // Sky directly visible - no demodulation needed since primary_albedo is (1,1,1) for sky hits
         let sky_contrib = safe_clamp_vec3_max(sky_radiance, MAX_RADIANCE_LUMINANCE);
-        path_state[pixel_index].accumulated_radiance           += vec4<f32>(sky_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance               += vec4<f32>(sky_contrib, 0.0);
         
         // Mark path as complete
         path_state[pixel_index].state_u32.y = 0u;
@@ -136,7 +138,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Demodulate: divide by primary albedo since output will multiply it back
         let demod_emissive = demodulate(emissive_radiance, primary_albedo);
         let emissive_contrib = safe_clamp_vec3(demod_emissive * path_state[pixel_index].path_weight.xyz);
-        path_state[pixel_index].accumulated_radiance           += vec4<f32>(emissive_contrib, 0.0);
+        path_state[pixel_index].accumulated_radiance               += vec4<f32>(emissive_contrib, 0.0);
     }
     
     // ─────────────────────────────────────────────────────────────────────────
@@ -189,18 +191,20 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let proposal = sample_surface(surface, n, v_dir, vec3<f32>(r1, r2, r3));
     let next_dir = proposal.xyz;
-    let response = evaluate_surface(surface, n, v_dir, next_dir);
+    let lobes = evaluate_lobes(surface, n, v_dir, next_dir);
+    let response = lobes.diffuse + lobes.specular;
     let brdf_value = select(vec3<f32>(0.0), response, proposal.w > 0.0);
     let safe_pdf = max(proposal.w, 1e-12);
 
     // Monte Carlo estimator: (BRDF * cos(theta)) / PDF
-    // Note: evaluate_surface already includes the cosine term
+    // Note: evaluate_lobes already includes the cosine term
     // Demodulate: divide BRDF by primary albedo so path_weight doesn't include it
     // This ensures all subsequent bounce contributions are also demodulated
     let demod_brdf = demodulate(brdf_value, primary_albedo);
     let throughput_update = demod_brdf / safe_pdf;
     let new_path_weight = path_state[pixel_index].path_weight.xyz * throughput_update;
 
+    path_state[pixel_index].hit_attr0 = vec4<f32>(diffuse_sky_gain(lobes.diffuse, response), 0.0);
     path_state[pixel_index].path_weight = vec4<f32>(new_path_weight, 0.0);
     path_state[pixel_index].origin_tmin = vec4<f32>(hit_pos + n * sign(dot(n, next_dir)) * 0.001, 0.0001);
     path_state[pixel_index].direction_tmax = vec4<f32>(next_dir, 1e30);

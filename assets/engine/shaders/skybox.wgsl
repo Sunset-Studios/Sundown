@@ -92,7 +92,7 @@ struct FragmentOutput {
         let camera_pos = view_buffer[u32(frame_info.view_index)].view_position.xyz;
         let view_dir = normalize(v_out.world_position.xyz - camera_pos);
         // Evaluate sky
-        output.color = vec4<f32>(evaluate_sky(view_dir, v_out.sun_dir, scene_lighting_data), 1.0);
+        output.color = vec4<f32>(evaluate_sky(view_dir, v_out.sun_dir, scene_lighting_data, true), 1.0);
     }
 
     return output;

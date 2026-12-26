@@ -128,19 +128,10 @@ export class RTGI {
 
     this.ranges_config = {
       name: "rtgi_src_ray_ranges",
-      size: HASH_WORDS / 2 + (262144 + 65536 + 16384) + PROBE_WORDS / 4 + 1 + 3,
+      size: HASH_WORDS / 2 + PROBE_WORDS / 4 + 3,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     };
     this.indices_config = { name: "rtgi_src_ray_indices", size: 0, usage: GPUBufferUsage.STORAGE };
-    this.offset_pass = {
-      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_ray_offsets.wgsl" } } },
-      inputs: Array(2),
-      outputs: Array(1),
-      execute: (graph, frame_data) =>
-        graph
-          .get_physical_pass(frame_data.current_pass)
-          .dispatch_indirect(graph.get_physical_buffer(this.counters[3]), THREAD_DISPATCH_OFFSET),
-    };
     this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(8), outputs: Array(5) };
     this.replay_passes = this.interval_configs.map((config) => ({
       name: `${config.name}_replay`,
@@ -371,10 +362,6 @@ export class RTGI {
       pass.inputs[5] = pass.outputs[3] = frame.ray_ranges;
       graph.add_pass(pass.name, RenderPassFlags.Compute, pass, pass.execute);
     }
-    const offsets = this.offset_pass;
-    offsets.inputs[0] = this.counters[3];
-    offsets.inputs[1] = offsets.outputs[0] = frame.ray_ranges;
-    graph.add_pass("rtgi_src_ray_offsets", RenderPassFlags.Compute, offsets, offsets.execute);
   }
 
   add_deposit_merge_and_shade(graph, frame) {
