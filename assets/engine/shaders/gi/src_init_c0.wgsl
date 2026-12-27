@@ -42,13 +42,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let slot = src_insert_c0(grid, key);
     ray_indices[gid.y * size.x + gid.x] = slot;
-    if slot != INVALID_IDX { atomicAdd(&ranges.cursor[slot], 1u); }
-    if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
-        let next = src_insert_c0(grid >> vec3<u32>(1u), key + 1u);
-        if next != INVALID_IDX { atomicAdd(&ranges.cursor[next], 1u); }
-    } else if slot != INVALID_IDX && SRC_FORCE_LOD < 0 && lod.base < SRC_MAX_LOD {
-        // Record just the additional observations, not rays already
-        // collected by the original guarded shell pass.
-        atomicAdd(&extra_counts[slot], 1u);
+    if slot != INVALID_IDX {
+        atomicAdd(&ranges.cursor[slot], 1u);
+        if SRC_FORCE_LOD < 0 && lod.base < SRC_MAX_LOD {
+            atomicAdd(&extra_counts[slot], 1u);
+            if lod.blend > 0.0 {
+                atomicAdd(&extra_counts[SRC_HASH_SIZE_0 + slot], 1u);
+            }
+        }
     }
 }

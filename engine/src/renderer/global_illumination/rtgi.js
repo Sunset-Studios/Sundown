@@ -134,7 +134,7 @@ export class RTGI {
     this.indices_config = { name: "rtgi_src_ray_indices", size: 0, usage: GPUBufferUsage.STORAGE };
     this.extra_c0_counts_config = {
       name: "rtgi_src_extra_c0_counts",
-      size: 262144,
+      size: 2 * 262144,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     };
     this.baseline_c0_counter_config = {
@@ -147,6 +147,13 @@ export class RTGI {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_expand_c0.wgsl" } } },
       inputs: Array(6),
       outputs: Array(4),
+    };
+    this.expand_small_c0_pass = {
+      shader_setup: {
+        pipeline_shaders: { compute: { path: "gi/src_expand_c0.wgsl", entry_point: "cs_small" } },
+      },
+      inputs: this.expand_c0_pass.inputs,
+      outputs: this.expand_c0_pass.outputs,
     };
     this.copy_baseline_c0_counter = (graph, _frame_data, encoder) => {
       encoder.copyBufferToBuffer(
@@ -400,9 +407,9 @@ export class RTGI {
       this.dispatch_screen
     );
 
-    // Optional shell support is allocated after the original fine/guarded
-    // allocation. Indirect dispatch and the budget decision use the frozen
-    // counter, never the counter that the expansion shader is incrementing.
+    // Guarded and optional next-shell support is allocated after primary
+    // probes. Indirect dispatch and the budget decision use the frozen
+    // primary counter, never the counter that expansion is incrementing.
     graph.add_pass(
       "rtgi_src_snapshot_baseline_c0",
       RenderPassFlags.GraphLocal,
@@ -420,6 +427,13 @@ export class RTGI {
       "rtgi_src_expand_c0",
       RenderPassFlags.Compute,
       this.expand_c0_pass,
+      this.dispatch_expand_c0
+    );
+
+    graph.add_pass(
+      "rtgi_src_expand_c0_small",
+      RenderPassFlags.Compute,
+      this.expand_small_c0_pass,
       this.dispatch_expand_c0
     );
 

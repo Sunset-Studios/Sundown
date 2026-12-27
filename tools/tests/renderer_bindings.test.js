@@ -684,6 +684,35 @@ test("RTGI broad shell population is bounded by frozen baseline C0 capacity", ()
   assert.deepEqual([...result], [1, 1, 0, 0, 0]);
 });
 
+test("RTGI allocates primary probes before either kind of secondary shell support", () => {
+  const read = (name) =>
+    readFileSync(new URL(`../../assets/engine/shaders/gi/${name}.wgsl`, import.meta.url), "utf8");
+  const init = read("src_init_c0");
+  const expand = read("src_expand_c0");
+  assert.equal((init.match(/src_insert_c0\(/g) || []).length, 1);
+  assert.match(init, /extra_counts\[slot\], 1u/);
+  assert.match(init, /extra_counts\[SRC_HASH_SIZE_0 \+ slot\], 1u/);
+  assert.match(expand, /src_overlap_observations\(count, extra_counts\[slot\], extra_counts\[SRC_HASH_SIZE_0 \+ slot\], low_support\)/);
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_overlap() {
+      result[0] = src_overlap_observations(32768u, 43u, 7u, false);
+      result[1] = src_overlap_observations(32768u, 43u, 7u, true);
+      result[2] = src_overlap_observations(32769u, 43u, 7u, false);
+      result[3] = src_overlap_observations(32769u, 43u, 7u, true);
+      result[4] = src_overlap_observations(50100u, 43u, 3u, false);
+      result[5] = src_overlap_observations(50100u, 43u, 3u, true);
+      result[6] = src_overlap_observations(65536u, 1024u, 4u, false);
+      result[7] = src_overlap_observations(65536u, 1024u, 4u, true);
+    }`;
+  const result = new Uint32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_overlap", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result], [43, 0, 7, 0, 0, 3, 4, 0]);
+});
+
 test("RTGI leaf lattice is independent of issue order and tracks integer camera pans", () => {
   const prepare = readFileSync(
     new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url),
@@ -1456,6 +1485,36 @@ test("RTGI preserves constant radiance and ignores zero-count directions even wi
   assert.deepEqual([...result.slice(28)], [0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 100, 1]);
 });
 
+test("RTGI upper cascades propagate measured opaque mass even with missing continuation", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check_partial(){
+      let empty = vec4<f32>(0.0);
+      let black = src_merge_interval(vec4<u32>(0u, 0u, 0u, 4u | (2u << 16u)), empty);
+      let emissive = src_merge_interval(vec4<u32>(2048u, 0u, 0u, 4u | (2u << 16u)), empty);
+      let unresolved = src_merge_interval(vec4<u32>(0u, 0u, 0u, 4u | (4u << 16u)), empty);
+      result[0] = black;
+      result[1] = emissive;
+      result[2] = unresolved;
+      let parent = src_reduce_cone(black + emissive + unresolved + empty);
+      result[3] = parent;
+      result[4] = src_merge_interval(vec4<u32>(0u, 0u, 0u, 65537u), parent);
+    }`;
+  const result = new Float32Array(20);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_partial", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual(
+    [...result],
+    [0, 0, 0, 0.5, 0.5, 0, 0, 0.5, 0, 0, 0, 0, 0.125, 0, 0, 0.25, 0.5, 0, 0, 1]
+  );
+  const merge = readFileSync("assets/engine/shaders/gi/src_merge.wgsl", "utf8");
+  const mergeC0 = readFileSync("assets/engine/shaders/gi/src_merge_c0.wgsl", "utf8");
+  assert.match(merge, /src_merge_interval\(raw, upper\)/);
+  assert.match(mergeC0, /src_merge_interval\(raw, upper\)/);
+});
+
 test("RTGI same-plane coarse reconstruction fills only unresolved cone mass", () => {
   const source = `
     ${src_common}
@@ -1463,19 +1522,19 @@ test("RTGI same-plane coarse reconstruction fills only unresolved cone mass", ()
     @compute @workgroup_size(1) fn check_coarse() {
       let empty = vec4<f32>(0.0);
       let parent = vec4<f32>(2.0, 1.0, 0.5, 1.0);
-      let black = src_merge_c0_interval(vec4<u32>(0u, 0u, 0u, 1u), empty);
+      let black = src_merge_interval(vec4<u32>(0u, 0u, 0u, 1u), empty);
       result[0] = src_reconstruct_c0(black, parent);
-      let partial = src_merge_c0_interval(vec4<u32>(1024u, 2048u, 4096u, 4u | (2u << 16u)), empty);
+      let partial = src_merge_interval(vec4<u32>(1024u, 2048u, 4096u, 4u | (2u << 16u)), empty);
       result[1] = partial;
       result[2] = src_reconstruct_c0(partial, vec4<f32>(0.2, 0.4, 0.8, 0.4));
       result[3] = src_reconstruct_c0(partial, empty);
       result[4] = src_reconstruct_c0(empty, empty);
       result[5] = src_reconstruct_c0(empty, vec4<f32>(0.0, 0.0, 0.0, 1.0));
       result[6] = src_reconstruct_c0(vec4<f32>(1.0, 2.0, 3.0, 1.0), parent);
-      result[7] = src_merge_c0_interval(vec4<u32>(0u, 0u, 0u, 4u | (4u << 16u)), empty);
-      let blocked = src_merge_c0_interval(vec4<u32>(0u, 0u, 0u, 0x00010004u), empty);
+      result[7] = src_merge_interval(vec4<u32>(0u, 0u, 0u, 4u | (4u << 16u)), empty);
+      let blocked = src_merge_interval(vec4<u32>(0u, 0u, 0u, 0x00010004u), empty);
       result[8] = src_reconstruct_c0(blocked, vec4<f32>(1.0));
-      let emissive = src_merge_c0_interval(vec4<u32>(3072u, 3072u, 3072u, 0x00010004u), empty);
+      let emissive = src_merge_interval(vec4<u32>(3072u, 3072u, 3072u, 0x00010004u), empty);
       result[9] = src_reconstruct_c0(emissive, vec4<f32>(0.0,0.0,0.0,1.0));
     }`;
   const result = new Float32Array(40);
