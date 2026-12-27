@@ -85,8 +85,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if level == 0u {
         atomicStore(&ranges.cursor[slot], src_lattice_origin(p));
-        let generic = ((p.lod >> 4u) & 3u) == 0u;
-        if generic {
+        let use_ticket = ((p.lod >> 4u) & 3u) == 0u || src_parent_lod(p.lod) >= SRC_DISTANT_TICKET_LOD;
+        if use_ticket {
             atomicStore(&tickets[slot], src_probe_key_hash(p.grid, p.lod).x);
         }
     }
