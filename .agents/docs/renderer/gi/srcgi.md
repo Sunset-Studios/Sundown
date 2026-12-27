@@ -4,16 +4,9 @@ This document explains how **Radiance Cascades (RC)** and **Split Radiance Casca
 
 ---
 
-## 1. Owned Files
+## 1. RTGI implementation index
 
-| Layer | Files |
-| --- | --- |
-| JS Orchestration | `engine/src/renderer/global_illumination/rtgi.js`, `engine/src/renderer/global_illumination/radiance_caches/surface_cache.js` |
-| SRC Shaders | `assets/engine/shaders/gi/src_common.wgsl`, `src_receiver.wgsl`, `src_init_c0.wgsl`, `src_clear_active.wgsl`, `src_insert_c0.wgsl`, `src_expand_c0.wgsl`, `src_init_parent.wgsl`, `src_lookup.wgsl`, `src_debug.wgsl`, `src_deposit.wgsl`, `src_interval.wgsl`, `src_replay.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_resolve_c0_atlas.wgsl`, `src_shade.wgsl`, `src_resolve.wgsl` |
-| Wavefront Trace / Shade | `assets/engine/shaders/gi/rtgi_trace.wgsl`, `assets/engine/shaders/gi/rtgi_shade.wgsl` |
-| Surface Cache Shaders | `assets/engine/shaders/gi/surface_cache_common.wgsl`, `surface_cache_prepare.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_publish.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_debug.wgsl` |
-| Deferred Integration | `engine/src/renderer/strategies/deferred_shading.js`, `engine/src/renderer/pipelines/deferred_lighting_pipeline.js`, `assets/engine/shaders/deferred_lighting.wgsl`, `assets/engine/shaders/lighting_common.wgsl` |
-| Layout & Logic Tests | `tools/tests/renderer_bindings.test.js` |
+Use the [RTGI overview](rtgi.md) to locate the JS owner, shader and stage for a task. This guide covers the underlying algorithms and contracts. Jump to [dataflow](#4-visual-dataflow), [invariants](#5-non-negotiable-invariants) or [verification](#6-agent-verification-checklist).
 
 ---
 
@@ -253,25 +246,25 @@ G-Buffer (Depth, Normal, Motion)
    ├─► [0] rtgi_src_clear
    │         Clears hashmaps and ray-range state; resets indirect counters & stage params
    │
-   ├─► [1] src_init_c0 ─► src_init_parent (0→1→2)
+   ├─► [1] src_init_c0 ─► src_expand_c0 ─► src_init_parent (0→1→2)
    │         Allocates sparse 4-level LOD probe hashmaps + indirect dispatch counters
    │
-    ├─► [2] Bin emitters, then pixel batches (262k pairs/batch, full-rate, cache_mode=0):
+   ├─► [2] Bin emitters, then pixel batches (262k pairs/batch, full-rate, cache_mode=0):
    │         rtgi_pixels_*_prepare (world-seeded R2 direction + sort) ─► rtgi_trace (BVH + shadow)
    │         rtgi_pixels_*_emissive_prepare (candidate MIS + visibility)
-   │           └─► rtgi_shade (direct + surface_cache_lookup ─► temp frame.output = (rgb, hit_dist))
+   │           └─► rtgi_shade (direct + surface_cache_lookup ─► temp frame.output = (rgb, distance_rank))
    │                 └─► surface_cache_feedback (allocates/refreshes hit cells in 262k cache)
    │
    ├─► [3] Surface Cache Slice Update (1/4 of 262k cells/frame, multi-bounce, cache_mode=1):
-    │         surface_cache_prepare ─► rtgi_trace ─► emissive_prepare ─► rtgi_shade ─► surface_cache_feedback ─► surface_cache_publish
+   │         surface_cache_prepare ─► rtgi_trace ─► emissive_prepare ─► rtgi_shade ─► surface_cache_feedback ─► surface_cache_publish
    │
-   ├─► [4] src_clear_active_0..3 ─► src_interval_replay ─► src_deposit
-   │         Reads temp frame.output, splits each ray across C0..C3 by hit_dist (capped atomics)
+   ├─► [4] src_clear_active_0..3 ─► src_replay (interval only, up to 3 ages) ─► src_deposit
+   │         Reads temp frame.output, splits each ray across C0..C3 by distance rank (capped atomics)
    │
    ├─► [5] src_merge (C3 → C2 → C1, indirect 1 wg/probe)
    │         Weighted upper merge (J + beta * I_upper) + in-place 4:1 Morton angular collapse
    │
-   ├─► [6] src_merge_c0 (indirect 1 wg/probe)
+   ├─► [6] src_merge_c0 ─► src_resolve_c0_atlas (indirect 1 wg/probe)
    │         Merges C0 + C1, convolves 32 dirs → 6×6 oct + 8×8 padded tile
    │
    └─► [7] src_shade
@@ -290,7 +283,7 @@ G-Buffer (Depth, Normal, Motion)
 5. **No per-frame JS allocations:** Reuse persistent pass descriptors, typed arrays, and `SurfaceCacheTraceBatch` instances inside `RTGI` and `SurfaceRadianceCache`.
 
 ### 5.2 Resource Aliasing & Pass Contracts
-1. **`frame.output` (`rtgi_src_raw`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, hit_distance)`, read by `rtgi_src_deposit`, then only in screen mode overwritten by `rtgi_src_shade` with `(irradiance.rgb, support)` for `rtgi_src_resolve`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
+1. **`frame.output` (`rtgi_src_raw`) lifecycle:** Written by `rtgi_pixels_*_shade` as `(radiance.rgb, distance_rank)`, read by `rtgi_src_deposit`, then only in screen mode overwritten by `rtgi_src_shade` with `(irradiance.rgb, support)` for `rtgi_src_resolve`. `surface_cache_update_shade` (`cache_mode == 1`) **must never** write to `diffuse_output`.
 2. **No atlas clear required:** `irradiance_atlas` is not cleared because `hashmaps` is cleared every frame and `src_resolve_c0_atlas` writes all 64 texels of every allocated $C_0$ probe. Never index `irradiance_atlas` without a valid lookup in the current frame's `hashmaps`.
 3. **Upper binding on C3:** C3 reduces in place. Bind C0 as the unused read-only upper resource so the writable C3 binding never aliases it. Read reduced probes with their original per-probe strides.
 4. **Hashmap overflow safety:** When `probe_count >= max_probes`, `hashmaps[slot].probe_index` must stay `0u` and indirect dispatch counters must not advance. All consumers clamp `min(counter.probe_count, src_max_probes(level))` and require `entry.probe_index != 0u`.
@@ -310,7 +303,7 @@ G-Buffer (Depth, Normal, Motion)
 
 ## 6. Agent Verification Checklist
 
-After modifying any file listed in Section 1:
+After changing the [RTGI implementation](rtgi.md):
 1. Run `npm run format:wgsl -- <changed-gi-wgsl-files>` on modified GI WGSL files.
 2. Run `node tools/shader_preprocessor.js` to verify all shader variants preprocess and reflect cleanly.
 3. Run `node --test tools/tests/renderer_bindings.test.js` (and `npm run test:smoke`) to verify struct layouts, bindings, and slice/lease logic.

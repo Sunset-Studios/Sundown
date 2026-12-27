@@ -13,7 +13,7 @@ Creating or editing this skill does not itself start a repair run.
 
 - Follow [AGENTS.md](../../../AGENTS.md), including resource/performance rules and
   ownership of existing working-tree changes.
-- Read the [smoke harness guide](../../docs/smoke.md) for commands, report schemas,
+- Read the [smoke harness guide](../../docs/tools/smoke.md) for commands, report schemas,
   readiness semantics, source locations, and the engine/tooling boundary.
 
 Run shell commands from the repository root. Paths below are repository-relative.
