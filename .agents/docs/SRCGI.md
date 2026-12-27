@@ -9,7 +9,7 @@ This document explains how **Radiance Cascades (RC)** and **Split Radiance Casca
 | Layer | Files |
 | --- | --- |
 | JS Orchestration | `engine/src/renderer/global_illumination/rtgi.js`, `engine/src/renderer/global_illumination/radiance_caches/surface_cache.js` |
-| SRC Shaders | `assets/engine/shaders/gi/src_common.wgsl`, `src_receiver.wgsl`, `src_init_c0.wgsl`, `src_insert_c0.wgsl`, `src_expand_c0.wgsl`, `src_init_parent.wgsl`, `src_lookup.wgsl`, `src_debug.wgsl`, `src_deposit.wgsl`, `src_interval.wgsl`, `src_replay.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_resolve_c0_atlas.wgsl`, `src_shade.wgsl`, `src_resolve.wgsl` |
+| SRC Shaders | `assets/engine/shaders/gi/src_common.wgsl`, `src_receiver.wgsl`, `src_init_c0.wgsl`, `src_clear_active.wgsl`, `src_insert_c0.wgsl`, `src_expand_c0.wgsl`, `src_init_parent.wgsl`, `src_lookup.wgsl`, `src_debug.wgsl`, `src_deposit.wgsl`, `src_interval.wgsl`, `src_replay.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_resolve_c0_atlas.wgsl`, `src_shade.wgsl`, `src_resolve.wgsl` |
 | Wavefront Trace / Shade | `assets/engine/shaders/gi/rtgi_trace.wgsl`, `assets/engine/shaders/gi/rtgi_shade.wgsl` |
 | Surface Cache Shaders | `assets/engine/shaders/gi/surface_cache_common.wgsl`, `surface_cache_prepare.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_publish.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_debug.wgsl` |
 | Deferred Integration | `engine/src/renderer/strategies/deferred_shading.js`, `engine/src/renderer/pipelines/deferred_lighting_pipeline.js`, `assets/engine/shaders/deferred_lighting.wgsl`, `assets/engine/shaders/lighting_common.wgsl` |
@@ -73,7 +73,7 @@ In `deferred_shading.js`, `this.gi.add_passes(...)` calls `RTGI.add_passes(...)`
 - `rtgi_src_cascade_0..3`: 33/32/32/64 MiB including one guided slot per C0. In-place C3 reduction saves the previous 8 MiB far buffer. Relative to 16 directions this costs 72 MiB more, plus ~1.68 MiB for `rtgi_src_ray_ranges` (cleared each frame) and one `u32` per pixel in `rtgi_src_ray_indices`.
 - `rtgi_src_irradiance_atlas`: `2048 × 2048` `rgba16float` texture holding $256 \times 256 = 65,536$ probe tiles of $8 \times 8$ texels (exact 1:1 match with `SRC_MAX_PROBES_0`).
 
-`rtgi_src_clear` zeroes `hashmaps` and `cascades[0..3]`, and resets `counters[0..3]` to `[0,0,0,0, 0,1,1,0, 0,1,1,0]` (safe zero-workgroup indirect dispatches when empty) and `stages[0..3]`. Every referenced probe is overwritten during allocation, so its payload needs no clear.
+`rtgi_src_clear` zeroes `hashmaps` and ray-range state, and resets `counters[0..3]` to `[0,0,0,0, 0,1,1,0, 0,1,1,0]` (safe zero-workgroup indirect dispatches when empty) and `stages[0..3]`. Every referenced probe is overwritten during allocation, so its payload needs no clear. After allocation, `rtgi_src_clear_active_0..3` initialize all slots of published dense probes, including C0’s guided accumulator. Unpublished capacity remains untouched and unreachable through the current hash table. Replay/deposition start only after the active clears.
 
 ---
 
@@ -251,7 +251,7 @@ Scale the 3×3 spatial kernel by the projected GGX cone (`roughness² * focal_pi
 G-Buffer (Depth, Normal, Motion)
    │
    ├─► [0] rtgi_src_clear
-   │         Clears hashmaps, cascades[0..3]; resets indirect counters & stage params
+   │         Clears hashmaps and ray-range state; resets indirect counters & stage params
    │
    ├─► [1] src_init_c0 ─► src_init_parent (0→1→2)
    │         Allocates sparse 4-level LOD probe hashmaps + indirect dispatch counters
@@ -265,7 +265,7 @@ G-Buffer (Depth, Normal, Motion)
    ├─► [3] Surface Cache Slice Update (1/4 of 262k cells/frame, multi-bounce, cache_mode=1):
     │         surface_cache_prepare ─► rtgi_trace ─► emissive_prepare ─► rtgi_shade ─► surface_cache_feedback ─► surface_cache_publish
    │
-   ├─► [4] src_deposit
+   ├─► [4] src_clear_active_0..3 ─► src_interval_replay ─► src_deposit
    │         Reads temp frame.output, splits each ray across C0..C3 by hit_dist (capped atomics)
    │
    ├─► [5] src_merge (C3 → C2 → C1, indirect 1 wg/probe)

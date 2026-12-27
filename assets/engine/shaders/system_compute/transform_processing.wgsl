@@ -54,15 +54,14 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let position = entity_positions[entity_resolved];
-    let rotation = entity_rotations[entity_resolved];
-    let scale = entity_scales[entity_resolved];
     let flag = entity_flags[entity_resolved];
-
     if 0u != (flag & EF_INTERACTIVE) {
         return;
     }
 
+    let position = entity_positions[entity_resolved];
+    let rotation = entity_rotations[entity_resolved];
+    let scale = entity_scales[entity_resolved];
     var parent_transform = identity_matrix;
 
     if parent_resolved < MAX_UINT {
@@ -119,16 +118,18 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let parent_dirty = select(0u, entity_flags[parent_resolved] & EF_DIRTY, parent_resolved < MAX_UINT);
     let new_flag = (entity_flags[entity_resolved] | parent_dirty) & ~EF_TRANSFORM_DIRTY;
 
-    var entity_transform = entity_transforms[entity_resolved];
-
-    // Always save current transform as previous before updating
-    // On first frame, both will be the same (acceptable for motion vectors on spawn)
-    entity_transform.prev_transform = entity_transform.transform;
-    entity_transform.transform = transform;
-    entity_transform.transpose_inverse_model_matrix = transpose(inverse4x4(transform));
-
-    entity_transforms[entity_resolved] = entity_transform;
-    let previous = entity_transform.prev_transform;
+    let previous = entity_transforms[entity_resolved].transform;
     let world_changed = any(previous[0] != transform[0]) || any(previous[1] != transform[1]) || any(previous[2] != transform[2]) || any(previous[3] != transform[3]);
+    if world_changed || (flag & EF_TRANSFORM_DIRTY) != 0u {
+        entity_transforms[entity_resolved].prev_transform = previous;
+        entity_transforms[entity_resolved].transform = transform;
+        entity_transforms[entity_resolved].transpose_inverse_model_matrix = transpose(inverse4x4(transform));
+    } else {
+        // Motion history must still advance once when a moving entity stops.
+        let history = entity_transforms[entity_resolved].prev_transform;
+        if any(history[0] != previous[0]) || any(history[1] != previous[1]) || any(history[2] != previous[2]) || any(history[3] != previous[3]) {
+            entity_transforms[entity_resolved].prev_transform = previous;
+        }
+    }
     entity_flags[entity_resolved] = new_flag | select(0u, EF_MOVED, world_changed);
 }

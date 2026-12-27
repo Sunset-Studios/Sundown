@@ -168,6 +168,19 @@ export class RTGI {
       inputs: Array(8),
       outputs: Array(4),
     }));
+    this.clear_cascade_passes = CASCADE_DIRS.map((_, level) => ({
+      name: `rtgi_src_clear_active_${level}`,
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_clear_active.wgsl" } } },
+      inputs: Array(3),
+      outputs: Array(1),
+      execute: (graph, frame_data) =>
+        graph
+          .get_physical_pass(frame_data.current_pass)
+          .dispatch_indirect(
+            graph.get_physical_buffer(this.counters[level]),
+            PROBE_DISPATCH_OFFSET
+          ),
+    }));
     this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(14), outputs: Array(6) };
     this.debug_level = -1;
     this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(8), outputs: Array(1) };
@@ -227,11 +240,8 @@ export class RTGI {
       encoder.clearBuffer(graph.get_physical_buffer(this.hashmaps).buffer);
       encoder.clearBuffer(graph.get_physical_buffer(this.frame.extra_c0_counts).buffer);
       for (let i = 0; i < 4; ++i) {
-        encoder.clearBuffer(graph.get_physical_buffer(this.cascades[i]).buffer);
         graph.get_physical_buffer(this.counters[i]).write_raw(this.counter_init_data);
-        if (i < 3 || this.debug_level < 0 || this.debug_level === i) {
-          graph.get_physical_buffer(this.stages[i]).write_raw(this.stage_data[i]);
-        }
+        graph.get_physical_buffer(this.stages[i]).write_raw(this.stage_data[i]);
       }
     };
     this.stats_request = null;
@@ -426,6 +436,15 @@ export class RTGI {
   }
 
   add_deposit_merge_and_shade(graph, frame) {
+    // The allocation passes publish dense probe ranges. Clear only those
+    // ranges before replay/deposit; inactive capacity is unreachable.
+    for (let level = 0; level < 4; level++) {
+      const clear = this.clear_cascade_passes[level];
+      clear.inputs[0] = this.stages[level];
+      clear.inputs[1] = this.counters[level];
+      clear.inputs[2] = clear.outputs[0] = this.cascades[level];
+      graph.add_pass(clear.name, RenderPassFlags.Compute, clear, clear.execute);
+    }
     for (let age = 0; age < this.interval_count; age++) {
       const replay = this.replay_passes[age];
       replay.inputs[0] = frame.depth;
