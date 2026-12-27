@@ -121,7 +121,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     let raster_position = visibility_reconstruct_corrected_position(uv, depth, motion.z, u32(frame_info.view_index));
     let receiver = src_receiver(pixel, size, safe_normalize(normal_data.xyz), depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(normal_data.xyz, receiver.normal, receiver.planar);
-    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let position = src_probe_position(pixel, size, raster_position, receiver);
     let oct_local = vec2<f32>(1.0) + encode_octahedral_normalized(normal) * 6.0;
     let lod = src_select_lod(position, address_normal, size.y, false);
     let key = src_leaf_key(lod.base, address_normal, position);
@@ -130,6 +130,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
         let hi = src_sample_lod(position, oct_local, key + 1u);
         estimate = src_blend_lod(estimate, hi, lod.blend);
     }
+    let local_guide = src_decode_signed_radiance(receiver_samples[size.x * size.y + u32(pixel.y) * size.x + u32(pixel.x)]);
     var irr = estimate.rgb;
     let support_weight = estimate.w;
     var valid = support_weight > 0.0;
@@ -137,7 +138,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
         return select(vec4<f32>(1.0, 0.0, 1.0, 1.0), vec4<f32>(irr * 0.5, 1.0), valid);
     }
     if valid && (SRC_LIGHTING_VIEW != 0u || support_weight >= 0.15) {
-        return vec4<f32>(min(irr, vec3<f32>(65504.0)), max(0.001, support_weight));
+        return vec4<f32>(clamp(irr + local_guide, vec3<f32>(0.0),vec3<f32>(65504.0)), max(0.001, support_weight));
     }
     let geom_normal = receiver.normal;
     if !valid {
@@ -145,6 +146,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
         irr = local.rgb;
         valid = local.w > 0.0;
     }
+    irr     += local_guide;
     if SRC_LIGHTING_VIEW == 0u && (!receiver.planar || support_weight < 0.0625) {
         let cached = surface_cache_lookup(raster_position, surface_cache_pack_normal(geom_normal), params.max_ray_length, params.frame + 1u);
         let reliability = smoothstep(0.5, 1.0, abs(cached.w));
@@ -160,7 +162,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
         }
     }
     let support = select(0.0, max(0.001, support_weight), valid);
-    return vec4<f32>(min(irr, vec3<f32>(65504.0)), support);
+    return vec4<f32>(clamp(irr, vec3<f32>(0.0),vec3<f32>(65504.0)), support);
 }
 
 @compute @workgroup_size(8, 8)

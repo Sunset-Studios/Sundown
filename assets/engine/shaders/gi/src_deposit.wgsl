@@ -31,6 +31,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ray = textureLoad(ray_radiance, pixel, 0);
     if ray.w < 0.0 {
         indices_and_samples[index] = 0u;
+        indices_and_samples[index + size.x * size.y] = 0u;
         return;
     }
 
@@ -45,17 +46,17 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let receiver = src_receiver(pixel, size, shading_normal, depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(normal, receiver.normal, receiver.planar);
-    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let position = src_probe_position(pixel, size, raster_position, receiver);
     let lod = src_select_lod(position, address_normal, size.y, true);
     let direction = src_primary_direction(indices_and_samples[index], receiver.normal);
     let direction_bin = src_dir_index(src_encode_sphere(direction), 3u);
     let q_rgb = src_quantize_radiance(select(ray.rgb, vec3<f32>(1.0), SRC_UNIT_RADIANCE));
     var guided = vec3<u32>(0u);
     if !SRC_UNIT_RADIANCE {
-        guided = src_quantize_radiance(textureLoad(guided_radiance, pixel, 0).rgb);
+        guided = src_quantize_radiance(textureLoad(guided_radiance,pixel,0).rgb);
     }
     let cosine = max(dot(direction, receiver.normal), 0.0);
-    indices_and_samples[index] = surface_cache_encode(ray.rgb * (2.0 * cosine) + vec3<f32>(guided) * SRC_RADIANCE_INV_SCALE);
+    indices_and_samples[index] = surface_cache_encode(max(vec3<f32>(0.0),ray.rgb * (2.0 * cosine) + vec3<f32>(guided) * SRC_RADIANCE_INV_SCALE));
     let terminal = src_rank_terminal(ray.w, lod.base);
     let key = src_leaf_key(lod.base, address_normal, position);
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));

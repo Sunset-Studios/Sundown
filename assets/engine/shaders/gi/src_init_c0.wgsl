@@ -36,12 +36,12 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let receiver = src_receiver(pixel, size, safe_normalize(normal_data.xyz), depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(normal_data.xyz, receiver.normal, receiver.planar);
-    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let position = src_probe_position(pixel, size, raster_position, receiver);
     let lod = src_select_lod(position, address_normal, size.y, true);
     let key = src_leaf_key(lod.base, address_normal, position);
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let slot = src_insert_c0(grid, key);
-    ray_indices[gid.y * size.x + gid.x] = slot;
+    ray_indices[gid.y * size.x + gid.x] = select(slot, slot | SRC_GENERIC_TICKET_FLAG, ((key >> 4u) & 3u) == 0u && slot != INVALID_IDX);
     if slot != INVALID_IDX {
         atomicAdd(&ranges.cursor[slot], 1u);
         if SRC_FORCE_LOD < 0 && lod.base < SRC_MAX_LOD {

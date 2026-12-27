@@ -79,7 +79,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raster_position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, textureLoad(motion_texture, pixel, 0).z, u32(frame_info.view_index));
     let receiver = src_receiver(pixel, size, safe_normalize(data.xyz), depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(data.xyz, receiver.normal, receiver.planar);
-    let position = src_probe_position(pixel, size, raster_position, address_normal);
+    let position = src_probe_position(pixel, size, raster_position, receiver);
     let shell = src_select_lod(position, address_normal, size.y, false);
     if stage.debug_next != 0u && shell.blend == 0.0 {
         textureStore(result, pixel, vec4<f32>(0.0));

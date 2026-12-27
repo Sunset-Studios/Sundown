@@ -136,13 +136,26 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     var primary_weight = 1.0;
     var light_weight = 0.0;
     var guided = vec3<f32>(0.0);
+    var guided_local_ratio = 0.0;
+    var local_guide = vec3<f32>(0.0);
+    var local_proxy = vec3<f32>(0.0);
     if traced.a.x != RTGI_INACTIVE {
         let guide = ray_work[batch.size + local_index];
+        let has_local = batch.cache_mode == 0u && ((guide.b.z & 0x80000000u) != 0u);
+        if has_local {
+            let cv = ray_work[2u * batch.size + local_index];
+            local_guide = bitcast<vec3<f32>>(cv.a.xyz);
+            local_proxy = bitcast<vec3<f32>>(cv.b.xyz);
+            guided_local_ratio = bitcast<f32>(cv.b.w);
+        }
         primary_weight = bitcast<f32>(guide.b.w);
         light_weight = bitcast<f32>(guide.b.y);
         if guide.a.x != INVALID_IDX {
-            let sample = rtgi_shade_hit(guide, bitcast<f32>(guide.b.z), true, 0.0);
+            let weight = bitcast<f32>(guide.b.z & 0x7fffffffu);
+            let sample = rtgi_shade_hit(guide, weight, true, 0.0);
             guided = bitcast<vec3<f32>>(sample.b.xyz);
+            local_guide     += rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
+            guided     *= 1.0 - guided_local_ratio;
         }
         hit_distance = bitcast<f32>(traced.b.w);
     }
@@ -150,11 +163,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         if SRC_LIGHTING_VIEW == 1u || SRC_LIGHTING_VIEW == 5u {
             primary_weight = 1.0;
             guided = vec3<f32>(0.0);
+            local_guide = vec3<f32>(0.0);
         } else if SRC_LIGHTING_VIEW == 6u {
             guided = vec3<f32>(0.0);
+            local_guide = vec3<f32>(0.0);
         } else if SRC_LIGHTING_VIEW == 4u {
             primary_weight = 0.0;
             guided = vec3<f32>(0.0);
+            local_guide = vec3<f32>(0.0);
         }
     }
     var shaded = RTGIRayWork(vec4<u32>(0u), vec4<u32>(0u));
@@ -187,5 +203,6 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(guided_output, pixel, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
         }
     }
+    if batch.cache_mode == 0u { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(local_guide),0u); }
     ray_work[local_index] = shaded;
 }

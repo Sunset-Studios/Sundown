@@ -114,9 +114,12 @@ fn src_unjittered_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32
     return projected;
 }
 
-// Use the same subpixel-stable probe address in allocation, deposit and lookup.
-// Only the geometric receiver plane is safe for moving an actual trace origin.
-fn src_probe_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+// Allocation, deposit, lookup and primary tracing share one physical sample.
+// An unreliable plane must retain the raster position rather than project
+// along a shading normal which may point across a depth discontinuity.
+fn src_probe_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, receiver: SrcReceiver) -> vec3<f32> {
+    if !receiver.planar { return position; }
+    let normal = receiver.normal;
     let jitter = view_buffer[u32(frame_info.view_index)].projection_jitter.xy;
     if all(jitter == vec2<f32>(0.0)) { return position; }
     let lod = src_select_lod(position, normal, size.y, false);

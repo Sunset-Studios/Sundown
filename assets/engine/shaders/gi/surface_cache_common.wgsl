@@ -160,6 +160,39 @@ fn surface_cache_decode(packed: u32) -> vec3<f32> {
     return unpack4x8unorm(packed).xyz * bitcast<f32>((packed >> 1u) & 0x7f800000u);
 }
 
+// Deterministic unoccluded direct light and signed residual use the same
+// sampling density. Keep the residual signed until final light combination.
+fn rtgi_local_unoccluded(proxy: vec3<f32>, projected: f32, support: f32, fraction: f32) -> vec3<f32> {
+    return proxy * (projected / PI) * support * fraction;
+}
+fn rtgi_local_blocked(proxy: vec3<f32>, weight: f32, fraction: f32) -> vec3<f32> {
+    return proxy * (weight * fraction);
+}
+fn rtgi_local_visible_residual(weighted: vec3<f32>, proxy: vec3<f32>, weight: f32, fraction: f32) -> vec3<f32> {
+    return (weighted - proxy * weight) * fraction;
+}
+
+fn src_encode_signed_radiance(rgb: vec3<f32>) -> u32 {
+    let v = abs(rgb);
+    let peak = max(max(v.x, v.y), max(v.z, 1e-8));
+    let exponent = (bitcast<u32>(peak) >> 23u) + 1u;
+    let scale = bitcast<f32>(exponent << 23u);
+    let q = round(clamp(v / scale, vec3<f32>(0.0), vec3<f32>(1.0)) * 127.0);
+    let r = u32(q.x) | select(0u, 128u, rgb.x < 0.0);
+    let g = u32(q.y) | select(0u, 128u, rgb.y < 0.0);
+    let b = u32(q.z) | select(0u, 128u, rgb.z < 0.0);
+    return r | (g << 8u) | (b << 16u) | (exponent << 24u);
+}
+
+fn src_decode_signed_channel(q: u32) -> f32 {
+    return f32(q & 127u) * select(1.0, -1.0, (q & 128u) != 0u);
+}
+
+fn src_decode_signed_radiance(packed: u32) -> vec3<f32> {
+    let scale = bitcast<f32>((packed >> 1u) & 0x7f800000u) / 127.0;
+    return vec3<f32>(src_decode_signed_channel(packed), src_decode_signed_channel(packed >> 8u), src_decode_signed_channel(packed >> 16u)) * scale;
+}
+
 // Reach the first estimate in one slice instead of treating empty history as black.
 // Ease into the mature 25% response over the first four observations.
 // Confidence weights LOD interpolation, not the radiance of a valid sample.
