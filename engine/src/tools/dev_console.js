@@ -71,6 +71,7 @@ export class DevConsole extends SimulationLayer {
   history = [];
   history_index = -1;
   history_draft = "";
+  history_draft_caret = 0;
   command_handlers = new Map();
   command_handler_list = [];
   current_suggestions = [];
@@ -151,20 +152,22 @@ export class DevConsole extends SimulationLayer {
       if (key.key === InputKey.K_Escape) {
         this.hide();
         consume = true;
-      } else if (key.key === InputKey.K_Up && !key.held) {
-        if (this.current_suggestions.length > 0) {
-          this._navigate_suggestions(-1, input_state);
+      } else if (key.key === InputKey.K_Up || key.key === InputKey.K_Down) {
+        const ctrl_down =
+          InputProvider.get_state(InputKey.K_LControl) ||
+          InputProvider.get_state(InputKey.K_RControl);
+        const direction = key.key === InputKey.K_Up ? -1 : 1;
+        if (key.held) {
           consume = true;
-        } else {
-          this._navigate_history(1, input_state);
+        } else if (!ctrl_down && this.current_suggestions.length > 0) {
+          this._navigate_suggestions(direction, input_state);
           consume = true;
-        }
-      } else if (key.key === InputKey.K_Down && !key.held) {
-        if (this.current_suggestions.length > 0) {
-          this._navigate_suggestions(1, input_state);
-          consume = true;
-        } else {
-          this._navigate_history(-1, input_state);
+        } else if (
+          !ctrl_down &&
+          this.history.length > 0 &&
+          (direction < 0 || this.history_index !== -1)
+        ) {
+          this._navigate_history(-direction, input_state);
           consume = true;
         }
       } else if (key.key === InputKey.K_Slash && !key.held) {
@@ -247,6 +250,7 @@ export class DevConsole extends SimulationLayer {
             });
             if (btn.clicked) {
               input_state.value = suggestion;
+              input_state.caret = suggestion.length;
               input_state.is_focused = true;
               this.suggestion_index = index;
             }
@@ -290,6 +294,7 @@ export class DevConsole extends SimulationLayer {
     } else {
       input_state.value = this.current_suggestions[this.suggestion_index];
     }
+    input_state.caret = input_state.value.length;
   }
 
   _navigate_history(direction, input_state) {
@@ -297,6 +302,7 @@ export class DevConsole extends SimulationLayer {
     if (this.history_index === -1) {
       if (direction < 0) return;
       this.history_draft = input_state.value;
+      this.history_draft_caret = input_state.caret;
     }
 
     this.history_index = Math.max(
@@ -305,8 +311,10 @@ export class DevConsole extends SimulationLayer {
     );
     if (this.history_index === -1) {
       input_state.value = this.history_draft;
+      input_state.caret = this.history_draft_caret;
     } else {
       input_state.value = this.history[this.history_index];
+      input_state.caret = input_state.value.length;
     }
   }
 
@@ -364,6 +372,7 @@ export class DevConsole extends SimulationLayer {
     const input_state = UIContext.input_field_state[input_name];
     if (input_state) {
       input_state.value = "";
+      input_state.caret = 0;
       input_state.is_focused = true;
     }
     this.current_suggestions = [];
