@@ -70,8 +70,8 @@ fn src_window(current: vec4<f32>, samples: array<vec4<f32>, 3>, start: u32) -> v
             }
         }
     }
-    if sum.w >= 3.0 && peak > second * 2.0 + 0.05 {
-        let limit = second * 2.0 + 0.05;
+    let limit = second * 1.5 + 0.015;
+    if sum.w >= 3.0 && peak > limit {
         sum = vec4<f32>(max(sum.rgb - bright, vec3<f32>(0.0)) + bright * (limit / peak), sum.w);
     }
     return vec4<f32>(sum.rgb / max(sum.w, 1.0), sum.w);

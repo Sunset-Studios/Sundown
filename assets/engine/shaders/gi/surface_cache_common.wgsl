@@ -134,8 +134,7 @@ fn surface_cache_matches(delta: vec3<f32>, packed_normal: u32, cell_packed_norma
     return dot(normal, cell_normal) >= 0.95 && gap <= min(cell_size * 0.01, 0.0075);
 }
 
-// Prefer nearby anchors for short rays without discarding the only compatible
-// estimate. Long rays and the debug view use the whole geometrically compatible cell.
+// A short ray cannot justify borrowing irradiance across an entire cell.
 fn surface_cache_support(delta: vec3<f32>, distance: f32, width: f32) -> f32 {
     if distance >= width {
         return 1.0;
@@ -143,7 +142,7 @@ fn surface_cache_support(delta: vec3<f32>, distance: f32, width: f32) -> f32 {
     let extent = abs(delta);
     let span = max(max(extent.x, extent.y), extent.z);
     let reach = max(distance, RTGI_RAY_BIAS);
-    let local = reach / max(reach, span);
+    let local = 1.0 - smoothstep(reach, reach + 0.5 * width, span);
     return mix(local, 1.0, smoothstep(width * 0.5, width, distance));
 }
 
@@ -197,7 +196,8 @@ fn src_decode_signed_radiance(packed: u32) -> vec3<f32> {
 // Ease into the mature 25% response over the first four observations.
 // Confidence weights LOD interpolation, not the radiance of a valid sample.
 fn surface_cache_resolve(filtered: u32, estimate: vec4<f32>, elapsed: u32) -> vec3<f32> {
-    let visits = clamp(estimate.w, 1.0, 4.0);
+    // Follow the running mean directly for the first four visits.
+    let visits = clamp(estimate.w * 0.25, 1.0, 4.0);
     let response = f32(elapsed) / (f32(SURFACE_CACHE_UPDATE_SLICES) * visits);
     return mix(surface_cache_decode(filtered), estimate.xyz, response);
 }
@@ -259,8 +259,20 @@ fn surface_cache_update_index(local_index: u32, params: SurfaceCacheParams) -> u
 }
 
 // Visit each sixteenth of the light CDF once per history window. Scramble
-// independently of the R2 direction so one light does not favor one hemisphere sector.
+// independently of the hemisphere direction so one light does not favor one hemisphere sector.
 fn surface_cache_light_bits(index: u32, visit: u32) -> u32 {
     let scramble = hash(index ^ ((visit >> 4u) * 0x9e3779b9u) ^ 0x2c1b3c6du);
-    return reverseBits(visit) ^ scramble;
+    // A third digital dimension keeps light quartiles stratified against both direction axes.
+    let z = ((visit & 1u) * 8u) ^ ((visit & 2u) * 2u) ^ select(0u, 14u, (visit & 4u) != 0u) ^ select(0u, 9u, (visit & 8u) != 0u);
+    return (z << 28u) ^ scramble;
+}
+
+// Four Sobol direction numbers per dimension. Each aligned window covers
+// all 4x4 strata; independent digital shifts refresh the subcell jitter.
+fn surface_cache_direction_bits(seed: u32, visit: u32) -> vec2<u32> {
+    let window_seed = seed ^ ((visit >> 4u) * 0x9e3779b9u);
+    let y = ((visit & 1u) * 8u) ^ ((visit & 2u) * 6u) ^ select(0u, 10u, (visit & 4u) != 0u) ^ select(0u, 15u, (visit & 8u) != 0u);
+    let first = reverseBits(visit) ^ hash(window_seed ^ 0x8da6b343u);
+    let second = (y << 28u) ^ hash(window_seed ^ 0xd8163841u);
+    return vec2<u32>(first, second);
 }

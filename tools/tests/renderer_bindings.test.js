@@ -237,7 +237,7 @@ test("RTGI rejects separated surfaces even when just one plane detects the gap",
   assert.deepEqual([...result], [1, 0, 0, 0, 0, 1, 0]);
 });
 
-test("RTGI short rays downweight distant cache anchors and full cells have no radial cutoff", () => {
+test("RTGI short rays reject distant cache anchors and full cells have no radial cutoff", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
     ${surface_cache_source}
@@ -248,17 +248,19 @@ test("RTGI short rays downweight distant cache anchors and full cells have no ra
         result[1] = surface_cache_support(corner, 0.375, 0.375);
         result[2] = surface_cache_support(vec3<f32>(0.01), 0.05, 0.375);
         result[3] = surface_cache_support(corner, 0.3749, 0.375);
+        result[7] = surface_cache_support(vec3<f32>(0.14375), 0.05, 0.375);
         let color = surface_cache_decode(surface_cache_encode(vec3<f32>(38.0, 12.0, 1.0)));
         result[4] = color.x;
         result[5] = color.y;
         result[6] = color.z;
     }
   `;
-  const result = new Float32Array(7);
+  const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.ok(Math.abs(result[0] - 0.05 / 0.34) < 1e-6);
+  assert.equal(result[0], 0);
   assert.deepEqual([...result.subarray(1, 3)], [1, 1]);
   assert.ok(result[3] > 0.999);
+  assert.ok(Math.abs(result[7] - 0.5) < 1e-6);
   for (const [i, value] of [38, 12, 1].entries()) assert.ok(Math.abs(result[i + 4] - value) < 0.13);
 });
 
@@ -284,7 +286,7 @@ test("RTGI confidence does not attenuate a young cell's irradiance", () => {
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
   assert.deepEqual([...result.subarray(0, 4)], [1, 2, 3, 4]);
   assert.ok(Math.abs(result[4] - 4) < 0.02);
-  assert.deepEqual(result.slice(5), new Float32Array([2, 4 / 3, 1]));
+  assert.deepEqual(result.slice(5), new Float32Array([4, 4, 4]));
 });
 
 test("RTGI spreads a bright hit over four frames without a jump at slice rollover", () => {
@@ -341,20 +343,28 @@ test("RTGI cache separates wall contacts, expires blockers and ignores parallel 
   assert.deepEqual([...result], [1, 1, 0, 0, 0, 1, 0]);
 });
 
-test("RTGI secondary light choices cover the full list in each 16-visit block", () => {
+test("RTGI cache directions and lights cover all pairwise 4x4 strata in each 16-visit block", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
     fn hash(x: u32) -> u32 { return x; }
     ${surface_cache_source}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
     @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
-        result[id.x] = surface_cache_light_bits(37u, id.x) >> 28u;
+        let uv = surface_cache_direction_bits(37u, id.x);
+        let light = surface_cache_light_bits(37u, id.x);
+        result[id.x] = ((uv.x >> 28u) & 15u) | (((uv.y >> 28u) & 15u) << 4u) | ((light >> 28u) << 8u);
     }
   `;
   const result = new Uint32Array(32);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 32, { 0: { 0: result } });
-  assert.equal(new Set(result.subarray(0, 16)).size, 16);
-  assert.equal(new Set(result.subarray(16)).size, 16);
+  for (const block of [result.slice(0, 16), result.slice(16)]) {
+    for (const shift of [0, 4, 8]) {
+      assert.equal(new Set(block.map((v) => (v >> shift) & 15)).size, 16, `shift ${shift}: ${block}`);
+    }
+    for (const [a, b] of [[2, 6], [2, 10], [6, 10]]) {
+      assert.equal(new Set(block.map((v) => ((v >> a) & 3) | (((v >> b) & 3) << 2))).size, 16);
+    }
+  }
 });
 
 const src_common = readFileSync(
@@ -1466,10 +1476,14 @@ test("RTGI reprojects exactly three independent ages and never queues its tempor
       samples[0] = neon;
       result[5] = src_window(neon,samples,12u);
       result[6] = src_window(vec4<f32>(0.0),samples,15u);
+      samples[0] = black;
+      samples[1] = black;
+      samples[2] = black;
+      result[7] = src_window(neon,samples,18u);
     }
   `;
-  const next = new Uint32Array(18);
-  const result = new Float32Array(28);
+  const next = new Uint32Array(21);
+  const result = new Float32Array(32);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_window", 1, {
     0: { 0: next, 1: result },
   });
@@ -1482,6 +1496,7 @@ test("RTGI reprojects exactly three independent ages and never queues its tempor
   assert.equal(result[21], 50.5);
   assert.equal(next[15], 0);
   assert.equal(result[27], 3);
+  assert.ok(Math.abs(result[29] - 0.015 / 4) < 1e-6);
 });
 
 test("RTGI preserves constant radiance and ignores zero-count directions even with a bright parent", () => {

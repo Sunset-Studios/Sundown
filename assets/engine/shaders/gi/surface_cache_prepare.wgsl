@@ -32,8 +32,10 @@ fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec2<u32> {
 }
 
 const INACTIVE_BIN = 64u;
-var<workgroup> counts: array<atomic<u32>, 65>;
-var<workgroup> offsets: array<u32, 65>;
+// Stripe inactive work across counters instead of serializing a sparse tile.
+const SORT_BINS = INACTIVE_BIN + 16u;
+var<workgroup> counts: array<atomic<u32>, SORT_BINS>;
+var<workgroup> offsets: array<u32, SORT_BINS>;
 
 fn prepare_ray(local_index: u32) -> u32 {
     if local_index >= batch.size {
@@ -101,9 +103,10 @@ fn prepare_ray(local_index: u32) -> u32 {
         light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
     } else {
         let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
-        let sequence = hash(source_index) + visit;
-        emitter_sequence = sequence;
-        let sample_uv = src_r2(sequence);
+        let seed = hash(source_index);
+        emitter_sequence = seed + visit;
+        let bits = surface_cache_direction_bits(seed, visit);
+        let sample_uv = vec2<f32>(uint_to_normalized_float(bits.x), uint_to_normalized_float(bits.y));
         light_sample = uint_to_normalized_float(surface_cache_light_bits(source_index, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
@@ -143,12 +146,13 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
     for (var i = 0u; i < 4u; i++) {
         let index = start + i * 256u + lane;
         indices[i] = trace_sample_index(index);
-        let bin = prepare_ray(indices[i]);
+        let direction_bin = prepare_ray(indices[i]);
+        let bin = select(direction_bin, INACTIVE_BIN + (lane & 15u), direction_bin == INACTIVE_BIN);
         bins[i] = bin;
         ranks[i] = atomicAdd(&counts[bin], 1u);
     }
     workgroupBarrier();
-    if lane <= INACTIVE_BIN {
+    if lane < SORT_BINS {
         var sum = start;
         for (var k = 0u; k < lane; k++) {
             sum = sum + atomicLoad(&counts[k]);
@@ -162,7 +166,7 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
     for (var i = 0u; i < 4u; i++) {
         let dst = offsets[bins[i]] + ranks[i];
         if dst < batch.size {
-            ray_work[batch.size + dst].trace_index = select(indices[i], INVALID_IDX, bins[i] == INACTIVE_BIN);
+            ray_work[batch.size + dst].trace_index = select(indices[i], INVALID_IDX, bins[i] >= INACTIVE_BIN);
         }
     }
 }
