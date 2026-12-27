@@ -31,9 +31,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureLoad(motion_texture, pixel, 0).z,
         u32(frame_info.view_index)
     );
-    let geometric = src_receiver(pixel, params.resolution, safe_normalize(normal.xyz), depth, position, depth_texture, motion_texture).normal;
-    let width = surface_cache_width(params.cell_size, u32(surface_cache_receiver_lod(position)));
-    let stable = src_unjittered_position(pixel, params.resolution, position, geometric, width);
-    let radiance = surface_cache_lookup(stable, surface_cache_pack_normal(geometric), MAX_HIT_DISTANCE, params.frame + 1u);
+    let receiver = src_receiver(pixel, params.resolution, safe_normalize(normal.xyz), depth, position, depth_texture, motion_texture);
+    let stable = src_probe_position(pixel, params.resolution, position, receiver);
+    let radiance = surface_cache_lookup(stable, surface_cache_pack_normal(receiver.normal), MAX_HIT_DISTANCE, params.frame + 1u);
     textureStore(debug_output, pixel, vec4<f32>(radiance.rgb, 1.0));
 }

@@ -23,6 +23,7 @@
 @group(1) @binding(14) var ray_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var texture_pool_roughness: texture_2d_array<f32>;
 @group(1) @binding(16) var guided_output: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(17) var<storage, read> update_queue: array<u32>;
 
 #include "gi/surface_cache_lookup.wgsl"
 
@@ -85,7 +86,7 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
     var cached = vec4<f32>(0.0);
     let hit_distance = bitcast<f32>(work.b.w);
     if hit_distance > RTGI_RAY_BIAS && weight > 0.0 && (SRC_LIGHTING_VIEW == 0u || batch.cache_mode != 0u || batch.reflection_mode != 0u) {
-        cached = surface_cache_sample(position, packed_normal, hit_distance, params.frame, batch.reflection_mode != 0u);
+        cached = surface_cache_sample(position, packed_normal, hit_distance, params.frame + u32(batch.reflection_mode != 0u), batch.reflection_mode != 0u);
     }
     var incident = cached.rgb;
     if work.b.z != INVALID_IDX {
@@ -154,8 +155,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let weight = bitcast<f32>(guide.b.z & 0x7fffffffu);
             let sample = rtgi_shade_hit(guide, weight, true, 0.0);
             guided = bitcast<vec3<f32>>(sample.b.xyz);
-            local_guide     += rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
-            guided     *= 1.0 - guided_local_ratio;
+            local_guide       += rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
+            guided       *= 1.0 - guided_local_ratio;
         }
         hit_distance = bitcast<f32>(traced.b.w);
     }
@@ -188,7 +189,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         var lease = params.frame;
         if batch.cache_mode != 0u {
             shaded.b = vec4<u32>(bitcast<vec3<u32>>(bitcast<vec3<f32>>(shaded.b.xyz) + guided), shaded.b.w);
-            lease = cells[surface_cache_update_index(local_index, params)].lease & SURFACE_CACHE_FRAME_MASK;
+            let offset = surface_cache_queue_offset(local_index, update_queue[0], update_queue[1], params.cell_count);
+            lease = cells[update_queue[offset]].lease & SURFACE_CACHE_FRAME_MASK;
         }
         shaded.b.w = shaded.b.w | lease;
     }

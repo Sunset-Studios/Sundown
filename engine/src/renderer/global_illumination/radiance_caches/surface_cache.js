@@ -15,7 +15,7 @@ const RAY_WORDS = 8;
 const WORKGROUP_SIZE = 128;
 // BVH_SMALL_GROUP halves the per-workgroup BLAS stack for both traversal passes.
 const TRACE_WORKGROUP_SIZE = 64;
-// A primary ray and its emitter sample share the existing 16 MiB wavefront budget.
+// The pixel wavefront uses bounded batches and reuses their records for cache tracing.
 export const RTGI_PIXEL_BATCH_SIZE = 262144;
 // Each twelve-slot bucket spans two ray records in the reserved tail.
 const EMITTER_BUCKET_RECORDS = 8192;
@@ -47,7 +47,7 @@ export class RayTraceBatch {
     this.trace_name = `${name}_trace`;
     this.shade_name = `${name}_shade`;
     this.trace_pass = { shader_setup: trace_shader, inputs: Array(11), outputs: Array(1) };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(17), outputs: Array(3) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(18), outputs: Array(3) };
     this.execute = (graph, frame_data) =>
       graph.get_physical_pass(frame_data.current_pass).dispatch(this.workgroups, 1, 1);
     this.execute_trace = (graph, frame_data) =>
@@ -102,6 +102,7 @@ export class RayTraceBatch {
     shade[14] = output;
     shade[15] = cache.textures.roughness;
     shade[16] = this.shade_pass.outputs[2] = frame.history;
+    shade[17] = frame.extra_c0_counts;
     this.shade_pass.outputs[0] = cache.ray_work;
     this.shade_pass.outputs[1] = output;
     graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
@@ -116,7 +117,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     this.cache_mode = cache_mode;
     this.feedback_pass = {
       shader_setup: feedback_shader,
-      inputs: Array(8),
+      inputs: Array(9),
       outputs: Array(2),
       b_force_keep_pass: true,
     };
@@ -184,12 +185,13 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     feedback[5] = frame.normal;
     feedback[6] = frame.motion;
     feedback[7] = this.feedback_pass.outputs[1] = frame.ray_indices;
+    feedback[8] = frame.extra_c0_counts;
     this.feedback_pass.outputs[0] = cache.cells;
     graph.add_pass(this.feedback_name, RenderPassFlags.Compute, this.feedback_pass, this.execute);
   }
 }
 
-/** Persistent world-space hash cells; each update slice traces into the previous radiance. */
+/** Persistent world-space hash cells, with cold-first scheduling and an RC bootstrap. */
 export class SurfaceRadianceCache {
   constructor() {
     this.params_data = new Uint32Array(8);
@@ -244,6 +246,20 @@ export class SurfaceRadianceCache {
     };
     this.update_batch = new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
     this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
+    this.schedule_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/surface_cache_schedule.wgsl" } } },
+      inputs: Array(3),
+      outputs: Array(1),
+    };
+    this.clear_schedule = (graph, _frame_data, encoder) =>
+      encoder.clearBuffer(graph.get_physical_buffer(this.schedule_pass.inputs[2]).buffer, 0, 8);
+    this.dispatch_schedule = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch(CELL_COUNT / WORKGROUP_SIZE, 1, 1);
+    this.seed_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/surface_cache_seed.wgsl" } } },
+      inputs: Array(7),
+      outputs: Array(1),
+    };
     this.publish_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/surface_cache_publish.wgsl" } } },
       inputs: Array(1),
@@ -291,6 +307,21 @@ export class SurfaceRadianceCache {
   }
 
   add_passes(graph, frame) {
+    this.schedule_pass.inputs[0] = this.params;
+    this.schedule_pass.inputs[1] = this.cells;
+    this.schedule_pass.inputs[2] = this.schedule_pass.outputs[0] = frame.extra_c0_counts;
+    graph.add_pass(
+      "surface_cache_clear_schedule",
+      RenderPassFlags.GraphLocal,
+      {},
+      this.clear_schedule
+    );
+    graph.add_pass(
+      "surface_cache_schedule",
+      RenderPassFlags.Compute,
+      this.schedule_pass,
+      this.dispatch_schedule
+    );
     this.update_batch.add_passes(graph, this, frame);
     this.publish_pass.inputs[0] = this.publish_pass.outputs[0] = this.cells;
     graph.add_pass(
@@ -299,6 +330,18 @@ export class SurfaceRadianceCache {
       this.publish_pass,
       this.publish
     );
+  }
+
+  add_seed_pass(graph, frame, resolved) {
+    const pass = this.seed_pass;
+    pass.inputs[0] = this.params;
+    pass.inputs[1] = pass.outputs[0] = this.cells;
+    pass.inputs[2] = frame.depth;
+    pass.inputs[3] = frame.normal;
+    pass.inputs[4] = frame.motion;
+    pass.inputs[5] = resolved;
+    pass.inputs[6] = frame.ray_indices;
+    graph.add_pass("surface_cache_seed", RenderPassFlags.Compute, pass, this.dispatch_schedule);
   }
 
   invalidate() {

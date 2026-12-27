@@ -11,6 +11,7 @@
 @group(1) @binding(5) var normal_texture: texture_2d<f32>;
 @group(1) @binding(6) var motion_texture: texture_2d<f32>;
 @group(1) @binding(7) var<storage, read_write> receiver_samples: array<u32>;
+@group(1) @binding(8) var<storage, read> update_queue: array<u32>;
 
 fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: u32, level: u32) {
     let width = surface_cache_width(params.cell_size, level);
@@ -39,10 +40,13 @@ fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: 
             }
             // Refresh only the stamp. Geometry and history are immutable during
             // refresh, including when this batch writes the cell's new sample.
-            let observed_age = (params.frame - observed) & SURFACE_CACHE_FRAME_MASK;
+            var current = observed;
             let requested_age = (params.frame - lease) & SURFACE_CACHE_FRAME_MASK;
-            if requested_age < observed_age {
-                _ = atomicCompareExchangeWeak(&cells[index].lease, observed, lease);
+            for (var attempt = 0u; attempt < 4u; attempt++) {
+                if requested_age >= ((params.frame - current) & SURFACE_CACHE_FRAME_MASK) { break; }
+                let refresh = atomicCompareExchangeWeak(&cells[index].lease, current, lease);
+                if refresh.exchanged { break; }
+                current = refresh.old_value;
             }
             return;
         }
@@ -58,16 +62,23 @@ fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: 
     if free_index == INVALID_IDX {
         return;
     }
-    let claim = atomicCompareExchangeWeak(&cells[free_index].lease, free_lease, lease | SURFACE_CACHE_LOCK);
-    if !claim.exchanged {
-        return;
+    var claimed = false;
+    for (var attempt = 0u; attempt < 4u; attempt++) {
+        let claim = atomicCompareExchangeWeak(&cells[free_index].lease, free_lease, lease | SURFACE_CACHE_LOCK);
+        if claim.exchanged {
+            claimed = true;
+            break;
+        }
+        if claim.old_value != free_lease { return; }
     }
+    if !claimed { return; }
     cells[free_index].position = position;
     cells[free_index].filtered = 0u;
+    cells[free_index].sample_state = 0u;
     cells[free_index].packed_normal = packed_normal;
     atomicStore(&cells[free_index].blocker, 0u);
     cells[free_index].key = key;
-    cells[free_index].irradiance = vec4<f32>(0.0);
+    cells[free_index].irradiance = vec3<f32>(0.0);
     atomicStore(&cells[free_index].checksum, key_hash.checksum);
 }
 
@@ -80,12 +91,12 @@ fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
 }
 
 // A visible surface facing open sky may never be hit by a secondary ray.
-// Visit one pixel per 4x4 tile each frame, cycling all phases within a lease.
+// Visit one pixel per 2x2 tile each frame, cycling all phases in four frames.
 fn surface_cache_observe_receiver(index: u32) {
     let size = params.resolution;
     let pixel = src_ray_pixel(index, size.x);
-    let phase = u32(frame_info.frame_index) & 15u;
-    if any(vec2<u32>(pixel) >= size) || (u32(pixel.x) & 3u) + (u32(pixel.y) & 3u) * 4u != phase {
+    let phase = u32(frame_info.frame_index) & 3u;
+    if any(vec2<u32>(pixel) >= size) || (u32(pixel.x) & 1u) + (u32(pixel.y) & 1u) * 2u != phase {
         return;
     }
     let depth = textureLoad(depth_texture, pixel, 0).r;
@@ -96,7 +107,8 @@ fn surface_cache_observe_receiver(index: u32) {
     let correction = textureLoad(motion_texture, pixel, 0).z;
     let position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, correction, u32(frame_info.view_index));
     let receiver = src_receiver(pixel, size, safe_normalize(normal.xyz), depth, position, depth_texture, motion_texture);
-    surface_cache_allocate(position, surface_cache_pack_normal(receiver.normal), params.frame);
+    let stable = src_probe_position(pixel, size, position, receiver);
+    surface_cache_allocate(stable, surface_cache_pack_normal(receiver.normal), params.frame);
 }
 
 @compute @workgroup_size(128, 1, 1)
@@ -119,7 +131,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if batch.cache_mode != 0u {
         // Only this lane writes this source's history. The allocator can only
         // replace expired cells, and the trace pass only queued live sources.
-        let source_index = surface_cache_update_index(local_index, params);
+        let offset = surface_cache_queue_offset(local_index, update_queue[0], update_queue[1], params.cell_count);
+        let source_index = update_queue[offset];
         let old_blocker = atomicLoad(&cells[source_index].blocker);
         let has_geometry = has_hit || any(work.a != vec4<u32>(0u));
         if has_geometry || old_blocker != 0u {
@@ -131,12 +144,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         let previous = cells[source_index].irradiance;
-        let count = min(previous.w + 1.0, params.history_limit);
+        let state = cells[source_index].sample_state;
         let sample = safe_clamp_vec3_max(bitcast<vec3<f32>>(work.b.xyz), 64.0);
-        let mean = mix(previous.xyz, sample, 1.0 / count);
-        let endpoint = surface_cache_resolve(cells[source_index].filtered, previous, SURFACE_CACHE_UPDATE_SLICES);
+        let next = surface_cache_accumulate(previous, surface_cache_count(state), sample, params.history_limit);
+        let endpoint = select(surface_cache_resolve(cells[source_index].filtered, previous, state, params.frame), next.rgb, surface_cache_count(state) == 0u);
         cells[source_index].filtered = surface_cache_encode(endpoint);
-        cells[source_index].irradiance = vec4<f32>(mean, count);
+        cells[source_index].irradiance = next.rgb;
+        cells[source_index].sample_state = surface_cache_state(u32(next.w), surface_cache_visit(state) + 1u, params.frame);
     }
 
     if has_hit {

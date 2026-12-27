@@ -183,32 +183,32 @@ test("RTGI publication releases claims without changing inherited leases or payl
   assert.ok(cells.every((word, i) => word === expected[i]));
 });
 
-test("RTGI cache slices visit every slot once and ignore expired observations", () => {
+test("RTGI schedules cold and seeded-but-untraced cells ahead of the mature slice", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
     ${surface_cache_source}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
-
     @compute @workgroup_size(1) fn cs() {
-        var params = SurfaceCacheParams(vec2<u32>(1), 0u, 16u, 0.5, 128.0, 48u, 16.0);
-        for (var frame = 10u; frame < 14u; frame++) {
-            params.frame = frame;
-            for (var slot = 0u; slot < 4u; slot++) {
-                let index = surface_cache_update_index(slot, params);
-                result[index] = result[index] + 1u;
-            }
+        var params = SurfaceCacheParams(vec2<u32>(1), 80u, 16u, 0.5, 128.0, 48u, 16.0);
+        for (var index = 0u; index < 4u; index++) {
+            result[index] = surface_cache_queue_class(index, 80u, 0u, params);
+            result[4u+index] = surface_cache_queue_class(index, 80u, surface_cache_state(4u,0u,80u), params);
+            result[8u+index] = surface_cache_queue_class(index, 80u, surface_cache_state(4u,4u,76u), params);
         }
-        params.frame = 80u;
-        result[16] = u32(surface_cache_is_live(0u, params));
-        result[17] = u32(surface_cache_is_live(31u, params));
-        result[18] = u32(surface_cache_is_live(32u, params));
-        result[19] = u32(surface_cache_is_live(80u, params));
-    }
-  `;
-  const result = new Uint32Array(20);
+        result[12] = surface_cache_queue_class(0u, 31u, 0u, params);
+        result[13] = surface_cache_queue_class(0u, 0u, 0u, params);
+        result[14] = surface_cache_queue_class(3u, 80u | SURFACE_CACHE_LOCK, 0u, params);
+        for (var index = 0u; index < 5u; index++) {
+            result[15u+index] = surface_cache_queue_offset(index,2u,2u,params.cell_count);
+        }
+        result[20] = surface_cache_queue_class(3u,80u,surface_cache_state(8u,8u,70u),params);
+    }`;
+  const result = new Uint32Array(21);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.deepEqual([...result.subarray(0, 16)], Array(16).fill(1));
-  assert.deepEqual([...result.subarray(16)], [0, 0, 1, 1]);
+  assert.deepEqual(
+    [...result],
+    [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 0, 2, 3, 18, 19, 0xffffffff, 0]
+  );
 });
 
 test("RTGI rejects separated surfaces even when just one plane detects the gap", () => {
@@ -264,53 +264,57 @@ test("RTGI short rays reject distant cache anchors and full cells have no radial
   for (const [i, value] of [38, 12, 1].entries()) assert.ok(Math.abs(result[i + 4] - value) < 0.13);
 });
 
-test("RTGI confidence does not attenuate a young cell's irradiance", () => {
+test("RTGI publishes first samples and an RC prior immediately, including known black", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
     ${surface_cache_source}
     @group(0) @binding(0) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn cs() {
-        let estimate = vec4<f32>(4.0, 2.0, 1.0, 1.0);
-        for (var i = 0u; i < 4u; i++) {
-            result[i] = surface_cache_resolve(0u, estimate, i + 1u).x;
-        }
-        let base = surface_cache_encode(estimate.xyz);
-        result[4] = surface_cache_resolve(base, estimate, 1u).x;
-        for (var visit = 2u; visit <= 4u; visit++) {
-            let next = vec4<f32>(estimate.xyz, f32(visit));
-            result[visit + 3u] = surface_cache_resolve(0u, next, 4u).x;
-        }
-    }
-  `;
-  const result = new Float32Array(8);
+      let sample = vec3<f32>(4.0,2.0,1.0);
+      let first = surface_cache_accumulate(vec3<f32>(0.0),0u,sample,16.0);
+      let seeded = surface_cache_seed_estimate(sample,1u,vec3<f32>(2.0));
+      let state = surface_cache_state(u32(seeded.w),1u,255u);
+      result[0] = first.x;
+      result[1] = first.w;
+      result[2] = surface_cache_resolve(0u,first.rgb,surface_cache_state(1u,1u,255u),255u).x;
+      result[3] = seeded.x;
+      result[4] = seeded.w;
+      result[5] = f32(surface_cache_visit(state));
+      result[6] = f32(surface_cache_can_seed(state));
+      result[7] = f32(surface_cache_can_seed(surface_cache_state(3u,3u,254u)));
+      result[8] = f32(surface_cache_can_seed(surface_cache_state(5u,5u,254u)));
+      result[9] = surface_cache_resolve(surface_cache_encode(seeded.rgb),seeded.rgb,state,256u).x;
+      result[10] = surface_cache_resolve(0u,vec3<f32>(0.0),surface_cache_state(1u,1u,255u),256u).x;
+    }`;
+  const result = new Float32Array(11);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.deepEqual([...result.subarray(0, 4)], [1, 2, 3, 4]);
-  assert.ok(Math.abs(result[4] - 4) < 0.02);
-  assert.deepEqual(result.slice(5), new Float32Array([4, 4, 4]));
+  assert.deepEqual([...result.slice(0, 3)], [4, 1, 4]);
+  assert.ok(Math.abs(result[3] - 2.4) < 1e-5);
+  assert.deepEqual([...result.slice(4, 9)], [5, 1, 0, 1, 0]);
+  assert.ok(Math.abs(result[9] - 2.4) < 0.02);
+  assert.equal(result[10], 0);
 });
 
-test("RTGI spreads a bright hit over four frames without a jump at slice rollover", () => {
+test("RTGI mature cache interpolation uses actual update time including skipped slices and wrap", () => {
   const source = `
     const INVALID_IDX = 0xffffffffu;
     ${surface_cache_source}
     @group(0) @binding(0) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn cs() {
-        let estimate = vec4<f32>(4.0, 2.0, 1.0, 16.0);
-        var base = 0u;
-        for (var frame = 10u; frame <= 14u; frame++) {
-            let elapsed = surface_cache_elapsed(frame, 5u);
-            let value = surface_cache_resolve(base, estimate, elapsed);
-            result[frame - 10u] = value.x;
-            if elapsed == 4u {
-                base = surface_cache_encode(value);
-            }
-        }
-    }
-  `;
-  const result = new Float32Array(5);
+      let mean = vec3<f32>(4.0,2.0,1.0);
+      let state = surface_cache_state(16u,37u,254u);
+      for(var i=0u;i<10u;i++){
+        result[i]=surface_cache_resolve(0u,mean,state,254u+i).x;
+      }
+      let endpoint=surface_cache_encode(vec3<f32>(1.0,0.5,0.25));
+      result[10]=surface_cache_resolve(endpoint,mean,surface_cache_state(16u,38u,263u),263u).x;
+      result[11]=f32(surface_cache_visit(surface_cache_state(16u,0x7ffffu+1u,600u)));
+    }`;
+  const result = new Float32Array(12);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
-  assert.deepEqual([...result.subarray(0, 4)], [0.25, 0.5, 0.75, 1]);
-  assert.ok(Math.abs(result[4] - 1.1875) < 0.005);
+  assert.deepEqual([...result.slice(0, 10)], [0, 0.25, 0.5, 0.75, 1, 1, 1, 1, 1, 1]);
+  assert.ok(Math.abs(result[10] - 1) < 0.005);
+  assert.equal(result[11], 0);
 });
 
 test("RTGI cache separates wall contacts, expires blockers and ignores parallel hits", () => {
@@ -1259,7 +1263,11 @@ function create_rtgi() {
       "\nRTGI;",
     {
       queueMicrotask,
-      SurfaceRadianceCache: class {},
+      SurfaceRadianceCache: class {
+        add_seed_pass(graph) {
+          graph.add_pass("surface_cache_seed", 1, {});
+        }
+      },
       GPUTextureUsage: {},
       GPUBufferUsage: {},
       RenderPassFlags: { Compute: 1 },
@@ -1397,10 +1405,12 @@ test("RTGI rotates three independent world-space streams and discards expired ob
   const ages = new Map();
   const bindings = new Map();
   const replayed = [];
+  const order = [];
   let frame = 0;
   const graph = {
     create_buffer: (config) => config.name,
     add_pass(name, flags, pass) {
+      order.push(name);
       if (name.endsWith("_replay")) replayed.push(ages.get(pass.inputs[7]));
       if (name === "rtgi_src_deposit") {
         const key = pass.bind_group_cache_key;
@@ -1413,8 +1423,10 @@ test("RTGI rotates three independent world-space streams and discards expired ob
   for (; frame < 12; frame++) {
     gi.output_config.force = frame === 8;
     replayed.length = 0;
+    order.length = 0;
     gi.bind_interval_history(graph, 13 * 11);
     gi.add_deposit_merge_and_shade(graph, {});
+    assert.ok(order.indexOf("surface_cache_seed") > order.indexOf("rtgi_src_shade"));
     const start = Math.max(frame >= 8 ? 8 : 0, frame - 3);
     assert.deepEqual(
       replayed.sort((a, b) => a - b),
