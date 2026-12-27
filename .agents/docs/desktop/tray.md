@@ -3,7 +3,7 @@
 Use `npm run devtop -- --tray` to try tray mode with the Vite development server.
 After a web build, `npx electron . --tray` also works without a dev server. A
 packaged executable accepts `--tray` as well. Set `enabled: true` in
-[`desktop/config.js`](../../desktop/config.js) before `npm run buildtop` or
+[`desktop/config.js`](../../../desktop/config.js) before `npm run buildtop` or
 `npm run make` to make tray mode the default for your release. Regular desktop
 launches remain windowed by default. Smoke launches always use their normal test
 window, regardless of tray settings.
@@ -31,7 +31,7 @@ device-independent pixels. Set `icon` to an app-relative image path (if you
 change the path, include the new file in `build.files` in `package.json`).
 `open_label` and `quit_label` set the text of the native tray menu.
 
-[`example/tray_panel.js`](../../example/tray_panel.js) draws with Sundown's
+[`example/tray_panel.js`](../../../example/tray_panel.js) draws with Sundown's
 immediate-mode 2D widgets. It uses Canvas 2D and redraws on demand, without
 starting a scene or requesting a WebGPU device. You can preview it in a browser
 by adding `?tray=1` to the dev server URL. Your panel can also run a normal

@@ -1973,7 +1973,7 @@ export function image(config = {}) {
  *   placeholder_color: Optional color override for the placeholder text.
  *   blur_on_click_away: Remove focus when a click lands outside the field.
  *
- * @returns {object} The updated state { value, isFocused }.
+ * @returns {object} The updated state { value, caret, is_focused }.
  */
 export function input(name, config = {}) {
   config.widget_id = UIContext.get_unique_id();
@@ -1981,11 +1981,16 @@ export function input(name, config = {}) {
   if (!UIContext.input_field_state[name]) {
     UIContext.input_field_state[name] = {
       value: config.value || "",
+      caret: config.value?.length ?? 0,
       is_focused: false,
     };
   }
 
   const field_state = UIContext.input_field_state[name];
+  field_state.caret = Math.min(
+    field_state.caret ?? field_state.value.length,
+    field_state.value.length
+  );
 
   const container_index = UIContext.layout_stack.peek();
   const container =
@@ -2066,37 +2071,36 @@ export function input(name, config = {}) {
       const key = UIContext.keyboard_events.get(i);
       if (key.consumed) continue;
 
-      let action_callback = null;
-      if (key.key === InputKey.K_Backspace) {
-        action_callback = () => {
-          field_state.value = field_state.value.slice(0, -1);
-        };
-      } else if (InputKeyToPrintableString[key.key]) {
-        action_callback = () => {
-          const base_str = InputKeyToPrintableString[key.key];
-          if (!base_str) return;
+      InputProvider.consume_action(key.key);
+      InputProvider.consume_state(key.key);
 
-          // Avoid inserting characters when ctrl/alt are held (reserved for shortcuts)
-          if (ctrl_down || alt_down) return;
-
-          let out = base_str;
+      if (key.first || (key.held && now - key.last_change_time >= repeat_delay)) {
+        const { value, caret } = field_state;
+        if (key.key === InputKey.K_Left) {
+          field_state.caret = Math.max(0, caret - 1);
+        } else if (key.key === InputKey.K_Right) {
+          field_state.caret = Math.min(value.length, caret + 1);
+        } else if (key.key === InputKey.K_Up) {
+          field_state.caret = 0;
+        } else if (key.key === InputKey.K_Down) {
+          field_state.caret = value.length;
+        } else if (key.key === InputKey.K_Backspace) {
+          if (caret > 0) {
+            field_state.value = value.slice(0, caret - 1) + value.slice(caret);
+            field_state.caret--;
+          }
+        } else if (InputKeyToPrintableString[key.key] && !ctrl_down && !alt_down) {
+          let out = InputKeyToPrintableString[key.key];
           if (out.length === 1 && shift_down) {
             out = shift_char_map[out] || out.toUpperCase();
           }
-
-          field_state.value += out;
-        };
-      }
-
-      if (action_callback) {
-        if (key.first || (key.held && now - key.last_change_time >= repeat_delay)) {
-          action_callback();
-          key.consumed = true;
+          field_state.value = value.slice(0, caret) + out + value.slice(caret);
+          field_state.caret += out.length;
+        } else {
+          continue;
         }
+        key.consumed = true;
       }
-
-      InputProvider.consume_action(key.key);
-      InputProvider.consume_state(key.key);
     }
   }
 
@@ -2121,7 +2125,7 @@ export function input(name, config = {}) {
       ctx.fillText(display_text, text_x, text_y);
 
       if (field_state.is_focused) {
-        const text_metrics = ctx.measureText(field_state.value);
+        const text_metrics = ctx.measureText(field_state.value.slice(0, field_state.caret));
         const caret_x = text_x + text_metrics.width;
         ctx.beginPath();
         ctx.moveTo(caret_x, y + 5);

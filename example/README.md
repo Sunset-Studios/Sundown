@@ -115,7 +115,7 @@ runs. A catalog lists IDs; it does not implement scene switching. To support
 one-process sequences later, add your own scene replacement/cleanup lifecycle.
 Before deleting the sample app, consult `run_smoke_sequence()` in `example/app.js`
 and the optional `example/scene_switcher.js`, or read the
-[generic protocol guide](../.agents/docs/smoke.md#application-integration-and-production-forks).
+[generic protocol guide](../.agents/docs/tools/smoke.md#application-integration-and-production-forks).
 
 ### 4. Make it your application
 

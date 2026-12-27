@@ -41,15 +41,14 @@ top-level `docs/` directory. Keep them in readable Markdown so humans can use
 the same reference material. This directory is hidden; include hidden paths
 when searching documentation.
 
-Read the guides relevant to the current task rather than loading every document.
-Keep guides consistent with implementation changes, and add new guides to this
-index so agents can discover them without scanning the repository.
-
-| Guide | Read when |
-| --- | --- |
-| [Runtime smoke checks](.agents/docs/smoke.md) | Changing diagnostics, application smoke catalogs, smoke lifecycle, Electron integration, or diagnostic reports. |
-| [Desktop tray mode](.agents/docs/desktop-tray.md) | Changing tray launch configuration, popup windows, or the tray example. |
-| [Split Radiance Cascades GI](.agents/docs/SRCGI.md) | Changing RTGI, Split Radiance Cascades shaders/orchestration, or the multi-bounce surface radiance cache. |
+For architecture questions start with the [context index](.agents/docs/INDEX.md),
+then the relevant overview. Read only the sections needed for the task. Verify
+missing or stale details against source outlines and narrow ranges. When changing
+documented implementations, update the affected guides and source fingerprints
+as described in the index. Register new guides there. Below `INDEX.md`, mirror the
+owning source directory, omitting `engine/src/` for engine modules. Use lowercase
+filenames and keep fingerprints beside their guides (e.g. `renderer/gi/rtgi.md`
+and `renderer/gi/rtgi.sha256`).
 
 ### Agent Skills
 

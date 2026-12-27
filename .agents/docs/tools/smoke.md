@@ -12,7 +12,7 @@ each scene still has its own report and deadline. The coding agent owns the
 inspect → targeted fix → rerun loop; the harness never edits code or retries.
 
 For an agent-driven repair loop, load the
-[smoke-repair skill](../skills/smoke-repair/SKILL.md). It defines the iteration
+[smoke-repair skill](../../skills/smoke-repair/SKILL.md). It defines the iteration
 budget, diagnostic triage, targeted-fix safeguards and verification criteria.
 The skill enables scene switching by default. For example: “Use smoke-repair for
 all configured scenes, with at most three repair iterations,” or “Use smoke-repair

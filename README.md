@@ -62,7 +62,7 @@ On a fresh checkout, skip `app:init` and run `npm run dev` for the browser or
 Press **H** in an interactive sample to hide or show the Scene settings panel.
 To try the tray-first sample, run `npm run devtop -- --tray`, then click the tray
 icon on macOS or Windows, or choose **Open panel** from the tray menu on Linux.
-See the [desktop tray guide](.agents/docs/desktop-tray.md) to ship your own tray app.
+See the [desktop tray guide](.agents/docs/desktop/tray.md) to ship your own tray app.
 
 ```sh
 npm run smoke:example -- --list
@@ -71,7 +71,7 @@ npm run smoke:example -- --scene-switching
 
 The sample suite supports both isolated runs and scene switching in one Electron
 process. See the [sample guide](example/README.md) for sample-specific commands and
-the [smoke testing guide](.agents/docs/smoke.md) for custom catalogs, scene filters,
+the [smoke testing guide](.agents/docs/tools/smoke.md) for custom catalogs, scene filters,
 and report details.
 
 ## Features
