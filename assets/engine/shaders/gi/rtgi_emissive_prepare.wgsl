@@ -196,7 +196,18 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                     let cell = first + vec3<i32>(x, y, z);
                     let offset = vec3<u32>(cell - base);
                     let i = layer * 27u + offset.z * 9u + offset.y * 3u + offset.x;
-                    let bucket = rtgi_emitter_bucket(cell, width);
+                    let key = rtgi_emitter_key(cell, width);
+                    var bucket = INVALID_IDX;
+                    for (var probe = 0u; probe < RTGI_EMITTER_HASH_PROBES; probe++) {
+                        let candidate = rtgi_emitter_bucket(key, probe);
+                        let tag = ray_work[buckets + candidate + 1u].b.x;
+                        if tag == key {
+                            bucket = candidate;
+                            break;
+                        }
+                        if tag == 0u { break; }
+                    }
+                    if bucket == INVALID_IDX { continue; }
                     var keys = ray_work[buckets + bucket].a;
                     if keys.x == 0u {
                         continue;

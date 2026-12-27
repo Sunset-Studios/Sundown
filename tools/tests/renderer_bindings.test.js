@@ -1010,6 +1010,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   work.fill(0x01000000, 2 * words, 3 * words + 3);
   work[2 * words] = 1;
   work[3 * words + 3] = 2;
+  work[3 * words + 4] = 1; // Cell tag with the deterministic hash stub.
   const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_candidates", 1, {
     0: { 0: work, 1: result },
@@ -1348,6 +1349,9 @@ function create_rtgi() {
       GPUTextureUsage: {},
       GPUBufferUsage: {},
       RenderPassFlags: { Compute: 1 },
+      CVarSystem: { get: () => 0 },
+      EngineCVars: { Renderer: { DebugDraw: "debug_draw" } },
+      DebugDrawType: { RTGI_Probes: -1 },
     }
   );
   return new RTGI();
@@ -2468,4 +2472,98 @@ test("RTGI planar phase addresses stay identical across nested camera shells", (
   for (let i = 1; i < 5; i++)
     assert.deepEqual([...result.slice(i * 4, i * 4 + 4)], [...result.slice(0, 4)]);
   assert.deepEqual([...result.slice(20)], new Array(20).fill(0));
+});
+
+test("RTGI emissive cells with structured signed-coordinate aliases get different keys", () => {
+  const shader_dir = new URL("../../assets/engine/shaders/", import.meta.url);
+  const emissive = readFileSync(new URL("gi/rtgi_emissive_common.wgsl", shader_dir), "utf8");
+  // Execute the production expressions using exact integer multiplication.
+  // The CPU WGSL interpreter rounds large u32 products through JS doubles.
+  const hash = (x) => {
+    x ^= x >>> 16;
+    x = Math.imul(x, 0x85ebca6b);
+    x ^= x >>> 13;
+    x = Math.imul(x, 0xc2b2ae35);
+    return (x ^ (x >>> 16)) >>> 0;
+  };
+  const key_body = emissive
+    .slice(emissive.indexOf("fn rtgi_emitter_key("), emissive.indexOf("fn rtgi_emitter_bucket("))
+    .replace(/^fn rtgi_emitter_key[^\{]+/, "function key(cell, width)")
+    .replace("bitcast<vec3<u32>>(cell)", "cell")
+    .replace(/(0x[0-9a-f]+|\d+)u\b/g, "$1");
+  const key = runInNewContext(
+    `(function(hash,select,RTGI_LARGE_EMITTER_CELL_SIZE){${key_body};return key;})`
+  )(hash, (a, b, c) => (c ? b : a), 32);
+  const cells = [
+    [0, 0, -1],
+    [-2, 0, 1],
+    [0, 0, -2],
+    [-4, 0, 2],
+    [0, 0, 0],
+  ].map(([x, y, z]) => ({ x, y, z }));
+  const old_bucket = ({ x, y, z }) =>
+    hash(x ^ Math.imul(y, 0x9e3779b9) ^ Math.imul(z, 0x85ebca6b)) % 4096;
+  assert.equal(old_bucket(cells[0]), old_bucket(cells[1]));
+  assert.equal(old_bucket(cells[2]), old_bucket(cells[3]));
+  const keys = cells.map((cell) => key(cell, 6) >>> 0);
+  assert.equal(new Set(keys).size, 5);
+  assert.ok(keys.every((k) => k !== 0));
+  assert.notEqual(keys[4], key(cells[4], 32) >>> 0);
+  const prepare = readFileSync(new URL("gi/rtgi_emissive_prepare.wgsl", shader_dir), "utf8");
+  assert.match(prepare, /let tag = ray_work\[buckets \+ candidate \+ 1u\]\.b\.x/);
+  assert.match(prepare, /if tag == key/);
+  assert.match(prepare, /if tag == 0u/);
+});
+
+test("RTGI emissive bucket collision and weak CAS keep distinct cell reservations reachable", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_bin.wgsl", import.meta.url),
+    "utf8"
+  );
+  // Execute actual insertion control flow with an intentionally shared starting
+  // bucket and a spurious CAS failure to test the early-empty lookup invariant.
+  const s = source.slice(
+    source.indexOf("    var start = INVALID_IDX;"),
+    source.indexOf("    let seed = hash(light.triangle")
+  );
+  assert.ok(s.includes("atomicCompareExchangeWeak"));
+  const body = s
+    .replace(
+      "let base = arrayLength(&reservoirs) - RTGI_EMITTER_RECORDS * RTGI_EMITTER_RECORD_WORDS;",
+      "let base = 0;"
+    )
+    .replace("atomicCompareExchangeWeak(&reservoirs[tag], 0u, key)", "cas(tag,key)")
+    .replace("if start == INVALID_IDX { return; }", "return start;")
+    .replace(/(\d)u\b/g, "$1")
+    .replace(/if ([^\n{]+) \{/g, "if ($1) {");
+  const insert = runInNewContext(
+    `(function(key,cas,rtgi_emitter_bucket,RTGI_EMITTER_RECORD_WORDS,RTGI_EMITTER_TAG_WORD,RTGI_EMITTER_HASH_PROBES,INVALID_IDX) {${body}})`
+  );
+  const tags = new Map();
+  const attempts = [];
+  let fail = true;
+  const cas = (tag, key) => {
+    attempts.push(tag);
+    const old_value = tags.get(tag) || 0;
+    if (!old_value && fail && key === 17) {
+      fail = false;
+      return { exchanged: false, old_value };
+    }
+    if (old_value) return { exchanged: false, old_value };
+    tags.set(tag, key);
+    return { exchanged: true, old_value };
+  };
+  const bucket = (_key, probe) => 2 * probe;
+  const allocate = (key) => insert(key, cas, bucket, 8, 12, 8, 0xffffffff);
+  assert.equal(allocate(17), 0);
+  assert.deepEqual(attempts, [12, 12]);
+  assert.equal(allocate(39), 16);
+  assert.equal(allocate(17), 0);
+  assert.equal(tags.get(12), 17);
+  assert.equal(tags.get(28), 39);
+  // Persistent spurious failures must not allow insertion past an empty tag.
+  assert.equal(
+    insert(55, () => ({ exchanged: false, old_value: 0 }), bucket, 8, 12, 8, 0xffffffff),
+    0xffffffff
+  );
 });
