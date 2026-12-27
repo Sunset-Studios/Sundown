@@ -50,7 +50,12 @@ fn prepare_ray(local_index: u32) -> u32 {
     var lod_error = 0.0;
     var pixel: vec2<i32>;
     if batch.cache_mode != 0u {
-        source_index = surface_cache_update_index(local_index, params);
+        let offset = surface_cache_queue_offset(local_index, atomicLoad(&tickets[0]), atomicLoad(&tickets[1]), params.cell_count);
+        if offset == INVALID_IDX {
+            ray_work[local_index].a.x = RTGI_INACTIVE;
+            return INACTIVE_BIN;
+        }
+        source_index = atomicLoad(&tickets[offset]);
         let lease = cells[source_index].lease & SURFACE_CACHE_FRAME_MASK;
         if !surface_cache_is_live(lease, params) {
             ray_work[local_index].a.x = RTGI_INACTIVE;
@@ -102,12 +107,13 @@ fn prepare_ray(local_index: u32) -> u32 {
         emitter_sequence = indices.y;
         light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
     } else {
-        let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
-        let seed = hash(source_index);
+        let visit = surface_cache_visit(cells[source_index].sample_state);
+        let sequence_key = source_index ^ cells[source_index].checksum;
+        let seed = hash(sequence_key);
         emitter_sequence = seed + visit;
         let bits = surface_cache_direction_bits(seed, visit);
         let sample_uv = vec2<f32>(uint_to_normalized_float(bits.x), uint_to_normalized_float(bits.y));
-        light_sample = uint_to_normalized_float(surface_cache_light_bits(source_index, visit));
+        light_sample = uint_to_normalized_float(surface_cache_light_bits(sequence_key, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
     }
     let origin = rtgi_origin(position, normal, correction) + normal * lod_error;

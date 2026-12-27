@@ -37,7 +37,8 @@ struct SurfaceCacheCell {
     position: vec3<f32>,
     filtered: u32,
     key: vec4<i32>,
-    irradiance: vec4<f32>, // RGB = irradiance / pi, w = temporal sample count
+    irradiance: vec3<f32>, // irradiance / pi
+    sample_state: u32,
 };
 
 struct SurfaceCacheWritableCell {
@@ -48,7 +49,8 @@ struct SurfaceCacheWritableCell {
     position: vec3<f32>,
     filtered: u32,
     key: vec4<i32>,
-    irradiance: vec4<f32>,
+    irradiance: vec3<f32>,
+    sample_state: u32,
 };
 
 // Cache setup: origin / lease, then packed normal and source cell level.
@@ -192,20 +194,40 @@ fn src_decode_signed_radiance(packed: u32) -> vec3<f32> {
     return vec3<f32>(src_decode_signed_channel(packed), src_decode_signed_channel(packed >> 8u), src_decode_signed_channel(packed >> 16u)) * scale;
 }
 
-// Reach the first estimate in one slice instead of treating empty history as black.
-// Ease into the mature 25% response over the first four observations.
-// Confidence weights LOD interpolation, not the radiance of a valid sample.
-fn surface_cache_resolve(filtered: u32, estimate: vec4<f32>, elapsed: u32) -> vec3<f32> {
-    // Follow the running mean directly for the first four visits.
-    let visits = clamp(estimate.w * 0.25, 1.0, 4.0);
-    let response = f32(elapsed) / (f32(SURFACE_CACHE_UPDATE_SLICES) * visits);
-    return mix(surface_cache_decode(filtered), estimate.xyz, response);
+// Keep actual visit ordinal separate from effective irradiance history.
+// The 64-byte cell retains its RGBE endpoint and stores count (5 bits),
+// actual visit ordinal (19 bits), and last update frame (8 bits).
+fn surface_cache_count(state: u32) -> u32 { return state & 31u; }
+fn surface_cache_visit(state: u32) -> u32 { return (state >> 5u) & 0x7ffffu; }
+fn surface_cache_state(count: u32, visit: u32, frame: u32) -> u32 {
+    return min(count, 31u) | ((visit & 0x7ffffu) << 5u) | ((frame & 255u) << 24u);
 }
 
-// Ray shading precedes the current slice update, so a matching slice is four
-// frames old. Post-feedback debug reads use the next shading frame.
-fn surface_cache_elapsed(frame: u32, index: u32) -> u32 {
-    return 1u + ((frame - index - 1u) % SURFACE_CACHE_UPDATE_SLICES);
+// The interpolation follows actual completed observations, not a nominal
+// round-robin phase. A preempted or cold update cannot restart a fade.
+fn surface_cache_resolve(filtered: u32, irradiance: vec3<f32>, state: u32, frame: u32) -> vec3<f32> {
+    let count = surface_cache_count(state);
+    if count == 0u { return vec3<f32>(0.0); }
+    if count == 1u { return irradiance; }
+    let elapsed = min((frame - (state >> 24u)) & 255u, SURFACE_CACHE_UPDATE_SLICES);
+    let visits = clamp(f32(count) * 0.25, 1.0, 4.0);
+    let response = f32(elapsed) / (f32(SURFACE_CACHE_UPDATE_SLICES) * visits);
+    return mix(surface_cache_decode(filtered), irradiance, response);
+}
+
+fn surface_cache_accumulate(previous: vec3<f32>, count: u32, incoming: vec3<f32>, history_limit: f32) -> vec4<f32> {
+    let weight = min(f32(count) + 1.0, history_limit);
+    return vec4<f32>(mix(previous, incoming, 1.0 / weight), weight);
+}
+
+fn surface_cache_can_seed(state: u32) -> bool {
+    let count = surface_cache_count(state);
+    return count <= 4u && count == surface_cache_visit(state);
+}
+
+fn surface_cache_seed_estimate(previous: vec3<f32>, count: u32, prior: vec3<f32>) -> vec4<f32> {
+    let weight = 4.0 + f32(count);
+    return vec4<f32>(mix(prior, previous, f32(count) / weight), weight);
 }
 
 // Pack a transverse plane facing the anchor into the former padding word.
@@ -254,8 +276,25 @@ fn surface_cache_probe(hash_value: u32, probe: u32, cell_count: u32) -> u32 {
     return (hash_value + ((probe * (probe + 1u)) >> 1u)) % cell_count;
 }
 
-fn surface_cache_update_index(local_index: u32, params: SurfaceCacheParams) -> u32 {
-    return (local_index * SURFACE_CACHE_UPDATE_SLICES) + (params.frame % SURFACE_CACHE_UPDATE_SLICES);
+// Return the disjoint queue class or the inactive sentinel.
+fn surface_cache_queue_class(index: u32, lease: u32, state: u32, params: SurfaceCacheParams) -> u32 {
+    if !surface_cache_is_live(lease & SURFACE_CACHE_FRAME_MASK, params) { return 2u; }
+    let count = surface_cache_count(state);
+    let overdue = ((params.frame - (state >> 24u)) & 255u) > 2u * SURFACE_CACHE_UPDATE_SLICES;
+    if count == 0u || (surface_cache_visit(state) == 0u && count < 16u) || overdue { return 0u; }
+    return select(2u, 1u, index % SURFACE_CACHE_UPDATE_SLICES == params.frame % SURFACE_CACHE_UPDATE_SLICES);
+}
+
+// The cold prefix preempts, but never increases, the existing slice budget.
+fn surface_cache_queue_offset(local_index: u32, cold_count: u32, mature_count: u32, cell_count: u32) -> u32 {
+    if local_index < cold_count {
+        return 2u + local_index;
+    }
+    let mature_index = local_index - cold_count;
+    if mature_index < mature_count {
+        return 2u + cell_count + mature_index;
+    }
+    return INVALID_IDX;
 }
 
 // Visit each sixteenth of the light CDF once per history window. Scramble

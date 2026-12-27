@@ -572,6 +572,7 @@ export class RTGI {
       this.shade_pass,
       this.dispatch_screen
     );
+    this.radiance_cache.add_seed_pass(graph, frame, screen ? frame.output : frame.history);
     if (screen) this.add_resolve_passes(graph, frame);
   }
 

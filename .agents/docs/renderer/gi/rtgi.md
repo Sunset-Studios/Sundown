@@ -10,7 +10,7 @@ Use one task row below, then read just the matching Stage heading in [srcgi.md](
 
 ## Frame order
 
-Allocate probes, trace pixel batches, then update the persistent cache. Clear active cascade ranges, replay prior intervals, deposit current rays, then merge C3 down to C0 and bake the atlas. Stage 4a describes replay, not a pass after deposit. Raw cascade debug returns after deposit instead of merging. See [dataflow](srcgi.md#4-visual-dataflow).
+Allocate probes, trace pixel batches, then schedule cold and mature cache updates within the existing slice limit. Clear active cascade ranges, replay prior intervals, deposit current rays, then merge C3 down to C0 and bake the atlas. Stage 4a describes replay, not a pass after deposit. After normal RC resolve, seed compatible visible cold cache anchors from the current resolved irradiance. Raw cascade debug returns after deposit instead of merging or seeding. See [dataflow](srcgi.md#4-visual-dataflow).
 
 **Shader map** (all names in this table relative to `assets/engine/shaders/gi/`):
 
@@ -19,7 +19,7 @@ Allocate probes, trace pixel batches, then update the persistent cache. Clear ac
 | Probe keys, shell transitions, allocation (0–1) | `RTGI.add_probe_init`, `rtgi_src_clear` | `src_common.wgsl`, `src_receiver.wgsl`, `src_init_c0.wgsl`, `src_insert_c0.wgsl`, `src_expand_c0.wgsl`, `src_init_parent.wgsl`, `src_lookup.wgsl` |
 | Pixel dispatch, hits and lighting (2) | `SurfaceCacheTraceBatch.add_passes`, `RayTraceBatch.add_trace` / `add_shade` | `surface_cache_prepare.wgsl`, `rtgi_ray.wgsl`, `rtgi_trace.wgsl`, `rtgi_shade.wgsl` |
 | Emissive sampling and weights (2–3) | `SurfaceRadianceCache.begin_frame` bins once; `emissive_pass` runs between trace and shade per batch | `rtgi_emissive_bin.wgsl`, `rtgi_emissive_common.wgsl`, `rtgi_emissive_prepare.wgsl` |
-| Multi-bounce leaks, stale cells, leases (3) | `SurfaceRadianceCache.add_passes`, `surface_cache_publish` | `surface_cache_common.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_publish.wgsl`, `surface_cache_debug.wgsl` |
+| Multi-bounce leaks, stale cells, leases (3) | `SurfaceRadianceCache.add_passes`, `surface_cache_publish` | `surface_cache_common.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_schedule.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_publish.wgsl`, `surface_cache_seed.wgsl`, `surface_cache_debug.wgsl` |
 | World history and ray splitting (4–4a) | `bind_interval_history`, replay before `rtgi_src_deposit`, then `rtgi_src_save_keys` | `src_clear_active.wgsl`, `src_interval.wgsl`, `src_replay.wgsl`, `src_deposit.wgsl` |
 | Raw probes vs merged atlas (5–6) | `set_cascade_debug` branches after deposit, before merge | `src_debug.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_resolve_c0_atlas.wgsl` |
 | Reconstruction and screen history (7) | `rtgi_src_shade`, `add_resolve_passes` | `src_lookup.wgsl`, `src_shade.wgsl`, `src_resolve.wgsl` |
