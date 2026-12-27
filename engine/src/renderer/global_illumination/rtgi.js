@@ -202,8 +202,8 @@ export class RTGI {
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
       shader_setup: init_parent_shader,
-      inputs: Array(6),
-      outputs: Array(4),
+      inputs: Array(7),
+      outputs: Array(5),
       execute: (graph, frame_data) =>
         graph
           .get_physical_pass(frame_data.current_pass)
@@ -345,7 +345,7 @@ export class RTGI {
 
     const pixel_count = width * height;
     this.indices_config.force = force_recreate;
-    this.indices_config.size = pixel_count;
+    this.indices_config.size = 2 * pixel_count;
     frame.ray_indices = graph.create_buffer(this.indices_config);
     frame.extra_c0_counts = graph.create_buffer(this.extra_c0_counts_config);
     frame.baseline_c0_counter = graph.create_buffer(this.baseline_c0_counter_config);
@@ -445,6 +445,7 @@ export class RTGI {
       pass.inputs[3] = this.counters[level];
       pass.inputs[4] = pass.outputs[2] = this.counters[level + 1];
       pass.inputs[5] = pass.outputs[3] = frame.ray_ranges;
+      pass.inputs[6] = pass.outputs[4] = frame.extra_c0_counts;
       graph.add_pass(pass.name, RenderPassFlags.Compute, pass, pass.execute);
     }
   }

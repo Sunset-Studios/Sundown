@@ -8,6 +8,7 @@
 @group(1) @binding(4) var<storage, read_write> dst_counter: SrcCounterAtomic;
 
 @group(1) @binding(5) var<storage, read_write> ranges: SrcRayRanges;
+@group(1) @binding(6) var<storage, read_write> tickets: array<atomic<u32>>;
 
 fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
     let kh = src_probe_key_hash(grid, lod);
@@ -84,5 +85,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if level == 0u {
         atomicStore(&ranges.cursor[slot], src_lattice_origin(p));
+        let generic = ((p.lod >> 4u) & 3u) == 0u;
+        if generic {
+            atomicStore(&tickets[slot], src_probe_key_hash(p.grid, p.lod).x);
+        }
     }
 }

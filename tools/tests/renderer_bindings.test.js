@@ -713,7 +713,7 @@ test("RTGI allocates primary probes before either kind of secondary shell suppor
   assert.deepEqual([...result], [43, 0, 7, 0, 0, 3, 4, 0]);
 });
 
-test("RTGI leaf lattice is independent of issue order and tracks integer camera pans", () => {
+test("RTGI planar lattice tracks camera pans and generic tickets keep light sequences separate", () => {
   const prepare = readFileSync(
     new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url),
     "utf8"
@@ -723,24 +723,48 @@ test("RTGI leaf lattice is independent of issue order and tracks integer camera 
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
     ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec2<u32>>;
     @compute @workgroup_size(1) fn check(){
       let pixel = vec2<i32>(7, 4);
       let pan = vec2<i32>(-9, 3);
-      ray_indices[0] = src_ray_sequence(0u, pixel);
-      ray_indices[1] = src_ray_sequence(1u, pixel + vec2<i32>(1, 0));
-      ray_indices[2] = src_ray_sequence(2u, pixel);
-      ray_indices[3] = src_ray_sequence(3u, pixel + pan) - src_lattice_index(pan);
-      ray_indices[4] = src_ray_sequence(4u, pixel);
-      ray_indices[5] = src_ray_sequence(5u, pixel);
+      result[0] = src_ray_sequence(0u, pixel);
+      result[1] = src_ray_sequence(1u, pixel + vec2<i32>(1, 0));
+      result[2] = src_ray_sequence(2u, pixel);
+      result[3] = src_ray_sequence(3u, pixel + pan) - vec2<u32>(src_lattice_index(pan));
+      result[4] = src_ray_sequence(4u, pixel);
+      result[5] = src_ray_sequence(5u, pixel);
+      result[6] = src_ray_sequence(6u, pixel);
+      result[7] = src_ray_sequence(7u, pixel + vec2<i32>(2, 0));
+      result[8] = src_ray_sequence(8u, pixel + vec2<i32>(0, 1));
     }`;
   const ranges = new Uint32Array(352256 + 88064 + 3);
-  const pixels = new Uint32Array([0, 0, 0, 0, 1, 0xffffffff]);
+  const pixels = new Uint32Array([0, 0, 0, 0, 1, 0xffffffff, 0x80000002, 0x80000002, 0x80000002]);
+  const tickets = new Uint32Array([0, 0, 777]);
+  const counter = new Uint32Array(12);
+  const result = new Uint32Array(18);
   ranges.set([113, 217, 42]);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
-    1: { 8: ranges, 9: pixels },
+    0: { 0: result },
+    1: { 8: ranges, 9: pixels, 10: tickets, 11: counter },
   });
-  const first = pixels[0];
-  assert.deepEqual([...pixels], [first, first + 1, first, first, first + 104, 5]);
+  const first = result[0];
+  assert.deepEqual(
+    [...result.slice(0, 12)],
+    [first, first, first + 1, first + 1, first, first, first, first, first + 104, first + 104, 5, 5]
+  );
+  const legacy = first - 113 + 42;
+  assert.deepEqual([...result.slice(12)], [777, legacy, 778, legacy + 2, 779, legacy + 34364]);
+  assert.equal(tickets[2], 780);
+  counter[0] = 65537;
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
+    0: { 0: result },
+    1: { 8: ranges, 9: pixels, 10: tickets, 11: counter },
+  });
+  assert.deepEqual(
+    [...result.slice(12)],
+    [legacy, legacy, legacy + 2, legacy + 2, legacy + 34364, legacy + 34364]
+  );
+  assert.equal(tickets[2], 780);
   assert.equal(ranges[0], 113);
 });
 
@@ -2212,6 +2236,84 @@ test("hybrid path tracing offsets primary rays beyond visibility mesh error", ()
   assert.match(shade, /origin_tmin = vec4<f32>\(spawn_origin, 0.0001\)/);
   assert.match(shade, /shadow_origin = vec4<f32>\(spawn_origin, 0.0001\)/);
   assert.match(shade, /dot\(spawn_normal, next_dir\) > 0.0/);
+});
+
+test("RTGI probe position uses only a reliable physical receiver plane", () => {
+  const receiver_source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_receiver.wgsl", import.meta.url),
+    "utf8"
+  );
+  const helper = receiver_source.slice(
+    receiver_source.indexOf("fn src_probe_position"),
+    receiver_source.indexOf("// Probe identity")
+  );
+  const source = `
+    struct SrcReceiver { normal: vec3<f32>, planar: bool }
+    struct SrcLod { base: u32, blend: f32 }
+    struct TestView { projection_jitter: vec4<f32> }
+    struct TestFrame { view_index: u32 }
+    var<private> view_buffer: array<TestView,1>;
+    var<private> frame_info: TestFrame;
+    fn src_select_lod(p:vec3<f32>,n:vec3<f32>,h:u32,c:bool)->SrcLod { return SrcLod(0u,0.0); }
+    fn src_spacing(level:u32,lod:u32)->f32 { return 1.0; }
+    fn src_unjittered_position(p:vec2<i32>,size:vec2<u32>,pos:vec3<f32>,n:vec3<f32>,spacing:f32)->vec3<f32> { return pos+n*0.25; }
+    ${helper}
+    @group(0) @binding(0) var<storage,read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      view_buffer[0].projection_jitter=vec4<f32>(0.1,0.0,0.0,0.0);
+      let pos=vec3<f32>(2,3,4);
+      result[0]=vec4<f32>(src_probe_position(vec2<i32>(0),vec2<u32>(8),pos,SrcReceiver(vec3<f32>(1,0,0),false)),1);
+      result[1]=vec4<f32>(src_probe_position(vec2<i32>(0),vec2<u32>(8),pos,SrcReceiver(vec3<f32>(0,1,0),true)),1);
+    }`;
+  const result = new Float32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [2, 3, 4, 1, 2, 3.25, 4, 1]);
+  for (const name of [
+    "src_init_c0",
+    "src_deposit",
+    "src_shade",
+    "src_debug",
+    "surface_cache_prepare",
+  ]) {
+    const shader = readFileSync(
+      new URL(`../../assets/engine/shaders/gi/${name}.wgsl`, import.meta.url),
+      "utf8"
+    );
+    assert.match(shader, /src_probe_position\([^;]*, receiver\)/);
+  }
+});
+
+test("RTGI local emitter control variate preserves signed visibility and material residuals", () => {
+  const helpers = readFileSync(
+    new URL("../../assets/engine/shaders/gi/surface_cache_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const functions = helpers.slice(
+    helpers.indexOf("fn rtgi_local_unoccluded"),
+    helpers.indexOf("// Reach the first estimate")
+  );
+  const source = `
+    const PI=3.141592653589793;
+    ${functions}
+    @group(0) @binding(0) var<storage,read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      let proxy=vec3<f32>(100.0,20.0,0.0);
+      let base=rtgi_local_unoccluded(proxy,PI*0.4,1.0,1.0);
+      result[0]=vec4<f32>(base+rtgi_local_visible_residual(proxy*0.4,proxy,0.4,1.0),1.0);
+      result[1]=vec4<f32>(base-rtgi_local_blocked(proxy,0.4,1.0),1.0);
+      result[2]=vec4<f32>(base+rtgi_local_visible_residual(vec3<f32>(32.0,4.0,0.0),proxy,0.4,1.0),1.0);
+      result[3]=vec4<f32>(src_decode_signed_radiance(src_encode_signed_radiance(vec3<f32>(-8.0,4.0,-2.0))),1.0);
+    }`;
+  const result = new Float32Array(16);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  for (let i = 0; i < 12; i++)
+    assert.ok(Math.abs(result[i] - [40, 8, 0, 1, 0, 0, 0, 1, 32, 4, 0, 1][i]) < 1e-4);
+  assert.ok(
+    Math.abs(result[12] + 8) < 0.15 &&
+      Math.abs(result[13] - 4) < 0.15 &&
+      Math.abs(result[14] + 2) < 0.15,
+    JSON.stringify([...result])
+  );
 });
 
 test("RTGI probe addresses are invariant to shading-normal details on a known plane", () => {

@@ -116,12 +116,12 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     this.cache_mode = cache_mode;
     this.feedback_pass = {
       shader_setup: feedback_shader,
-      inputs: Array(7),
-      outputs: Array(1),
+      inputs: Array(8),
+      outputs: Array(2),
       b_force_keep_pass: true,
     };
     this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_prepare`;
-    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(10), outputs: Array(3) };
+    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(12), outputs: Array(4) };
     this.execute_prepare = (graph, frame_data) =>
       graph
         .get_physical_pass(frame_data.current_pass)
@@ -148,6 +148,8 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     prepare[7] = frame.albedo;
     prepare[8] = this.prepare_pass.outputs[1] = frame.ray_ranges;
     prepare[9] = this.prepare_pass.outputs[2] = frame.ray_indices;
+    prepare[10] = this.prepare_pass.outputs[3] = frame.extra_c0_counts;
+    prepare[11] = frame.baseline_c0_counter;
     graph.add_pass(
       this.prepare_name,
       RenderPassFlags.Compute,
@@ -181,6 +183,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     feedback[4] = frame.depth;
     feedback[5] = frame.normal;
     feedback[6] = frame.motion;
+    feedback[7] = this.feedback_pass.outputs[1] = frame.ray_indices;
     this.feedback_pass.outputs[0] = cache.cells;
     graph.add_pass(this.feedback_name, RenderPassFlags.Compute, this.feedback_pass, this.execute);
   }
@@ -262,7 +265,7 @@ export class SurfaceRadianceCache {
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
     const ray_capacity = Math.max(
       2 * this.update_batch.data[1],
-      2 * Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
+      3 * Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
     );
     // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
     const work_size =

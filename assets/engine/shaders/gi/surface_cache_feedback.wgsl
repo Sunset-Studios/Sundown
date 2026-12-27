@@ -10,6 +10,7 @@
 @group(1) @binding(4) var depth_texture: texture_2d<f32>;
 @group(1) @binding(5) var normal_texture: texture_2d<f32>;
 @group(1) @binding(6) var motion_texture: texture_2d<f32>;
+@group(1) @binding(7) var<storage, read_write> receiver_samples: array<u32>;
 
 fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: u32, level: u32) {
     let width = surface_cache_width(params.cell_size, level);
@@ -106,6 +107,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if batch.cache_mode == 0u {
         surface_cache_observe_receiver(batch.start + local_index);
+        receiver_samples[params.resolution.x * params.resolution.y + batch.start + local_index] = src_encode_signed_radiance(bitcast<vec3<f32>>(ray_work[batch.size + local_index].a.xyz));
     }
     let work = ray_work[local_index];
     let lease = work.b.w & SURFACE_CACHE_FRAME_MASK;

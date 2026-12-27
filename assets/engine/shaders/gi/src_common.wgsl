@@ -1,6 +1,7 @@
 // World-space Split Radiance Cascades constants, layouts, and math helpers.
 
 const SRC_MAX_PROBES_0: u32 = 65536u;
+const SRC_GENERIC_TICKET_FLAG = 0x80000000u;
 const SRC_MAX_PROBES_1: u32 = 16384u;
 const SRC_MAX_PROBES_2: u32 = 4096u;
 const SRC_MAX_PROBES_3: u32 = 2048u;

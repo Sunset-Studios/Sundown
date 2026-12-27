@@ -13,12 +13,22 @@
 @group(1) @binding(7) var albedo_texture: texture_2d<f32>;
 @group(1) @binding(8) var<storage, read_write> ranges: SrcRayRanges;
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
+@group(1) @binding(10) var<storage, read_write> tickets: array<atomic<u32>>;
+@group(1) @binding(11) var<uniform> baseline_counter: SrcCounter;
 
-// Overlap pixels trace one ray from the base shell and deposit it into both.
-fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> u32 {
-    let slot = ray_indices[pixel_index];
-    if slot == INVALID_IDX { return hash(pixel_index); }
-    return atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
+// Generic probes collect contiguous R2 directions from a world-key seed,
+// while planar probes and both light samplers retain their projected lattice.
+// Under primary capacity overflow, uninitialized tickets are never consumed.
+fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec2<u32> {
+    let packed_slot = ray_indices[pixel_index];
+    if packed_slot == INVALID_IDX { return vec2<u32>(hash(pixel_index)); }
+    let slot = packed_slot & ~SRC_GENERIC_TICKET_FLAG;
+    let legacy = atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
+    let generic = (packed_slot & SRC_GENERIC_TICKET_FLAG) != 0u;
+    if generic && baseline_counter.probe_count <= SRC_MAX_PROBES_0 {
+        return vec2<u32>(atomicAdd(&tickets[slot],1u),legacy);
+    }
+    return vec2<u32>(legacy);
 }
 
 const INACTIVE_BIN = 64u;
@@ -76,20 +86,19 @@ fn prepare_ray(local_index: u32) -> u32 {
             depth_texture,
             motion_texture
         );
-        if receiver.planar {
-            position = src_probe_position(pixel, params.resolution, position, receiver.normal);
-        }
+        position = src_probe_position(pixel, params.resolution, position, receiver);
     }
 
     let normal = receiver.normal;
     var light_sample: f32;
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
-        let primary_index = src_ray_sequence(source_index, pixel);
+        let indices = src_ray_sequence(source_index, pixel);
+        let primary_index = indices.x;
         ray_indices[source_index] = primary_index;
         direction = src_primary_direction(primary_index, normal);
-        emitter_sequence = primary_index;
-        light_sample = uint_to_normalized_float(hash(primary_index ^ 0x2c1b3c6du));
+        emitter_sequence = indices.y;
+        light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
     } else {
         let visit = params.frame / SURFACE_CACHE_UPDATE_SLICES;
         let sequence = hash(source_index) + visit;
