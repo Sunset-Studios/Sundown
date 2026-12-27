@@ -618,8 +618,8 @@ test("RTGI planar shells respond to foreshortening and bound horizon coarsening"
       result[2] = src_plane_radius(1.0, vec2<f32>(span, 0.025));
       result[3] = src_plane_radius(1.0, vec2<f32>(span * 0.5, 0.125));
       let forward = vec3<f32>(0.6, 0.0, 0.8);
-      result[4] = src_plane_slope(forward * 6.0, forward, 1u, 12.0);
-      result[5] = src_plane_slope(forward * 6.0, forward, 2u, 6.0);
+      result[4] = src_plane_slope(forward * 6.0, 1u, 12.0);
+      result[5] = src_plane_slope(forward * 6.0, 2u, 6.0);
     }
   `;
   const result = new Float32Array(6);
@@ -631,14 +631,15 @@ test("RTGI planar shells respond to foreshortening and bound horizon coarsening"
   assert.equal(result[5], 1);
 });
 
-test("RTGI blends linearly into the next camera shell and stops at the maximum LOD", () => {
+test("RTGI preserves LOD0 blend and uses a smooth higher-shell transition", () => {
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check_shells(@builtin(global_invocation_id) id: vec3<u32>) {
       let upper = exp2(f32(id.x));
       for (var i = 0u; i <= 4u; i++) {
-        let lod = src_shell_lod(upper * (0.9 + f32(i) / 40.0));
+        let blend_start = select(0.9, 0.8, id.x > 0u);
+        let lod = src_shell_lod(upper * (blend_start + (1.0 - blend_start) * f32(i) / 4.0));
         result[id.x * 5u + i] = f32(lod.base) + lod.blend;
       }
     }
@@ -648,14 +649,12 @@ test("RTGI blends linearly into the next camera shell and stops at the maximum L
     0: { 0: result },
   });
   for (let shell = 0; shell < 16; shell++) {
-    assert.deepEqual(
-      [...result.subarray(shell * 5, shell * 5 + 5)],
-      [0, 0.25, 0.5, 0.75, 1].map((blend) => Math.min(15, shell + blend))
-    );
+    const expected = (shell === 0 ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.15625, 0.5, 0.84375, 1]).map((blend) => Math.min(15, shell + blend));
+    for (let i = 0; i < 5; i++) assert.ok(Math.abs(result[shell * 5 + i] - expected[i]) < 1e-5);
   }
 });
 
-test("RTGI keeps the original guarded ownership footprint under pressure", () => {
+test("RTGI guarded ownership covers the full transition footprint under pressure", () => {
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
@@ -664,7 +663,8 @@ test("RTGI keeps the original guarded ownership footprint under pressure", () =>
       let cell = SRC_BASE_SPACING / SRC_LOD0_DIST_1080P;
       for (var i = 0u; i < 4u; i++) {
         let reach = select(1.99, 2.01, i == 0u || i == 3u);
-        let radius = select(0.9 - 2.0 * cell * reach, 1.0 + cell * reach, i >= 2u);
+        let blend_start = select(0.9, 0.8, id.x > 0u);
+        let radius = select(blend_start - 2.0 * cell * reach, 1.0 + cell * reach, i >= 2u);
         let lod = src_observation_lod(radius * upper, cell);
         result[4u * id.x + i] = 2u * lod.base + u32(lod.blend);
       }
@@ -727,6 +727,55 @@ test("RTGI allocates primary probes before either kind of secondary shell suppor
   assert.deepEqual([...result], [43, 0, 7, 0, 0, 3, 4, 0]);
 });
 
+test("RTGI shell selection is independent of camera orientation at a fixed receiver", () => {
+  const source = `
+    struct TestView { view_position: vec4<f32>, view_direction: vec4<f32>, projection_matrix: mat4x4<f32> };
+    struct TestFrame { view_index: u32, resolution: vec2<f32> };
+    var<private> view_buffer: array<TestView,1>;
+    var<private> frame_info: TestFrame;
+    ${src_common}
+    @group(0) @binding(0) var<storage,read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      frame_info.resolution = vec2<f32>(640,360);
+      view_buffer[0].projection_matrix = mat4x4<f32>(vec4<f32>(1,0,0,0),vec4<f32>(0,1,0,0),vec4<f32>(0,0,1,-1),vec4<f32>(0,0,1,0));
+      let position = vec3<f32>(3,1,-7);
+      let n=vec3<f32>(0,1,0);
+      view_buffer[0].view_direction=vec4<f32>(0,0,-1,0);
+      let a=src_select_lod(position,n,360u,false);
+      let ac=src_select_lod(position,n,360u,true);
+      view_buffer[0].view_direction=vec4<f32>(0.6,0,-0.8,0);
+      let b=src_select_lod(position,n,360u,false);
+      let bc=src_select_lod(position,n,360u,true);
+      result[0]=f32(a.base); result[1]=a.blend; result[2]=f32(ac.base); result[3]=ac.blend;
+      result[4]=f32(b.base); result[5]=b.blend; result[6]=f32(bc.base); result[7]=bc.blend;
+    }`;
+  const result=new Float32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check",1,{0:{0:result}});
+  assert.deepEqual([...result.slice(0,4)],[...result.slice(4)]);
+  assert.ok(result[0]>0);
+});
+
+test("RTGI distant nested tickets cover every canonical angular stratum at all four cascade levels", () => {
+  const source = `
+    const PI=3.141592653589793;
+    ${src_common}
+    @group(0) @binding(0) var<storage,read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+      let n=vec3<f32>(0,1,0);
+      let d=src_stratified_direction(313u+id.x,n);
+      for(var level=0u;level<4u;level++){
+        result[id.x*4u+level]=src_dir_index(src_encode_sphere(d),level);
+      }
+    }`;
+  const result=new Uint32Array(4096);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check",1024,{0:{0:result}});
+  for(let level=0;level<4;level++){
+    const count=16*(4**level);
+    const unique=new Set(Array.from({length:count},(_,i)=>result[i*4+level]));
+    assert.equal(unique.size,count,`cascade ${level}`);
+  }
+});
+
 test("RTGI planar lattice tracks camera pans and generic tickets keep light sequences separate", () => {
   const prepare = readFileSync(
     new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url),
@@ -741,15 +790,15 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
     @compute @workgroup_size(1) fn check(){
       let pixel = vec2<i32>(7, 4);
       let pan = vec2<i32>(-9, 3);
-      result[0] = src_ray_sequence(0u, pixel);
-      result[1] = src_ray_sequence(1u, pixel + vec2<i32>(1, 0));
-      result[2] = src_ray_sequence(2u, pixel);
-      result[3] = src_ray_sequence(3u, pixel + pan) - vec2<u32>(src_lattice_index(pan));
-      result[4] = src_ray_sequence(4u, pixel);
-      result[5] = src_ray_sequence(5u, pixel);
-      result[6] = src_ray_sequence(6u, pixel);
-      result[7] = src_ray_sequence(7u, pixel + vec2<i32>(2, 0));
-      result[8] = src_ray_sequence(8u, pixel + vec2<i32>(0, 1));
+      result[0] = src_ray_sequence(0u, pixel).xy;
+      result[1] = src_ray_sequence(1u, pixel + vec2<i32>(1, 0)).xy;
+      result[2] = src_ray_sequence(2u, pixel).xy;
+      result[3] = src_ray_sequence(3u, pixel + pan).xy - vec2<u32>(src_lattice_index(pan));
+      result[4] = src_ray_sequence(4u, pixel).xy;
+      result[5] = src_ray_sequence(5u, pixel).xy;
+      result[6] = src_ray_sequence(6u, pixel).xy;
+      result[7] = src_ray_sequence(7u, pixel + vec2<i32>(2, 0)).xy;
+      result[8] = src_ray_sequence(8u, pixel + vec2<i32>(0, 1)).xy;
     }`;
   const ranges = new Uint32Array(352256 + 88064 + 3);
   const pixels = new Uint32Array([0, 0, 0, 0, 1, 0xffffffff, 0x80000002, 0x80000002, 0x80000002]);
@@ -780,6 +829,34 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
   );
   assert.equal(tickets[2], 780);
   assert.equal(ranges[0], 113);
+});
+
+test("RTGI distant direction mode agrees in prepare and deposit even on overflow or missing slots", () => {
+  const prepare = readFileSync(new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url), "utf8");
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    ${src_common}
+    fn hash(x: u32) -> u32 {return x;}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
+    @group(0) @binding(0) var<storage,read_write> result: array<vec4<u32>>;
+    @compute @workgroup_size(1) fn check() {
+      result[0]=vec4<u32>(src_ray_sequence(0u, vec2<i32>(0)),u32(src_use_stratified(8u,baseline_counter.probe_count)));
+      result[1]=vec4<u32>(src_ray_sequence(1u, vec2<i32>(0)),u32(src_use_stratified(8u,baseline_counter.probe_count)));
+      result[2]=vec4<u32>(src_ray_sequence(2u, vec2<i32>(0)),u32(src_use_stratified(7u,baseline_counter.probe_count)));
+    }`;
+  const ranges=new Uint32Array(352256+88064+3);
+  ranges[2]=42;
+  const pixels=new Uint32Array([0xc0000002,0xfffffffe,0x80000002]);
+  const tickets=new Uint32Array([0,0,777]);
+  const counter=new Uint32Array(12);
+  const result=new Uint32Array(12);
+  const run=()=>new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check",1,{0:{0:result},1:{8:ranges,9:pixels,10:tickets,11:counter}});
+  run();
+  assert.deepEqual([...result],[777,42,1,1,1,1,1,1,778,42,0,0]);
+  counter[0]=65537;
+  run();
+  assert.deepEqual([...result],[42,42,0,0,1,1,0,0,42,42,0,0]);
+  assert.equal(tickets[2],779);
 });
 
 test("RTGI analytic resampling preserves unequal light energy across candidate rotations", () => {

@@ -48,7 +48,12 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let address_normal = src_address_normal(normal, receiver.normal, receiver.planar);
     let position = src_probe_position(pixel, size, raster_position, receiver);
     let lod = src_select_lod(position, address_normal, size.y, true);
-    let direction = src_primary_direction(indices_and_samples[index], receiver.normal);
+    var direction: vec3<f32>;
+    if src_use_stratified(lod.base, baseline_counter.probe_count) {
+        direction = src_stratified_direction(indices_and_samples[index], receiver.normal);
+    } else {
+        direction = src_primary_direction(indices_and_samples[index], receiver.normal);
+    }
     let direction_bin = src_dir_index(src_encode_sphere(direction), 3u);
     let q_rgb = src_quantize_radiance(select(ray.rgb, vec3<f32>(1.0), SRC_UNIT_RADIANCE));
     var guided = vec3<u32>(0u);

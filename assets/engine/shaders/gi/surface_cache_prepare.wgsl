@@ -16,19 +16,22 @@
 @group(1) @binding(10) var<storage, read_write> tickets: array<atomic<u32>>;
 @group(1) @binding(11) var<uniform> baseline_counter: SrcCounter;
 
-// Generic probes collect contiguous R2 directions from a world-key seed,
-// while planar probes and both light samplers retain their projected lattice.
+// Generic and very distant probes collect contiguous directions from a world-key seed.
+// Near/mid planar probes and both light samplers retain their projected lattice.
 // Under primary capacity overflow, uninitialized tickets are never consumed.
-fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec2<u32> {
+fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec3<u32> {
     let packed_slot = ray_indices[pixel_index];
-    if packed_slot == INVALID_IDX { return vec2<u32>(hash(pixel_index)); }
-    let slot = packed_slot & ~SRC_GENERIC_TICKET_FLAG;
-    let legacy = atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
-    let generic = (packed_slot & SRC_GENERIC_TICKET_FLAG) != 0u;
-    if generic && baseline_counter.probe_count <= SRC_MAX_PROBES_0 {
-        return vec2<u32>(atomicAdd(&tickets[slot],1u),legacy);
+    let stratified = (packed_slot & SRC_STRATIFIED_TICKET_FLAG) != 0u && packed_slot != INVALID_IDX && baseline_counter.probe_count <= SRC_MAX_PROBES_0;
+    if packed_slot == INVALID_IDX || packed_slot == SRC_STRATIFIED_NO_SLOT {
+        return vec3<u32>(vec2<u32>(hash(pixel_index)), u32(stratified));
     }
-    return vec2<u32>(legacy);
+    let slot = packed_slot & ~(SRC_ANGULAR_TICKET_FLAG | SRC_STRATIFIED_TICKET_FLAG);
+    let legacy = atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
+    let use_ticket = (packed_slot & SRC_ANGULAR_TICKET_FLAG) != 0u;
+    if use_ticket && baseline_counter.probe_count <= SRC_MAX_PROBES_0 {
+        return vec3<u32>(atomicAdd(&tickets[slot],1u),legacy,u32(stratified));
+    }
+    return vec3<u32>(legacy,legacy,0u);
 }
 
 const INACTIVE_BIN = 64u;
@@ -103,7 +106,11 @@ fn prepare_ray(local_index: u32) -> u32 {
         let indices = src_ray_sequence(source_index, pixel);
         let primary_index = indices.x;
         ray_indices[source_index] = primary_index;
-        direction = src_primary_direction(primary_index, normal);
+        if indices.z != 0u {
+            direction = src_stratified_direction(primary_index, normal);
+        } else {
+            direction = src_primary_direction(primary_index, normal);
+        }
         emitter_sequence = indices.y;
         light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
     } else {

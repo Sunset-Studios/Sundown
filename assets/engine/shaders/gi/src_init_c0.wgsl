@@ -41,7 +41,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let key = src_leaf_key(lod.base, address_normal, position);
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let slot = src_insert_c0(grid, key);
-    ray_indices[gid.y * size.x + gid.x] = select(slot, slot | SRC_GENERIC_TICKET_FLAG, ((key >> 4u) & 3u) == 0u && slot != INVALID_IDX);
+    let stratified = lod.base >= SRC_DISTANT_TICKET_LOD;
+    let use_ticket = ((key >> 4u) & 3u) == 0u || stratified;
+    let packed_slot = slot | select(0u, SRC_ANGULAR_TICKET_FLAG, use_ticket) | select(0u, SRC_STRATIFIED_TICKET_FLAG, stratified);
+    let invalid = select(INVALID_IDX, SRC_STRATIFIED_NO_SLOT, stratified);
+    ray_indices[gid.y * size.x + gid.x] = select(packed_slot, invalid, slot == INVALID_IDX);
     if slot != INVALID_IDX {
         atomicAdd(&ranges.cursor[slot], 1u);
         if SRC_FORCE_LOD < 0 && lod.base < SRC_MAX_LOD {

@@ -1,7 +1,11 @@
 // World-space Split Radiance Cascades constants, layouts, and math helpers.
 
 const SRC_MAX_PROBES_0: u32 = 65536u;
-const SRC_GENERIC_TICKET_FLAG = 0x80000000u;
+const SRC_ANGULAR_TICKET_FLAG = 0x80000000u;
+const SRC_STRATIFIED_TICKET_FLAG = 0x40000000u;
+const SRC_STRATIFIED_NO_SLOT = 0xfffffffeu;
+// At >= 19.2 m C0 spacing the sparse far-field angular support benefits from nested tickets. Preserve the measured mid/near lattice.
+const SRC_DISTANT_TICKET_LOD = 8u;
 const SRC_MAX_PROBES_1: u32 = 16384u;
 const SRC_MAX_PROBES_2: u32 = 4096u;
 const SRC_MAX_PROBES_3: u32 = 2048u;
@@ -195,10 +199,10 @@ fn src_spacing(level: u32, lod: u32) -> f32 {
     return SRC_BASE_SPACING * exp2(f32(level + lod));
 }
 
-// Perspective pixel width at the receiver's axial depth and projected surface cosine.
+// Conservative pixel footprint based on physical receiver distance, independent of camera orientation.
 fn src_pixel_footprint(relative: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
     let view = view_buffer[u32(frame_info.view_index)];
-    let depth = abs(dot(relative, view.view_direction.xyz));
+    let depth = length(relative);
     let span = 2.0 * depth / (frame_info.resolution.y * abs(view.projection_matrix[1].y));
     let incidence = abs(dot(normal, relative)) / max(depth, 1e-5);
     return vec2<f32>(span, max(incidence, 0.025));
@@ -212,12 +216,12 @@ fn src_plane_radius(radius: f32, footprint: vec2<f32>) -> f32 {
     return clamp(projected, radius, 2.5 * radius);
 }
 
-// On a fixed plane the projected radius grows as axial depth ^ 1.5.
+// On a fixed plane the conservative projected radius grows as radial distance ^ 1.5.
 // Both tangent coordinates can vary by a full guard width at a corner.
-fn src_plane_slope(relative: vec3<f32>, forward: vec3<f32>, axis: u32, radius: f32) -> f32 {
-    let depth = max(abs(dot(relative, forward)), 1e-5);
-    let tangent = abs(forward[(axis + 1u) % 3u]) + abs(forward[(axis + 2u) % 3u]);
-    return max(1.0, 1.5 * tangent * radius / depth);
+fn src_plane_slope(relative: vec3<f32>, axis: u32, radius: f32) -> f32 {
+    let squared_distance = max(dot(relative, relative), 1e-5);
+    let tangent = abs(relative[(axis + 1u) % 3u]) + abs(relative[(axis + 2u) % 3u]);
+    return max(1.0, 1.5 * tangent * radius / squared_distance);
 }
 
 fn src_select_lod(position: vec3<f32>, normal: vec3<f32>, height: u32, collecting: bool) -> SrcLod {
@@ -235,7 +239,7 @@ fn src_select_lod(position: vec3<f32>, normal: vec3<f32>, height: u32, collectin
         let footprint = src_pixel_footprint(relative, normal);
         let adjusted = src_plane_radius(ratio, footprint);
         if collecting {
-            let slope = src_plane_slope(relative, view.view_direction.xyz, axis, adjusted * shell_end);
+            let slope = src_plane_slope(relative, axis, adjusted * shell_end);
             return src_observation_lod(adjusted, cell_ratio * slope);
         }
         return src_shell_lod(adjusted);
@@ -250,8 +254,11 @@ fn src_shell_lod(ratio: f32) -> SrcLod {
         lod = min(u32(floor(log2(ratio))) + 1u, SRC_MAX_LOD);
     }
     let upper = exp2(f32(lod));
-    let blend = select(0.0, clamp(10.0 * ratio / upper - 9.0, 0.0, 1.0), lod < SRC_MAX_LOD);
-    return SrcLod(lod, blend);
+    let normalized = ratio / upper;
+    let near_blend = clamp(10.0 * normalized - 9.0, 0.0, 1.0);
+    let far_blend = smoothstep(0.8, 1.0, normalized);
+    let blend = select(near_blend, far_blend, lod > 0u);
+    return SrcLod(lod, select(0.0, blend, lod < SRC_MAX_LOD));
 }
 
 // Preserve the original guarded camera-shell overlap for allocation under
@@ -260,7 +267,8 @@ fn src_shell_lod(ratio: f32) -> SrcLod {
 fn src_observation_lod(ratio: f32, cell_ratio: f32) -> SrcLod {
     let guard = min(2.0 * cell_ratio, 0.15);
     let base = src_shell_lod(ratio / (1.0 + guard)).base;
-    let overlap = base < SRC_MAX_LOD && ratio >= (0.9 - 2.0 * guard) * exp2(f32(base));
+    let blend_start = select(0.9, 0.8, base > 0u);
+    let overlap = base < SRC_MAX_LOD && ratio >= (blend_start - 2.0 * guard) * exp2(f32(base));
     return SrcLod(base, f32(overlap));
 }
 
@@ -458,4 +466,19 @@ fn src_primary_direction(index: u32, normal: vec3<f32>) -> vec3<f32> {
     let uv = fract(src_r2(index));
     let direction = src_decode_sphere(vec2<f32>(uv.x * 0.5, uv.y));
     return select(direction, -direction, dot(direction, normal) < 0.0);
+}
+// Low ordinal bits select coarse canonical strata first, then their
+// descendants. Any contiguous 16/64/256/1024 tickets visit exactly one
+// sample in each undirected C0/C1/C2/C3 stratum respectively.
+fn src_stratified_direction(index: u32, normal: vec3<f32>) -> vec3<f32> {
+    let azimuth = ((index & 1u) << 4u) | (((index >> 2u) & 1u) << 3u) | (((index >> 4u) & 1u) << 2u) | (((index >> 6u) & 1u) << 1u) | ((index >> 8u) & 1u);
+    let polar = (((index >> 1u) & 1u) << 4u) | (((index >> 3u) & 1u) << 3u) | (((index >> 5u) & 1u) << 2u) | (((index >> 7u) & 1u) << 1u) | ((index >> 9u) & 1u);
+    let jitter = clamp(fract(src_r2(index)), vec2<f32>(0.0001), vec2<f32>(0.9999));
+    let uv = (vec2<f32>(f32(azimuth), f32(polar)) + jitter) / 32.0;
+    let direction = src_decode_sphere(vec2<f32>(uv.x * 0.5, uv.y));
+    return select(direction, -direction, dot(direction, normal) < 0.0);
+}
+
+fn src_use_stratified(lod: u32, baseline_count: u32) -> bool {
+    return lod >= SRC_DISTANT_TICKET_LOD && baseline_count <= SRC_MAX_PROBES_0;
 }
