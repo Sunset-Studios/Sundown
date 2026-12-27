@@ -684,6 +684,35 @@ test("RTGI broad shell population is bounded by frozen baseline C0 capacity", ()
   assert.deepEqual([...result], [1, 1, 0, 0, 0]);
 });
 
+test("RTGI allocates primary probes before either kind of secondary shell support", () => {
+  const read = (name) =>
+    readFileSync(new URL(`../../assets/engine/shaders/gi/${name}.wgsl`, import.meta.url), "utf8");
+  const init = read("src_init_c0");
+  const expand = read("src_expand_c0");
+  assert.equal((init.match(/src_insert_c0\(/g) || []).length, 1);
+  assert.match(init, /extra_counts\[slot\], 1u/);
+  assert.match(init, /extra_counts\[SRC_HASH_SIZE_0 \+ slot\], 1u/);
+  assert.match(expand, /src_overlap_observations\(count, extra_counts\[slot\], extra_counts\[SRC_HASH_SIZE_0 \+ slot\], low_support\)/);
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_overlap() {
+      result[0] = src_overlap_observations(32768u, 43u, 7u, false);
+      result[1] = src_overlap_observations(32768u, 43u, 7u, true);
+      result[2] = src_overlap_observations(32769u, 43u, 7u, false);
+      result[3] = src_overlap_observations(32769u, 43u, 7u, true);
+      result[4] = src_overlap_observations(50100u, 43u, 3u, false);
+      result[5] = src_overlap_observations(50100u, 43u, 3u, true);
+      result[6] = src_overlap_observations(65536u, 1024u, 4u, false);
+      result[7] = src_overlap_observations(65536u, 1024u, 4u, true);
+    }`;
+  const result = new Uint32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_overlap", 1, {
+    0: { 0: result },
+  });
+  assert.deepEqual([...result], [43, 0, 7, 0, 0, 3, 4, 0]);
+});
+
 test("RTGI leaf lattice is independent of issue order and tracks integer camera pans", () => {
   const prepare = readFileSync(
     new URL("../../assets/engine/shaders/gi/surface_cache_prepare.wgsl", import.meta.url),
