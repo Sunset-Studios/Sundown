@@ -35,8 +35,8 @@ export class SponzaScene extends Scene {
     SharedEnvironmentData.set_skydome("default_scene_skydome");
 
     const view_data = SharedViewBuffer.get_view_data(0);
-    view_data.view_position = [8.360948, 7.528844, -1.364703];
-    view_data.view_rotation = [-0.075029, 0.645789, -0.0024352, -0.68824034];
+    view_data.view_position = [17, 11.05, 6.65];
+    view_data.view_rotation = [0, -0.747, 0, 0.66483];
 
     const light_entity = EntityManager.create_entity([LightFragment]);
     this.entities.push(light_entity);

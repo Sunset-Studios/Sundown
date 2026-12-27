@@ -146,17 +146,17 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
         irr = local.rgb;
         valid = local.w > 0.0;
     }
-    irr     += local_guide;
+    irr = irr + local_guide;
     if SRC_LIGHTING_VIEW == 0u && (!receiver.planar || support_weight < 0.0625) {
         let cached = surface_cache_lookup(raster_position, surface_cache_pack_normal(geom_normal), params.max_ray_length, params.frame + 1u);
         let reliability = smoothstep(0.5, 1.0, abs(cached.w));
         if reliability > 0.0 {
             let peak = max(irr.r, max(irr.g, irr.b));
             let cached_peak = max(cached.r, max(cached.g, cached.b));
-            let sparse = 1.0 - smoothstep(0.0, 0.0625, support_weight);
+            let limit = select(0.15, 0.0625, receiver.planar);
             let agreement = 1.0 - smoothstep(1.5, 3.0, cached_peak / (peak + 0.02));
-            let compatible = select(agreement * (1.0 - smoothstep(0.0, 0.15, support_weight)), 0.0, receiver.planar);
-            let blend = select(1.0, max(sparse, compatible) * reliability, valid);
+            let compatible = agreement * (1.0 - smoothstep(0.0, limit, support_weight));
+            let blend = select(1.0, compatible * reliability, valid);
             irr = mix(irr, cached.rgb, blend);
             valid = true;
         }

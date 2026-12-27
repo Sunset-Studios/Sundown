@@ -22,11 +22,15 @@ fn surface_cache_lookup_cell(position: vec3<f32>, packed_normal: u32, hit_distan
             continue;
         }
         let support = surface_cache_support(delta, hit_distance, width);
+        if support <= 0.0 {
+            continue;
+        }
         let refreshed = (cells[index].lease & SURFACE_CACHE_FRAME_MASK) == params.frame;
         let elapsed = surface_cache_elapsed(sample_frame, index);
         let radiance = surface_cache_resolve(cells[index].filtered, cells[index].irradiance, elapsed);
         let confidence = min(cells[index].irradiance.w * 0.125, 1.0) * support;
-        return vec4<f32>(radiance, select(-confidence, confidence, refreshed));
+        // Normalizing a lone tap cancels its weight, so gate energy separately.
+        return vec4<f32>(radiance * support, select(-confidence, confidence, refreshed));
     }
     return vec4<f32>(0.0);
 }
