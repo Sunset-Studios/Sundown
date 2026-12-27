@@ -45,7 +45,7 @@ const NODE_U32_STRIDE = 7;
 const LEAF_U32_STRIDE = 6;
 const COARSE_LOOKUP_U32_STRIDE = svlm_coarse_record_words;
 const COARSE_LOOKUP_MAX_PROBES = 16;
-const STREAMING_VIEW_STATE_FLOAT_COUNT = 30;
+const STREAMING_VIEW_STATE_FLOAT_COUNT = 32;
 const LINE_FLOAT_STRIDE = 20;
 const LINES_PER_BOX = 12;
 const PARAM_WORD_COUNT = 44;
@@ -282,6 +282,13 @@ function svlm_tile_view_priority(coord, tile_size, camera_position, camera_forwa
   return angular_distance_squared * hysteresis;
 }
 
+function svlm_unjittered_projection_component(view_data, index) {
+  const projection = view_data.projection_matrix;
+  const row = index % 4;
+  if (row >= 2) return projection[index];
+  return Math.fround(projection[index] - (view_data.projection_jitter?.[row] ?? 0) * projection[index - row + 3]);
+}
+
 function svlm_streaming_view_matches(view_data, state) {
   const view_matrix = view_data?.view_matrix;
   const projection_matrix = view_data?.projection_matrix;
@@ -294,9 +301,7 @@ function svlm_streaming_view_matches(view_data, state) {
   }
   let state_index = 16;
   for (let index = 0; index < 16; index++) {
-    // Temporal projection jitter only changes these two perspective terms.
-    if (index === 8 || index === 9) continue;
-    if (state[state_index++] !== projection_matrix[index]) return false;
+    if (state[state_index++] !== svlm_unjittered_projection_component(view_data, index)) return false;
   }
   return true;
 }
@@ -305,8 +310,7 @@ function copy_svlm_streaming_view_state(view_data, state) {
   state.set(view_data.view_matrix, 0);
   let state_index = 16;
   for (let index = 0; index < 16; index++) {
-    if (index === 8 || index === 9) continue;
-    state[state_index++] = view_data.projection_matrix[index];
+    state[state_index++] = svlm_unjittered_projection_component(view_data, index);
   }
 }
 

@@ -12,6 +12,28 @@ import { Texture } from "../texture.js";
 import { Name } from "../../utility/names.js";
 import { r32float_format } from "../../utility/config_permutations.js";
 
+// A current-frame prepass is always in current raster space. Previous-frame
+// depth is safe to reuse for a stationary logical camera only, and must be
+// queried in its own raster projection (not the new jitter phase).
+function hzb_camera_mode(depth_prepass_enabled, history_owned, view) {
+  if (depth_prepass_enabled) return 0;
+  if (!history_owned) return 2;
+  const jitter = view.projection_jitter;
+  const current = view.projection_matrix;
+  const previous = view.prev_projection_matrix;
+  const view_matrix = view.view_matrix;
+  const previous_view = view.prev_view_matrix;
+  for (let i = 0; i < 16; ++i) {
+    if (view_matrix[i] !== previous_view[i]) return 2;
+    const row = i % 4;
+    const w = i - row + 3;
+    const a = row < 2 ? Math.fround(current[i] - jitter[row] * current[w]) : current[i];
+    const b = row < 2 ? Math.fround(previous[i] - jitter[row + 2] * previous[w]) : previous[i];
+    if (a !== b) return 2;
+  }
+  return 1;
+}
+
 const hzb_image_config = {
   name: "hzb",
   format: r32float_format,
@@ -93,6 +115,8 @@ export class CullingPipeline {
   empty_draw = new Uint32Array([124 * 3, 0, 0, 0]);
   empty_stats = new Uint32Array(4);
   hzb_image = null;
+  last_depth_view = -1;
+  last_depth_frame = -1;
   frustum_params = new Uint32Array(4);
   frustum_params_float = new Float32Array(this.frustum_params.buffer);
   frustum_culler = null;
@@ -125,6 +149,8 @@ export class CullingPipeline {
   }
 
   recreate_persistent_resources(image_extent, force_recreate = false) {
+    this.last_depth_view = -1;
+    this.last_depth_frame = -1;
     hzb_image_config.mip_levels = Math.max(
       1,
       Math.floor(Math.log2(Math.max(image_extent.width, image_extent.height))) + 1
@@ -401,6 +427,14 @@ export class CullingPipeline {
       main_depth_image,
       prev_depth_image,
     });
+    const frame = Renderer.get().get_frame_number();
+    const mode = hzb_camera_mode(
+      depth_prepass_enabled,
+      this.last_depth_view === current_view && this.last_depth_frame === frame - 1,
+      SharedViewBuffer.get_view_data(current_view)
+    );
+    this.last_depth_view = current_view;
+    this.last_depth_frame = frame;
 
     if (draw_count > 0 && this.occlusion_culler.registered_views.length > 0) {
       this.occlusion_culler.submit_cull(render_graph, draw_count);
@@ -428,6 +462,8 @@ export class CullingPipeline {
         },
         (graph, frame_data) => {
           const pass = graph.get_physical_pass(frame_data.current_pass);
+          graph.get_physical_buffer(meshlet_occlusion_params)
+            .write(new Uint32Array([current_view, meshlet_list_capacity, mode, 0]));
           pass.dispatch(Math.ceil(meshlet_list_capacity / 64), 1, 1);
         }
       );

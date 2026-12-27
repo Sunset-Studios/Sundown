@@ -37,6 +37,7 @@ const taa_params_config = {
 export class TemporalAntiAliasing {
   output_image = null;
   history_frames = 0;
+  history_view_index = -1;
 
   add_passes(
     render_graph,
@@ -50,9 +51,11 @@ export class TemporalAntiAliasing {
     prev_normal_texture,
     force_recreate = false
   ) {
-    if (force_recreate) {
+    const view_index = SharedFrameInfoBuffer.get_view_index();
+    if (force_recreate || this.history_view_index !== view_index) {
       this.history_frames = 0;
     }
+    this.history_view_index = view_index;
 
     taa_output_image_config.width = width;
     taa_output_image_config.height = height;
@@ -91,16 +94,13 @@ export class TemporalAntiAliasing {
       (graph, frame_data) => {
         const pass = graph.get_physical_pass(frame_data.current_pass);
         const params_buffer = graph.get_physical_buffer(params);
-        const frame_index = SharedFrameInfoBuffer.get_frame_index();
-        const resolution = SharedFrameInfoBuffer.frame_info.resolution;
-        const current_jitter = SharedViewBuffer.get_temporal_jitter(frame_index, resolution);
-        const previous_jitter = SharedViewBuffer.get_temporal_jitter(frame_index - 1, resolution);
+        const jitter = SharedViewBuffer.get_view_data(view_index).projection_jitter;
 
         params_buffer.write([
-          current_jitter[0],
-          current_jitter[1],
-          previous_jitter[0],
-          previous_jitter[1],
+          jitter[0],
+          jitter[1],
+          jitter[2],
+          jitter[3],
           Math.max(Renderer.get().get_taa_feedback(), 1 / (history_frames + 1)),
           history_frames > 0 ? 1.0 : 0.0,
         ]);

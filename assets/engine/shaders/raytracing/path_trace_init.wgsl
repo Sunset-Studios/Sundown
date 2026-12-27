@@ -220,7 +220,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let smra_data = textureLoad(gbuffer_smra, pixel_coord, 0);
             let emissive_data = textureLoad(gbuffer_motion_emissive, pixel_coord, 0).w;
 
-            let ray_dir = normalize(hit_pos - view.view_position.xyz);
+            let ray_dir = raster_camera_direction(uv, view_index);
 
             var spawn_normal = select(
                 safe_normalize(gbuffer_norm),
@@ -255,17 +255,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dims = vec2<f32>(f32(res.x), f32(res.y));
             let pixel_center = vec2<f32>(f32(pixel_coords.x) + 0.5, f32(pixel_coords.y) + 0.5);
             let uv = pixel_center / dims;
-            let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-
-            let tan_half_fov = tan(0.5 * view.fov);
-            let sensor_x = ndc.x * view.aspect_ratio * tan_half_fov;
-            let sensor_y = ndc.y * tan_half_fov;
-
-            let forward = normalize(view.view_direction.xyz);
-            let right = normalize(view.view_right.xyz);
-            let up = normalize(cross(right, forward));
-            var ray_dir = normalize(forward + right * sensor_x + up * sensor_y);
-            let ray_origin = view.view_position.xyz;
+            let ray_dir = raster_camera_direction(uv, view_index);
+            let ray_origin = raster_camera_origin(uv, view_index);
 
             path_state[pixel_index].origin_tmin = vec4<f32>(ray_origin + ray_dir * 0.001, 0.0001);
             path_state[pixel_index].direction_tmax = vec4<f32>(ray_dir, 1e30);
@@ -283,17 +274,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dims = vec2<f32>(f32(res.x), f32(res.y));
         let pixel_center = vec2<f32>(f32(pixel_coords.x) + 0.5, f32(pixel_coords.y) + 0.5);
         let uv = pixel_center / dims;
-        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-
-        let tan_half_fov = tan(0.5 * view.fov);
-        let sensor_x = ndc.x * view.aspect_ratio * tan_half_fov;
-        let sensor_y = ndc.y * tan_half_fov;
-
-        let forward = normalize(view.view_direction.xyz);
-        let right = normalize(view.view_right.xyz);
-        let up = normalize(cross(right, forward));
-        var ray_dir = normalize(forward + right * sensor_x + up * sensor_y);
-        let ray_origin = view.view_position.xyz;
+        let ray_dir = raster_camera_direction(uv, view_index);
+        let ray_origin = raster_camera_origin(uv, view_index);
 
         path_state[pixel_index].origin_tmin = vec4<f32>(ray_origin + ray_dir * 0.001, 0.0001);
         path_state[pixel_index].direction_tmax = vec4<f32>(ray_dir, 1e30);

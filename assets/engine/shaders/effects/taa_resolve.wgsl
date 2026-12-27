@@ -83,7 +83,9 @@ fn taa_foreground(coord: vec2<i32>, jitter: vec2<f32>, resolution: vec2<u32>) ->
 
 fn taa_static_view(view: u32) -> bool {
     let v = view_buffer[view];
-    return all(v.view_matrix[0] == v.prev_view_matrix[0]) && all(v.view_matrix[1] == v.prev_view_matrix[1]) && all(v.view_matrix[2] == v.prev_view_matrix[2]) && all(v.view_matrix[3] == v.prev_view_matrix[3]) && all(v.projection_matrix[0] == v.prev_projection_matrix[0]) && all(v.projection_matrix[1] == v.prev_projection_matrix[1]) && all(v.projection_matrix[2].zw == v.prev_projection_matrix[2].zw) && all(v.projection_matrix[3] == v.prev_projection_matrix[3]);
+    let projection = projection_without_jitter(v.projection_matrix, v.projection_jitter.xy);
+    let previous = projection_without_jitter(v.prev_projection_matrix, v.projection_jitter.zw);
+    return all(v.view_matrix[0] == v.prev_view_matrix[0]) && all(v.view_matrix[1] == v.prev_view_matrix[1]) && all(v.view_matrix[2] == v.prev_view_matrix[2]) && all(v.view_matrix[3] == v.prev_view_matrix[3]) && all(projection[0] == previous[0]) && all(projection[1] == previous[1]) && all(projection[2] == previous[2]) && all(projection[3] == previous[3]);
 }
 
 // A thin highlight has support along at least one axis. A lone HDR spike
@@ -189,7 +191,9 @@ fn taa_feedback(base_feedback: f32, stable: bool, speed: f32, current: vec3<f32>
 
 fn taa_surface_matches(foreground: vec2<i32>, depth: f32, motion: vec2<f32>, resolution: vec2<u32>, view_index: u32) -> bool {
     let foreground_uv = coord_to_uv(foreground, resolution);
-    let prev_coord = uv_to_coord(taa_previous_sample_uv(foreground_uv, motion), resolution);
+    let prev_uv = taa_previous_sample_uv(foreground_uv, motion);
+    if any(prev_uv < vec2<f32>(0.0)) || any(prev_uv >= vec2<f32>(1.0)) { return false; }
+    let prev_coord = uv_to_coord(prev_uv, resolution);
     let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
     let current_world_position = reconstruct_world_position(foreground_uv, depth, view_index);
     let previous_world_position = reconstruct_prev_world_position(coord_to_uv(prev_coord, resolution), prev_depth, view_index);

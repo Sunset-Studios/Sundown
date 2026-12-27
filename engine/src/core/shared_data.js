@@ -56,6 +56,7 @@ export class SharedViewBuffer {
     velocity: 159,
     zoom: 163,
     clipmap_count: 164,
+    projection_jitter: 168,
   };
 
   // --- Per-view Access Wrapper ---
@@ -92,8 +93,18 @@ export class SharedViewBuffer {
     }
     set projection_matrix(m) {
       const f = SharedViewBuffer.offsets.projection_matrix;
+      // Preserve the last applied matrix before a custom projection is authored.
+      if (!SharedViewBuffer.projection_overridden_states.get(this.idx)) {
+        SharedViewBuffer.raw_data.copyWithin(this.base + SharedViewBuffer.offsets.prev_projection_matrix, this.base + f, this.base + f + 16);
+        SharedViewBuffer.projection_overridden_states.set(this.idx, 1);
+      }
       SharedViewBuffer.raw_data.set(m, this.base + f);
       SharedViewBuffer.dirty_states.set(this.idx, 1);
+    }
+    // NDC offsets applied to the current (xy) and previous (zw) raster projections.
+    get projection_jitter() {
+      const f = SharedViewBuffer.offsets.projection_jitter;
+      return SharedViewBuffer.raw_data.subarray(this.base + f, this.base + f + 4);
     }
     get prev_projection_matrix() {
       const f = SharedViewBuffer.offsets.prev_projection_matrix;
@@ -326,7 +337,7 @@ export class SharedViewBuffer {
 
   // --- Layout Configuration ---
   // floats per view: 7x16 matrix + 4x4 vector + 6x4 frustum + 4 floats = 156
-  static floats_per_view = 168;
+  static floats_per_view = 172;
   static type_size_bytes = SharedViewBuffer.floats_per_view * 4;
 
   // --- Raw Data & Dirty Flags ---
@@ -334,6 +345,7 @@ export class SharedViewBuffer {
   static dirty_states = new ResizableBitArray(256);
   static renderable_states = new ResizableBitArray(256);
   static moved_states = new ResizableBitArray(256);
+  static projection_overridden_states = new ResizableBitArray(256);
   static custom_projection_matrix_enabled = new ResizableBitArray(256);
   static custom_view_matrix_enabled = new ResizableBitArray(256);
   static free_list = new TypedStack(16, Uint32Array);
@@ -407,6 +419,8 @@ export class SharedViewBuffer {
     SharedViewBuffer.raw_data.set([1.0], base + SharedViewBuffer.offsets.zoom);
     SharedViewBuffer.raw_data.set([1], base + SharedViewBuffer.offsets.clipmap_count);
 
+    SharedViewBuffer.raw_data.set([0, 0, 0, 0], base + SharedViewBuffer.offsets.projection_jitter);
+    SharedViewBuffer.projection_overridden_states.set(idx, 0);
     SharedViewBuffer.custom_projection_matrix_enabled.set(idx, 0);
     SharedViewBuffer.custom_view_matrix_enabled.set(idx, 0);
     SharedViewBuffer.dirty_states.set(idx, 1);
@@ -444,6 +458,7 @@ export class SharedViewBuffer {
       const dst = idx * SharedViewBuffer.floats_per_view;
       SharedViewBuffer.raw_data.copyWithin(dst, src, src + SharedViewBuffer.floats_per_view);
 
+      SharedViewBuffer.projection_overridden_states.set(idx, SharedViewBuffer.projection_overridden_states.get(last));
       SharedViewBuffer.dirty_states.set(idx, last_dirty_state);
       SharedViewBuffer.set_render_active(idx, last_renderable_state);
       SharedViewBuffer.moved_states.set(idx, last_moved_state);
@@ -535,6 +550,9 @@ export class SharedViewBuffer {
     for (let i = 0; i < list.length; ++i) {
       const idx = list[i];
       const base = idx * SharedViewBuffer.floats_per_view;
+      const jitter_base = base + SharedViewBuffer.offsets.projection_jitter;
+      const jitter = SharedViewBuffer.raw_data.subarray(jitter_base, jitter_base + 4);
+      const had_jitter = jitter.some((value) => value !== 0);
       const temporal_jitter_update =
         SharedViewBuffer.temporal_jitter_enabled &&
         idx === active_view_index &&
@@ -543,7 +561,7 @@ export class SharedViewBuffer {
       if (
         !SharedViewBuffer.dirty_states.get(idx) &&
         !SharedViewBuffer.moved_states.get(idx) &&
-        !temporal_jitter_update
+        !temporal_jitter_update && !had_jitter
       ) {
         continue;
       }
@@ -558,11 +576,19 @@ export class SharedViewBuffer {
         base + SharedViewBuffer.offsets.view_matrix,
         base + SharedViewBuffer.offsets.view_matrix + 16
       );
-      SharedViewBuffer.raw_data.copyWithin(
-        base + SharedViewBuffer.offsets.prev_projection_matrix,
-        base + SharedViewBuffer.offsets.projection_matrix,
-        base + SharedViewBuffer.offsets.projection_matrix + 16
-      );
+      if (!SharedViewBuffer.projection_overridden_states.get(idx)) {
+        SharedViewBuffer.raw_data.copyWithin(
+          base + SharedViewBuffer.offsets.prev_projection_matrix,
+          base + SharedViewBuffer.offsets.projection_matrix,
+          base + SharedViewBuffer.offsets.projection_matrix + 16
+        );
+      }
+      const projection_overridden = SharedViewBuffer.projection_overridden_states.get(idx);
+      SharedViewBuffer.projection_overridden_states.set(idx, 0);
+      jitter[2] = jitter[0];
+      jitter[3] = jitter[1];
+      jitter[0] = 0;
+      jitter[1] = 0;
 
       let projection_matrix;
 
@@ -572,6 +598,11 @@ export class SharedViewBuffer {
           base + SharedViewBuffer.offsets.projection_matrix,
           base + SharedViewBuffer.offsets.projection_matrix + 16
         );
+        // Enabling custom projection without replacing the matrix must not freeze
+        // the last engine-applied jitter into the authored lens.
+        if (!projection_overridden && (jitter[2] || jitter[3])) {
+          apply_projection_jitter(projection_matrix, [-jitter[2], -jitter[3]]);
+        }
       } else {
         // Compute projection matrix (perspective or orthographic)
         projection_matrix = mat4.create();
@@ -609,10 +640,10 @@ export class SharedViewBuffer {
       }
 
       if (temporal_jitter_update) {
-        apply_projection_jitter(
-          projection_matrix,
-          SharedViewBuffer.get_temporal_jitter(frame_index, resolution)
-        );
+        const applied_jitter = SharedViewBuffer.get_temporal_jitter(frame_index, resolution);
+        jitter[0] = applied_jitter[0];
+        jitter[1] = applied_jitter[1];
+        apply_projection_jitter(projection_matrix, jitter);
         SharedViewBuffer.raw_data.set(
           projection_matrix,
           base + SharedViewBuffer.offsets.projection_matrix

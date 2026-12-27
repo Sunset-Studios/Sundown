@@ -77,6 +77,7 @@ struct View {
     velocity: vec4<f32>,
     zoom: f32,
     clipmap_count: u32,
+    projection_jitter: vec4<f32>, // current xy, previous zw, in NDC
 };
 
 struct FrameInfo {

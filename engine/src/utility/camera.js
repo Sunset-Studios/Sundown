@@ -2,9 +2,9 @@ import { vec3, vec4 } from 'gl-matrix';
 import { warn } from "./logging.js";
 
 export function screen_pos_to_world_pos(view_data, screen_x, screen_y, width, height, depth = 0) {
-    // Convert screen coordinates to clip space
-    const clip_x = (2.0 * screen_x / width) - 1.0;
-    const clip_y = 1.0 - (2.0 * screen_y / height);
+    // Logical screen positions are unjittered; the inverse matrix is raster-space.
+    const clip_x = (2.0 * screen_x / width) - 1.0 + (view_data.projection_jitter?.[0] ?? 0);
+    const clip_y = 1.0 - (2.0 * screen_y / height) + (view_data.projection_jitter?.[1] ?? 0);
     
     // Create near and far points in clip space
     const clip_near = vec4.fromValues(clip_x, clip_y, -1.0, 1.0);
@@ -77,9 +77,9 @@ export function screen_pos_to_axis_plane_pos(
   height,
   plane_axis = 'y' // Default to 'y' for the XZ plane
 ) {
-    // Convert screen coordinates to clip space
-    const clip_x = (2.0 * screen_x / width) - 1.0;
-    const clip_y = 1.0 - (2.0 * screen_y / height);
+    // Logical screen positions are unjittered; the inverse matrix is raster-space.
+    const clip_x = (2.0 * screen_x / width) - 1.0 + (view_data.projection_jitter?.[0] ?? 0);
+    const clip_y = 1.0 - (2.0 * screen_y / height) + (view_data.projection_jitter?.[1] ?? 0);
 
     // Create near and far points in clip space
     const clip_near = vec4.fromValues(clip_x, clip_y, -1.0, 1.0);
@@ -162,8 +162,8 @@ export function world_pos_to_screen_pos(view_data, world_pos, width, height) {
     
     // Perform perspective division to get normalized device coordinates
     const w_inv = 1.0 / clip_pos[3];
-    const ndc_x = clip_pos[0] * w_inv;
-    const ndc_y = clip_pos[1] * w_inv;
+    const ndc_x = clip_pos[0] * w_inv - (view_data.projection_jitter?.[0] ?? 0);
+    const ndc_y = clip_pos[1] * w_inv - (view_data.projection_jitter?.[1] ?? 0);
     const ndc_z = clip_pos[2] * w_inv;
     
     // Convert from NDC to screen coordinates
