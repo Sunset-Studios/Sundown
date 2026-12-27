@@ -11,45 +11,9 @@
 
 @group(1) @binding(6) var<storage, read_write> ranges: SrcRayRanges;
 @group(1) @binding(7) var<storage, read_write> ray_indices: array<u32>;
+@group(1) @binding(8) var<storage, read_write> extra_counts: array<atomic<u32>>;
 
-fn src_insert_c0(grid: vec3<i32>, lod: u32) -> u32 {
-    let kh = src_probe_key_hash(grid, lod);
-    let mask = SRC_HASH_SIZE_0 - 1u;
-    for (var probe = 0u; probe < SRC_HASH_PROBES; probe++) {
-        let slot = SRC_HASH_OFFSET_0 + ((kh.x + probe) & mask);
-        // Lookup stops at the first empty slot; never skip one on a
-        // spurious weak-CAS failure.
-        var observed = 0u;
-        for (var retry = 0u; retry < 4u; retry++) {
-            let res = atomicCompareExchangeWeak(&hashmaps[slot].tag, 0u, kh.y);
-            if res.exchanged {
-                let idx = atomicAdd(&counter_0.probe_count, 1u);
-                if idx < SRC_MAX_PROBES_0 {
-                    probes[SRC_PROBE_OFFSET_0 + idx] = SrcProbe(grid, lod);
-                    ranges.slot[idx] = slot;
-                    atomicStore(&hashmaps[slot].probe_index, idx + 1u);
-                    if idx % 64u == 0u {
-                        atomicAdd(&counter_0.thread_dispatch_x, 1u);
-                    }
-                    if idx == 0u {
-                        counter_0.probe_dispatch_y = 2u;
-                    }
-                    if idx % 2u == 0u {
-                        atomicAdd(&counter_0.probe_dispatch_x, 1u);
-                    }
-                }
-                return slot;
-            }
-            observed = res.old_value;
-            if observed != 0u {
-                break;
-            }
-        }
-        if observed == kh.y { return slot; }
-        if observed == 0u { break; }
-    }
-    return INVALID_IDX;
-}
+#include "gi/src_insert_c0.wgsl"
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -82,5 +46,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
         let next = src_insert_c0(grid >> vec3<u32>(1u), key + 1u);
         if next != INVALID_IDX { atomicAdd(&ranges.cursor[next], 1u); }
+    } else if slot != INVALID_IDX && SRC_FORCE_LOD < 0 && lod.base < SRC_MAX_LOD {
+        // Record just the additional observations, not rays already
+        // collected by the original guarded shell pass.
+        atomicAdd(&extra_counts[slot], 1u);
     }
 }

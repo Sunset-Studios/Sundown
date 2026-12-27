@@ -132,17 +132,51 @@ export class RTGI {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
     };
     this.indices_config = { name: "rtgi_src_ray_indices", size: 0, usage: GPUBufferUsage.STORAGE };
-    this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(8), outputs: Array(5) };
+    this.extra_c0_counts_config = {
+      name: "rtgi_src_extra_c0_counts",
+      size: 262144,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    };
+    this.baseline_c0_counter_config = {
+      name: "rtgi_src_baseline_c0_counter",
+      size: COUNTER_WORDS,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    };
+    this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(9), outputs: Array(6) };
+    this.expand_c0_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_expand_c0.wgsl" } } },
+      inputs: Array(6),
+      outputs: Array(4),
+    };
+    this.copy_baseline_c0_counter = (graph, _frame_data, encoder) => {
+      encoder.copyBufferToBuffer(
+        graph.get_physical_buffer(this.counters[0]).buffer,
+        0,
+        graph.get_physical_buffer(this.frame.baseline_c0_counter).buffer,
+        0,
+        COUNTER_WORDS * 4
+      );
+    };
+    this.dispatch_expand_c0 = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch_indirect(
+        graph.get_physical_buffer(this.frame.baseline_c0_counter),
+        THREAD_DISPATCH_OFFSET
+      );
     this.replay_passes = this.interval_configs.map((config) => ({
       name: `${config.name}_replay`,
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_replay.wgsl" } } },
       inputs: Array(8),
       outputs: Array(4),
     }));
-    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(13), outputs: Array(6) };
+    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(14), outputs: Array(6) };
     this.debug_level = -1;
     this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(8), outputs: Array(1) };
-    this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(6), outputs: Array(1) };
+    this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
+    this.resolve_c0_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_resolve_c0_atlas.wgsl" } } },
+      inputs: Array(5),
+      outputs: Array(1),
+    };
     this.shade_pass = { shader_setup: shade_shader, inputs: Array(10), outputs: Array(1) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
@@ -191,6 +225,7 @@ export class RTGI {
       encoder.clearBuffer(ranges.buffer, 0, this.stats_request ? flag_offset : ranges.buffer.size);
       if (this.stats_request) ranges.write_raw(STATS_ENABLED, flag_offset);
       encoder.clearBuffer(graph.get_physical_buffer(this.hashmaps).buffer);
+      encoder.clearBuffer(graph.get_physical_buffer(this.frame.extra_c0_counts).buffer);
       for (let i = 0; i < 4; ++i) {
         encoder.clearBuffer(graph.get_physical_buffer(this.cascades[i]).buffer);
         graph.get_physical_buffer(this.counters[i]).write_raw(this.counter_init_data);
@@ -295,6 +330,8 @@ export class RTGI {
     this.indices_config.force = force_recreate;
     this.indices_config.size = pixel_count;
     frame.ray_indices = graph.create_buffer(this.indices_config);
+    frame.extra_c0_counts = graph.create_buffer(this.extra_c0_counts_config);
+    frame.baseline_c0_counter = graph.create_buffer(this.baseline_c0_counter_config);
     frame.ray_ranges = graph.create_buffer(this.ranges_config);
     this.bind_interval_history(graph, pixel_count);
     this.add_probe_init(graph, frame);
@@ -345,11 +382,35 @@ export class RTGI {
     init_c0[5] = this.init_c0_pass.outputs[2] = this.counters[0];
     init_c0[6] = this.init_c0_pass.outputs[3] = frame.ray_ranges;
     init_c0[7] = this.init_c0_pass.outputs[4] = frame.ray_indices;
+    init_c0[8] = this.init_c0_pass.outputs[5] = frame.extra_c0_counts;
     graph.add_pass(
       "rtgi_src_init_c0",
       RenderPassFlags.Compute,
       this.init_c0_pass,
       this.dispatch_screen
+    );
+
+    // Optional shell support is allocated after the original fine/guarded
+    // allocation. Indirect dispatch and the budget decision use the frozen
+    // counter, never the counter that the expansion shader is incrementing.
+    graph.add_pass(
+      "rtgi_src_snapshot_baseline_c0",
+      RenderPassFlags.GraphLocal,
+      {},
+      this.copy_baseline_c0_counter
+    );
+    const expand = this.expand_c0_pass.inputs;
+    expand[0] = this.expand_c0_pass.outputs[0] = this.hashmaps;
+    expand[1] = this.expand_c0_pass.outputs[1] = this.probes;
+    expand[2] = this.expand_c0_pass.outputs[2] = this.counters[0];
+    expand[3] = this.expand_c0_pass.outputs[3] = frame.ray_ranges;
+    expand[4] = frame.extra_c0_counts;
+    expand[5] = frame.baseline_c0_counter;
+    graph.add_pass(
+      "rtgi_src_expand_c0",
+      RenderPassFlags.Compute,
+      this.expand_c0_pass,
+      this.dispatch_expand_c0
     );
 
     for (let level = 0; level < 3; ++level) {
@@ -386,6 +447,7 @@ export class RTGI {
     dep[8] = this.deposit_pass.outputs[2] = this.cascades[2];
     dep[9] = this.deposit_pass.outputs[3] = this.cascades[3];
     dep[11] = frame.history;
+    dep[13] = frame.baseline_c0_counter;
     dep[10] = this.deposit_pass.outputs[4] = frame.ray_indices;
     graph.add_pass(
       "rtgi_src_deposit",
@@ -436,12 +498,24 @@ export class RTGI {
     merge_c0[1] = this.probes;
     merge_c0[2] = this.counters[0];
     merge_c0[3] = this.cascades[1];
-    merge_c0[4] = this.cascades[0];
-    merge_c0[5] = this.merge_c0_pass.outputs[0] = this.atlas;
+    merge_c0[4] = this.merge_c0_pass.outputs[0] = this.cascades[0];
     graph.add_pass(
       "rtgi_src_merge_c0",
       RenderPassFlags.Compute,
       this.merge_c0_pass,
+      this.dispatch_merge_c0
+    );
+
+    const resolve_c0 = this.resolve_c0_pass.inputs;
+    resolve_c0[0] = this.hashmaps;
+    resolve_c0[1] = this.probes;
+    resolve_c0[2] = this.counters[0];
+    resolve_c0[3] = this.cascades[0];
+    resolve_c0[4] = this.resolve_c0_pass.outputs[0] = this.atlas;
+    graph.add_pass(
+      "rtgi_src_resolve_c0_atlas",
+      RenderPassFlags.Compute,
+      this.resolve_c0_pass,
       this.dispatch_merge_c0
     );
 

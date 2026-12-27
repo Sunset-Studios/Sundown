@@ -639,7 +639,7 @@ test("RTGI blends linearly into the next camera shell and stops at the maximum L
   }
 });
 
-test("RTGI collects both shells across the full corner interpolation footprint", () => {
+test("RTGI keeps the original guarded ownership footprint under pressure", () => {
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
@@ -664,6 +664,22 @@ test("RTGI collects both shells across the full corner interpolation footprint",
       [0, 1, 1, 2].map((offset) => Math.min(30, shell * 2 + offset))
     );
   }
+});
+
+test("RTGI broad shell population is bounded by frozen baseline C0 capacity", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<u32>;
+    @compute @workgroup_size(1) fn check_budget() {
+      result[0] = u32(src_allow_broad_shells(32767u));
+      result[1] = u32(src_allow_broad_shells(32768u));
+      result[2] = u32(src_allow_broad_shells(32769u));
+      result[3] = u32(src_allow_broad_shells(65535u));
+      result[4] = u32(src_allow_broad_shells(76550u));
+    }`;
+  const result = new Uint32Array(5);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_budget", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [1, 1, 0, 0, 0]);
 });
 
 test("RTGI leaf lattice is independent of issue order and tracks integer camera pans", () => {
@@ -1167,9 +1183,49 @@ test("RTGI preserves constant radiance and ignores zero-count directions even wi
   assert.deepEqual([...result.slice(28)], [0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 100, 1]);
 });
 
+test("RTGI same-plane coarse reconstruction fills only unresolved cone mass", () => {
+  const source = `
+    ${src_common}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check_coarse() {
+      let empty = vec4<f32>(0.0);
+      let parent = vec4<f32>(2.0, 1.0, 0.5, 1.0);
+      let black = src_merge_c0_interval(vec4<u32>(0u, 0u, 0u, 1u), empty);
+      result[0] = src_reconstruct_c0(black, parent);
+      let partial = src_merge_c0_interval(vec4<u32>(1024u, 2048u, 4096u, 4u | (2u << 16u)), empty);
+      result[1] = partial;
+      result[2] = src_reconstruct_c0(partial, vec4<f32>(0.2, 0.4, 0.8, 0.4));
+      result[3] = src_reconstruct_c0(partial, empty);
+      result[4] = src_reconstruct_c0(empty, empty);
+      result[5] = src_reconstruct_c0(empty, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+      result[6] = src_reconstruct_c0(vec4<f32>(1.0, 2.0, 3.0, 1.0), parent);
+      result[7] = src_merge_c0_interval(vec4<u32>(0u, 0u, 0u, 4u | (4u << 16u)), empty);
+      let blocked = src_merge_c0_interval(vec4<u32>(0u, 0u, 0u, 0x00010004u), empty);
+      result[8] = src_reconstruct_c0(blocked, vec4<f32>(1.0));
+      let emissive = src_merge_c0_interval(vec4<u32>(3072u, 3072u, 3072u, 0x00010004u), empty);
+      result[9] = src_reconstruct_c0(emissive, vec4<f32>(0.0,0.0,0.0,1.0));
+    }`;
+  const result = new Float32Array(40);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_coarse", 1, {
+    0: { 0: result },
+  });
+  const near = (actual, expected) =>
+    expected.forEach((value, i) => assert.ok(Math.abs(actual[i] - value) < 1e-5));
+  near(result.subarray(0, 4), [0, 0, 0, 1]);
+  near(result.subarray(4, 8), [0.25, 0.5, 1, 0.5]);
+  near(result.subarray(8, 12), [0.5, 1, 2, 0.66]);
+  near(result.subarray(12, 16), [0.5, 1, 2, 0.5]);
+  near(result.subarray(16, 20), [0, 0, 0, 0]);
+  near(result.subarray(20, 24), [0, 0, 0, 0.8]);
+  near(result.subarray(24, 28), [1, 2, 3, 1]);
+  near(result.subarray(28, 32), [0, 0, 0, 0]);
+  near(result.subarray(32, 36), [0.2/0.95, 0.2/0.95, 0.2/0.95, 0.95]);
+  near(result.subarray(36, 40), [0.75/0.95, 0.75/0.95, 0.75/0.95, 0.95]);
+});
+
 test("RTGI atlas preserves cosine support through interpolation including opaque black", () => {
   const merge = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
+    new URL("../../assets/engine/shaders/gi/src_resolve_c0_atlas.wgsl", import.meta.url),
     "utf8"
   ).replace(/^#include.*$/gm, "");
   const source = `
@@ -1229,7 +1285,7 @@ test("RTGI shell overlap distinguishes sparse bright probes, measured black and 
 
 test("RTGI octahedral atlas gutters mirror the same edge without cross-seam light", () => {
   const merge = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_merge_c0.wgsl", import.meta.url),
+    new URL("../../assets/engine/shaders/gi/src_resolve_c0_atlas.wgsl", import.meta.url),
     "utf8"
   ).replace(/^#include.*$/gm, "");
   const source = `
@@ -1380,12 +1436,16 @@ test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", (
 // drivers needn't expose a deterministic spurious failure on demand.
 function probe_cas_writer(shader) {
   const start = shader.indexOf("    for (var probe =");
+  assert.ok(start >= 0, "probe insertion loop must exist");
   const end = shader.indexOf("\n}\n", start);
+  assert.ok(end > start, "probe insertion loop must terminate");
   let body = shader.slice(start, end);
   const a = body.indexOf("if res.exchanged {");
+  assert.ok(a >= 0, "weak CAS result branch must exist");
   let cursor = body.indexOf("{", a) + 1,
     depth = 1;
   while (depth) {
+    assert.ok(cursor < body.length, "weak CAS branch must terminate");
     if (body[cursor] === "{") depth++;
     if (body[cursor] === "}") depth--;
     cursor++;
@@ -1425,7 +1485,7 @@ function probe_cas_fixture(source, spurious) {
 }
 for (const n of ["src_init_c0", "src_init_parent"]) {
   const shader = readFileSync(
-    new URL(`../../assets/engine/shaders/gi/${n}.wgsl`, import.meta.url),
+    new URL(`../../assets/engine/shaders/gi/${n === "src_init_c0" ? "src_insert_c0" : n}.wgsl`, import.meta.url),
     "utf8"
   );
   test(n + " retries a weak failure before publishing", () => {
