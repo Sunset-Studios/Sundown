@@ -59,7 +59,16 @@ fn rtgi_emitter_triangle(light: EmissiveLight, origin: vec3<f32>) -> EmitterTria
 
 // Arvo's spherical-triangle construction. Uniform subtriangle area fixes
 // the first arc, then a uniform cosine selects the second arc.
-fn rtgi_spherical_bary(tri: EmitterTriangle, uv: vec2<f32>) -> vec2<f32> {
+struct SphericalEmitterSampler {
+    a: vec3<f32>,
+    b: vec3<f32>,
+    c: vec3<f32>,
+    ca: f32,
+    sa: f32,
+    alpha: f32,
+};
+
+fn rtgi_prepare_spherical_sampler(tri: EmitterTriangle) -> SphericalEmitterSampler {
     let a = safe_normalize(tri.v0);
     let b = safe_normalize(tri.v1);
     let c = safe_normalize(tri.v2);
@@ -67,7 +76,16 @@ fn rtgi_spherical_bary(tri: EmitterTriangle, uv: vec2<f32>) -> vec2<f32> {
     let ac = safe_normalize(cross(a, c));
     let ca = clamp(dot(ab, ac), -1.0, 1.0);
     let sa = max(length(cross(ab, ac)), 1e-6);
-    let phi = uv.x * tri.solid_angle - atan2(sa, ca);
+    return SphericalEmitterSampler(a, b, c, ca, sa, atan2(sa, ca));
+}
+
+fn rtgi_spherical_bary(tri: EmitterTriangle, angular: SphericalEmitterSampler, uv: vec2<f32>) -> vec2<f32> {
+    let a = angular.a;
+    let b = angular.b;
+    let c = angular.c;
+    let ca = angular.ca;
+    let sa = angular.sa;
+    let phi = uv.x * tri.solid_angle - angular.alpha;
     let cos_phi = cos(phi);
     let sin_phi = sin(phi);
     let u = cos_phi - ca;
@@ -102,12 +120,12 @@ fn rtgi_projected_solid_angle(tri: EmitterTriangle, normal: vec3<f32>) -> f32 {
         let db = dot(normal, b);
         if da > 0.0 {
             clipped[count] = safe_normalize(a);
-            count     += 1u;
+            count       += 1u;
         }
         let crosses_horizon = (da > 0.0) != (db > 0.0);
         if crosses_horizon {
             clipped[count] = safe_normalize(mix(a, b, da / (da - db)));
-            count     += 1u;
+            count       += 1u;
         }
     }
     if count < 3u { return 0.0; }
@@ -118,7 +136,7 @@ fn rtgi_projected_solid_angle(tri: EmitterTriangle, normal: vec3<f32>) -> f32 {
         let axis = cross(a, b);
         let sine = length(axis);
         if sine > 1e-7 {
-            projected     += atan2(sine, dot(a, b)) * dot(axis, normal) / sine;
+            projected       += atan2(sine, dot(a, b)) * dot(axis, normal) / sine;
         }
     }
     return abs(projected) * 0.5;
@@ -184,11 +202,12 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                         let index = slot & 0xffffu;
                         let light = emitters.lights[index];
                         let center = light.position_radius.xyz;
-                        if rtgi_emitter_width(light.normal_area.w) != width || any(vec3<i32>(floor(center / width)) != cell) {
+                        let delta = center - position;
+                        let receiver_facing = dot(normal, delta);
+                        if dot(light.normal_area.xyz, delta) >= 0.0 || receiver_facing + select(0.0, light.position_radius.w, exact_geometry) <= 0.0 {
                             continue;
                         }
-                        let delta = center - position;
-                        if dot(light.normal_area.xyz, delta) >= 0.0 || dot(normal, delta) + select(0.0, light.position_radius.w, exact_geometry) <= 0.0 {
+                        if rtgi_emitter_width(light.normal_area.w) != width || any(vec3<i32>(floor(center / width)) != cell) {
                             continue;
                         }
                         let support = rtgi_emitter_support(delta, width);
@@ -198,12 +217,12 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                         let projected_area = emissive_projected_area(light, direction, distance_sq);
                         var projected = min(projected_area, PI) * max(dot(normal, direction), 0.0);
                         var triangle = EmitterTriangle(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
-                        if exact_geometry && (rtgi_near_emitter(light, position) || dot(normal, delta) <= light.position_radius.w) {
+                        if exact_geometry && (rtgi_near_emitter(light, position) || receiver_facing <= light.position_radius.w) {
                             triangle = rtgi_emitter_triangle(light, position);
                             projected = rtgi_projected_solid_angle(triangle, normal);
                         }
                         let weight = support * luminance(light.radiance_weight.rgb) * projected;
-                        choice.total           += weight;
+                        choice.total             += weight;
                         if all(traced.a == light.triangle) {
                             let facing = -dot(primary, light.normal_area.xyz);
                             if facing > 0.0 {
@@ -218,6 +237,7 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                                 choice.hit_support = support;
                             }
                         }
+                        if weight == 0.0 { continue; }
                         let draw = uint_to_normalized_float(hash(seed + i * RTGI_EMITTER_SLOTS + j));
                         if draw * choice.total < weight {
                             choice.index = index;
@@ -287,6 +307,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         if near && !cache {
             triangle = rtgi_emitter_triangle(light, origin);
         }
+        var spherical_sampler: SphericalEmitterSampler;
+        if triangle.solid_angle > 0.0 {
+            spherical_sampler = rtgi_prepare_spherical_sampler(triangle);
+        }
         var bary = vec2<f32>(0.0);
         var selected_delta = vec3<f32>(0.0);
         var weight = 0.0;
@@ -294,7 +318,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
             var candidate = select(point, rtgi_triangle_stratum(point, j), strata > 1u);
             if triangle.solid_angle > 0.0 {
                 let stratum = (uv + vec2<f32>(f32(j & 1u), f32(j >> 1u))) * 0.5;
-                candidate = rtgi_spherical_bary(triangle, clamp(stratum, vec2<f32>(1e-5), vec2<f32>(0.99999)));
+                candidate = rtgi_spherical_bary(triangle, spherical_sampler, clamp(stratum, vec2<f32>(1e-5), vec2<f32>(0.99999)));
             }
             let local = v0 + (v1 - v0) * candidate.x + (v2 - v0) * candidate.y;
             let delta = transform_local_point_from_instance(transform, local) - origin;
@@ -310,7 +334,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
             }
             let pdf = probability * select(rtgi_triangle_pdf(distance_sq, light_cosine, light.normal_area.w), 1.0 / max(triangle.solid_angle, 1e-6), triangle.solid_angle > 0.0);
             let score = rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache), cosine_pdf, samples);
-            weight                           += score;
+            weight                             += score;
             if uint_to_normalized_float(hash(sequence ^ (0x7f4a7c15u + i * 4u + j))) * weight < score {
                 bary = candidate;
                 selected_delta = delta;
@@ -319,10 +343,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         if weight <= 0.0 {
             continue;
         }
-        weight           *= rtgi_emitter_support(center, rtgi_emitter_width(light.normal_area.w)) / f32(strata);
+        weight             *= rtgi_emitter_support(center, rtgi_emitter_width(light.normal_area.w)) / f32(strata);
         var ray = rtgi_ray(origin, normalize(selected_delta), length(selected_delta) * 0.9999);
         if !trace_ray_any(&ray) {
-            total                                     += weight;
+            total                                       += weight;
             if result.a.x == INVALID_IDX || uint_to_normalized_float(hash(sequence ^ 0x6284d7a1u)) * total < weight {
                 result.a = light.triangle;
                 result.b.x = pack2x16unorm(bary);

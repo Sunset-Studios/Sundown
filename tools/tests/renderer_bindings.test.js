@@ -1205,6 +1205,58 @@ function create_rtgi() {
   return new RTGI();
 }
 
+test("SRC clears only the allocated angular slots, including the C0 guided slot", () => {
+  const clear_shader = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_clear_active.wgsl", import.meta.url), "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    struct SrcStageParams { level: u32, dirs: u32, debug_metric: u32, debug_next: u32 };
+    struct SrcCounter { probe_count: u32 };
+    const SRC_GUIDED_OFFSET = 160u;
+    fn src_max_probes(level: u32) -> u32 { return 5u; }
+    ${clear_shader}
+  `;
+  for (const [level, dirs] of [[0, 32], [1, 128], [2, 512], [3, 2048]]) {
+    for (const count of [0, 3, 6]) {
+      const stage = new Uint32Array([level, dirs, 0, 0]);
+      const counter = new Uint32Array([count]);
+      const storage = new Uint32Array((level === 0 ? 165 : dirs * 6) * 4).fill(0xdeadbeef);
+      const groups = level === 0 ? [Math.max(1, Math.ceil(Math.min(count, 5) / 2)), 2, 1] : [Math.max(1, Math.min(count, 5)), 1, 1];
+      new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", groups, {
+        1: { 0: stage, 1: counter, 2: storage },
+      });
+      for (let slot = 0; slot < storage.length / 4; slot++) {
+        const active = slot < Math.min(count, 5) * dirs ||
+          (level === 0 && slot >= 160 && slot < 160 + Math.min(count, 5));
+        for (let lane = 0; lane < 4; lane++) assert.equal(storage[slot * 4 + lane], active ? 0 : 0xdeadbeef);
+      }
+    }
+  }
+});
+
+test("VBAO workgroup cache covers every clamped reconstruction tap at odd and even sizes", () => {
+  for (const [width, height, trace_width, trace_height] of [[853, 480, 427, 240], [17, 15, 9, 8], [1, 1, 1, 1], [17, 15, 17, 15]]) {
+    const center = (pixel, size, trace_size) => Math.floor(Math.fround(Math.fround(Math.fround(pixel + 0.5) / size) * trace_size));
+    for (let y = 0; y < height; y += 8) {
+      for (let x = 0; x < width; x += 8) {
+        const x1 = Math.min(x + 7, width - 1), y1 = Math.min(y + 7, height - 1);
+        const lo_x = Math.max(0, center(x, width, trace_width) - 1);
+        const lo_y = Math.max(0, center(y, height, trace_height) - 1);
+        const hi_x = Math.min(trace_width - 1, center(x1, width, trace_width) + 1);
+        const hi_y = Math.min(trace_height - 1, center(y1, height, trace_height) + 1);
+        assert.ok((hi_x - lo_x + 1) * (hi_y - lo_y + 1) <= 100);
+        for (let py = y; py <= y1; py++) for (let px = x; px <= x1; px++) {
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const tx = Math.max(0, Math.min(trace_width - 1, center(px, width, trace_width) + dx));
+            const ty = Math.max(0, Math.min(trace_height - 1, center(py, height, trace_height) + dy));
+            assert.ok(tx >= lo_x && tx <= hi_x && ty >= lo_y && ty <= hi_y);
+          }
+        }
+      }
+    }
+  }
+});
+
 test("RTGI samples ray and probe counters once at their shader offsets", async () => {
   const gi = create_rtgi();
   const layout = new WgslReflect(src_common).structs.find((s) => s.name === "SrcRayRanges");
@@ -2021,7 +2073,7 @@ test("RTGI spherical emitter proposals preserve projected energy and horizon sup
   const source = `
     fn safe_normalize(v: vec3<f32>) -> vec3<f32> { return v / max(length(v), 1e-12); }
     ${prepare.slice(prepare.indexOf("struct EmitterTriangle"), prepare.indexOf("// Compute the spherical excess"))}
-    ${prepare.slice(prepare.indexOf("fn rtgi_spherical_bary"), prepare.indexOf("fn rtgi_near_emitter"))}
+    ${prepare.slice(prepare.indexOf("struct SphericalEmitterSampler"), prepare.indexOf("fn rtgi_near_emitter"))}
     ${prepare.slice(prepare.indexOf("fn rtgi_projected_solid_angle"), prepare.indexOf("// Spend a second visibility ray"))}
     @group(0) @binding(0) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check() {
@@ -2034,13 +2086,14 @@ test("RTGI spherical emitter proposals preserve projected energy and horizon sup
       );
       for (var k = 0u; k < 4u; k++) {
         let triangle = triangles[k];
+        let angular = rtgi_prepare_spherical_sampler(triangle);
         result[k * 3u] = rtgi_projected_solid_angle(triangle, normal);
         var sum = 0.0;
         var invalid = 0.0;
         for (var x = 0u; x < 16u; x++) {
           for (var y = 0u; y < 16u; y++) {
             let u = (vec2<f32>(f32(x), f32(y)) + 0.5) / 16.0;
-            let bary = rtgi_spherical_bary(triangle, u);
+            let bary = rtgi_spherical_bary(triangle, angular, u);
             let direction = safe_normalize(triangle.v0 + bary.x * (triangle.v1 - triangle.v0) + bary.y * (triangle.v2 - triangle.v0));
             sum += max(dot(normal, direction), 0.0);
             if any(bary < vec2<f32>(0.0)) || bary.x + bary.y > 1.00001 { invalid += 1.0; }

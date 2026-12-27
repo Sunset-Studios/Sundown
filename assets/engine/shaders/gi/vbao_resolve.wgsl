@@ -60,9 +60,55 @@ fn sample_history_bilinear(prev_uv: vec2<f32>, dims: vec2<u32>) -> f32 {
     return mix(mix(h00, h10, fraction.x), mix(h01, h11, fraction.x), fraction.y);
 }
 
+struct AOTap {
+    normal: vec3<f32>,
+    view_z: f32,
+    ao: f32,
+    valid: u32,
+};
+
+var<workgroup> cached_taps: array<AOTap, 100>;
+
+fn load_ao_tap(tap_coord: vec2<i32>, trace_resolution: vec2<u32>, full_resolution: vec2<u32>, view_index: u32) -> AOTap {
+    let tap_uv = coord_to_uv(tap_coord, trace_resolution);
+    let full_coord = uv_to_coord(tap_uv, full_resolution);
+    let normal_raw = textureLoad(normal_tex, full_coord, 0).xyz;
+    let normal_len = length(normal_raw);
+    let depth = textureLoad(depth_tex, full_coord, 0).r;
+    if depth >= 0.9999 || normal_len < 1e-6 {
+        return AOTap(vec3<f32>(0.0), 0.0, 0.0, 0u);
+    }
+    return AOTap(normal_raw / normal_len, view_z_from_depth(depth, view_index), textureLoad(ao_src, tap_coord, 0).r, 1u);
+}
+
+fn ao_trace_center(pixel: vec2<i32>, full_resolution: vec2<u32>, trace_resolution: vec2<u32>) -> vec2<i32> {
+    let position = coord_to_uv(pixel, full_resolution) * vec2<f32>(trace_resolution) - vec2<f32>(0.5);
+    return vec2<i32>(floor(position + vec2<f32>(0.5)));
+}
+
 @compute @workgroup_size(8, 8, 1)
-fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) group_id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let full_resolution = textureDimensions(normal_tex);
+    let trace_resolution = textureDimensions(ao_src);
+    let view_index = u32(frame_info.view_index);
+    let group_start = group_id.xy * 8u;
+    if any(group_start >= full_resolution) { return; }
+    // The 3x3 tap neighborhoods of the 8x8 pixels overlap heavily at
+    // half resolution. Cache each distinct trace texel and its geometry once.
+    let group_end = min(group_start + 7u, full_resolution - 1u);
+    let tile_min = max(ao_trace_center(vec2<i32>(group_start), full_resolution, trace_resolution) - 1, vec2<i32>(0));
+    let tile_max = min(ao_trace_center(vec2<i32>(group_end), full_resolution, trace_resolution) + 1, vec2<i32>(trace_resolution) - 1);
+    let tile_size = vec2<u32>(tile_max - tile_min + 1);
+    let tile_count = tile_size.x * tile_size.y;
+    let use_cache = tile_count <= 100u;
+    if use_cache {
+        for (var i = lane; i < tile_count; i     += 64u) {
+            let p = tile_min + vec2<i32>(i32(i % tile_size.x), i32(i / tile_size.x));
+            cached_taps[i] = load_ao_tap(p, trace_resolution, full_resolution, view_index);
+        }
+        workgroupBarrier();
+    }
+
     if gid.x >= full_resolution.x || gid.y >= full_resolution.y {
         return;
     }
@@ -77,8 +123,6 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let view_index = u32(frame_info.view_index);
-    let trace_resolution = textureDimensions(ao_src);
     let center_normal = center_normal_raw / center_normal_len;
     let center_view_z = view_z_from_depth(center_depth, view_index);
     let depth_sigma = max(DEPTH_SIGMA_MIN, abs(center_view_z) * DEPTH_SIGMA_SCALE);
@@ -102,18 +146,19 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 vec2<i32>(0),
                 max_trace_coord
             );
-            let tap_uv = coord_to_uv(tap_coord, trace_resolution);
-            let tap_full_coord = uv_to_coord(tap_uv, full_resolution);
-            let tap_normal_raw = textureLoad(normal_tex, tap_full_coord, 0).xyz;
-            let tap_normal_len = length(tap_normal_raw);
-            let tap_depth = textureLoad(depth_tex, tap_full_coord, 0).r;
-            if tap_depth >= 0.9999 || tap_normal_len < 1e-6 {
+            var tap: AOTap;
+            if use_cache {
+                let local = vec2<u32>(tap_coord - tile_min);
+                tap = cached_taps[local.y * tile_size.x + local.x];
+            } else {
+                tap = load_ao_tap(tap_coord, trace_resolution, full_resolution, view_index);
+            }
+            if tap.valid == 0u {
                 continue;
             }
-
-            let tap_ao = textureLoad(ao_src, tap_coord, 0).r;
-            let tap_normal = tap_normal_raw / tap_normal_len;
-            let tap_view_z = view_z_from_depth(tap_depth, view_index);
+            let tap_ao = tap.ao;
+            let tap_normal = tap.normal;
+            let tap_view_z = tap.view_z;
             let trace_delta = vec2<f32>(tap_coord) - trace_position;
             let spatial_weight = 1.0 / (1.0 + dot(trace_delta, trace_delta));
             let depth_ratio = abs(tap_view_z - center_view_z) / depth_sigma;
@@ -125,9 +170,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let normal_weight = normal_dot8 * normal_dot8;
             let weight = spatial_weight * depth_weight * normal_weight;
 
-            ao_sum   += tap_ao * weight;
-            ao_sum_sq   += tap_ao * tap_ao * weight;
-            weight_sum   += weight;
+            ao_sum       += tap_ao * weight;
+            ao_sum_sq       += tap_ao * tap_ao * weight;
+            weight_sum       += weight;
             if weight > 1e-6 {
                 ao_min = min(ao_min, tap_ao);
                 ao_max = max(ao_max, tap_ao);
@@ -141,6 +186,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let current_ao = clamp(ao_sum / weight_sum, 0.0, 1.0);
+    if !(settings.history_valid > 0.5) {
+        textureStore(ao_output, coord, vec4<f32>(current_ao, 0.0, 0.0, 1.0));
+        return;
+    }
     let ao_variance = max(ao_sum_sq / weight_sum - current_ao * current_ao, 0.0);
     let ao_stddev = sqrt(ao_variance);
     let clamp_extent = max(HISTORY_CLAMP_MIN, ao_stddev * HISTORY_SIGMA_SCALE);
@@ -154,6 +203,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // AO and previous depth/normal are raster-space targets, not TAA outputs.
     let prev_uv = uv + offset;
     let prev_in_bounds = all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0));
+    if !prev_in_bounds {
+        textureStore(ao_output, coord, vec4<f32>(current_ao, 0.0, 0.0, 1.0));
+        return;
+    }
     let prev_coord = uv_to_coord(prev_uv, full_resolution);
     let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
     let prev_normal_raw = textureLoad(prev_normal_tex, prev_coord, 0).xyz;
@@ -173,14 +226,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         surface_history_valid = position_valid && normal_valid;
     }
 
-    let history_available = settings.history_valid > 0.5 && surface_history_valid;
+    if !surface_history_valid {
+        textureStore(ao_output, coord, vec4<f32>(current_ao, 0.0, 0.0, 1.0));
+        return;
+    }
     let history_raw = sample_history_bilinear(prev_uv, full_resolution);
     let margin = select(0.0, 0.15, still);
     let history_clamped = clamp(history_raw, history_min - margin, history_max + margin);
     let velocity_response = clamp(2.0 * length(offset - jitter_delta) * VELOCITY_RESPONSE_SCALE, 0.0, 1.0);
     let response = max(clamp(settings.temporal_response * select(1.0, 0.5, still), 0.01, 1.0), velocity_response);
     let temporal_ao = mix(history_clamped, current_ao, response);
-    let resolved_ao = select(current_ao, temporal_ao, history_available);
 
-    textureStore(ao_output, coord, vec4<f32>(resolved_ao, 0.0, 0.0, 1.0));
+    textureStore(ao_output, coord, vec4<f32>(temporal_ao, 0.0, 0.0, 1.0));
 }
