@@ -38,13 +38,13 @@ fn cs(
             for (var k = 0u; k < SRC_PARENT_TAPS; k++) {
                 let nidx = shared_neighbor[k];
                 if nidx != INVALID_IDX {
-                    upper                   += cascade_1[nidx * 128u + lane] * shared_weight[k];
+                    upper                     += cascade_1[nidx * 128u + lane] * shared_weight[k];
                 }
             }
         }
         // Deposition/replay have finished. Each lane owns its directional
         // slot, so the existing C0 storage safely changes interpretation
         // from fixed-point interval counts to premultiplied float estimates.
-        cascade_0[probe_idx * 32u + lane] = bitcast<vec4<u32>>(src_merge_c0_interval(raw, upper));
+        cascade_0[probe_idx * 32u + lane] = bitcast<vec4<u32>>(src_merge_interval(raw, upper));
     }
 }
