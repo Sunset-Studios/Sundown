@@ -270,6 +270,18 @@ fn src_allow_broad_shells(baseline_count: u32) -> bool {
     return SRC_FORCE_LOD < 0 && baseline_count <= SRC_MAX_PROBES_0 / 2u;
 }
 
+// Guarded overlap has priority over opportunistic support. The immutable
+// primary-ray counts must be separate from the range cursors that expansion
+// updates when a destination is also another primary probe.
+fn src_overlap_observations(baseline_count: u32, primary_count: u32, guarded_count: u32, low_support: bool) -> u32 {
+    if src_allow_broad_shells(baseline_count) {
+        return select(primary_count, 0u, low_support);
+    }
+    // When space is tight, give a well-observed transition priority over an
+    // isolated sample. Weak requests still reuse any already allocated key.
+    return select(0u, guarded_count, (guarded_count < 4u) == low_support);
+}
+
 // Very rough conductors reflect a broad lobe that the irradiance atlas can
 // approximate. Fade in as SSR cuts out at roughness 0.7. For unit F0, the
 // single-scatter GGX integral at normal incidence reaches 1 - ln(2) at alpha 1.
