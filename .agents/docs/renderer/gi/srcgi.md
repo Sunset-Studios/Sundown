@@ -310,6 +310,7 @@ After changing the [RTGI implementation](rtgi.md):
 1. Run `npm run format:wgsl -- <changed-gi-wgsl-files>` on modified GI WGSL files.
 2. Run `node tools/shader_preprocessor.js` to verify all shader variants preprocess and reflect cleanly.
 3. Run `node --test tools/tests/renderer_bindings.test.js` (and `npm run test:smoke`) to verify struct layouts, bindings, and slice/lease logic.
-4. Inspect both debug views when testing visually:
+4. Inspect the debug views when testing visually:
+   - `rtgi_probes` (`renderer.debug.draw`) projects active probe centers over the scene. Select cascade C0-C3 with `renderer.debug.texture_level` (0-3), independently of `renderer.debug.rtgi_lod` (-1 for all camera LODs, 0-15 to isolate one). The center shows compressed sample-weighted mean RGB across directions; the rim runs cyan to amber with log sample count, magenta for no deposits. These are current-frame deposits before history and cascade merge. Markers show through geometry; nearest marker wins overlaps.
    - `gi_diffuse` — verify cascade continuity, LOD transitions (6 m / 12 m shells at 1080p), close-up wall stability, and contact occlusion.
    - `gi_surface_cache` — verify multi-bounce cache allocation, plane-gap behavior, and lease expiration.

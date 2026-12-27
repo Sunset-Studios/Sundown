@@ -1,3 +1,5 @@
+import { CVarSystem } from "../../core/cvar_system.js";
+import { EngineCVars } from "../../../config/cvars.js";
 import { DebugDrawType, RenderPassFlags } from "../renderer_types.js";
 import {
   RTGI_PIXEL_BATCH_SIZE,
@@ -165,10 +167,12 @@ export class RTGI {
       );
     };
     this.dispatch_expand_c0 = (graph, frame_data) =>
-      graph.get_physical_pass(frame_data.current_pass).dispatch_indirect(
-        graph.get_physical_buffer(this.frame.baseline_c0_counter),
-        THREAD_DISPATCH_OFFSET
-      );
+      graph
+        .get_physical_pass(frame_data.current_pass)
+        .dispatch_indirect(
+          graph.get_physical_buffer(this.frame.baseline_c0_counter),
+          THREAD_DISPATCH_OFFSET
+        );
     this.replay_passes = this.interval_configs.map((config) => ({
       name: `${config.name}_replay`,
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_replay.wgsl" } } },
@@ -189,6 +193,7 @@ export class RTGI {
           ),
     }));
     this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(14), outputs: Array(6) };
+    this.probe_overlay = null;
     this.debug_level = -1;
     this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(8), outputs: Array(1) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
@@ -490,6 +495,11 @@ export class RTGI {
       this.dispatch_screen
     );
 
+    // Capture deposits before temporal reuse and in-place cascade merges.
+    if (CVarSystem.get(EngineCVars.Renderer.DebugDraw) === DebugDrawType.RTGI_Probes) {
+      this.add_probe_markers(graph, frame);
+    }
+
     if (this.accumulation === "interval" && this.debug_level < 0) {
       this.interval_count = Math.min(3, this.interval_count + 1);
       this.interval_index = (this.interval_index + 1) % 3;
@@ -620,7 +630,69 @@ export class RTGI {
     pass.outputs[5] = pass.inputs[12] = this.intervals[this.interval_index];
   }
 
+  add_probe_markers(graph, frame) {
+    if (!this.probe_overlay) {
+      const pass = (path) => ({
+        shader_setup: { pipeline_shaders: { compute: { path } } },
+        inputs: [],
+        outputs: [],
+      });
+      this.probe_overlay = {
+        clear: pass("gi/svlm_probe_debug_depth_clear.wgsl"),
+        splat: pass("gi/src_probe_splat.wgsl"),
+        resolve: pass("gi/svlm_probe_debug_resolve.wgsl"),
+        params: { ...this.stage_configs[0], name: "rtgi_probe_params" },
+        data: new Uint32Array(4),
+        depth: { name: "rtgi_probe_depth", usage: GPUBufferUsage.STORAGE },
+        output: { ...this.raw_config, name: "rtgi_probe_debug" },
+        dispatch: (g, f) => {
+          const { uniform, data } = this.probe_overlay;
+          g.get_physical_buffer(uniform).write_raw(data);
+          g.get_physical_pass(f.current_pass).dispatch(Math.ceil(PROBE_LIMITS[data[0]] / 64), 1, 1);
+        },
+      };
+    }
+    const overlay = this.probe_overlay;
+    const { width, height } = this.output_config;
+    overlay.depth.size = width * height;
+    overlay.depth.force = overlay.output.force = frame.force_recreate;
+    overlay.output.width = width;
+    overlay.output.height = height;
+    const depth = graph.create_buffer(overlay.depth);
+    const level = Math.min(
+      3,
+      Math.max(0, CVarSystem.get(EngineCVars.Renderer.DebugTextureLevel, 0))
+    );
+    overlay.data[0] = level;
+    overlay.data[1] = CASCADE_DIRS[level];
+    overlay.data[2] = CVarSystem.get(EngineCVars.Renderer.DebugRTGILod, -1) + 1;
+    overlay.uniform = graph.create_buffer(overlay.params);
+    const { clear, splat } = overlay;
+    clear.inputs[0] = clear.outputs[0] = depth;
+    clear.inputs[1] = frame.depth;
+    graph.add_pass("rtgi_probe_clear", RenderPassFlags.Compute, clear, this.dispatch_screen);
+    splat.inputs[0] = overlay.uniform;
+    splat.inputs[1] = this.probes;
+    splat.inputs[2] = this.counters[level];
+    splat.inputs[3] = this.cascades[level];
+    splat.inputs[4] = frame.depth;
+    splat.inputs[5] = splat.outputs[0] = depth;
+    graph.add_pass("rtgi_probe_splat", RenderPassFlags.Compute, splat, overlay.dispatch);
+  }
+
   add_debug_passes(graph, _width, _height, _normal, _depth, scene_color, debug_view) {
+    if (
+      debug_view === DebugDrawType.RTGI_Probes &&
+      this.final_gi_texture_indirect_diffuse != null &&
+      this.probe_overlay
+    ) {
+      const { resolve, output, splat } = this.probe_overlay;
+      resolve.inputs[0] = scene_color;
+      resolve.inputs[1] = splat.outputs[0];
+      this.debug_texture = resolve.inputs[2] = resolve.outputs[0] = graph.create_image(output);
+      graph.add_pass("rtgi_probe_resolve", RenderPassFlags.Compute, resolve, this.dispatch_screen);
+      return this.debug_texture;
+    }
     this.debug_texture =
       debug_view === DebugDrawType.GI_SurfaceCache && this.final_gi_texture_indirect_diffuse != null
         ? this.radiance_cache.add_debug_passes(graph, this.frame, scene_color)

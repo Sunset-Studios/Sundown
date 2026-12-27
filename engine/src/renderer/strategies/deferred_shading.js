@@ -884,6 +884,7 @@ export class DeferredShadingStrategy {
       if (__DEV__) {
         if (
           debug_view === DebugDrawType.GI_SurfaceCache ||
+          debug_view === DebugDrawType.RTGI_Probes ||
           debug_view === DebugDrawType.GI_Probes
         ) {
           this.gi.add_debug_passes(

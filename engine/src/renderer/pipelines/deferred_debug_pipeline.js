@@ -583,6 +583,7 @@ export class DeferredDebugPipeline {
           DebugDrawType.GI_SurfaceCache
         );
         break;
+      case DebugDrawType.RTGI_Probes:
       case DebugDrawType.GI_Probes:
         this.debug_overlay.set_properties(
           gi.debug_texture,

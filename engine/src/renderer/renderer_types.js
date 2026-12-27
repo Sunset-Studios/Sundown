@@ -178,6 +178,7 @@ export const DebugDrawType = Object.freeze({
   GI_SurfaceCache: 32,
   SceneVoxelization: 33,
   BVH_Ray_Cost: 34,
+  RTGI_Probes: 36,
 });
 
 /**

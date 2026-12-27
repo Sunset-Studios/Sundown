@@ -21,6 +21,7 @@ Allocate probes, trace pixel batches, then schedule cold and mature cache update
 | Emissive sampling and weights (2–3) | `SurfaceRadianceCache.begin_frame` bins once; `emissive_pass` runs between trace and shade per batch | `rtgi_emissive_bin.wgsl`, `rtgi_emissive_common.wgsl`, `rtgi_emissive_prepare.wgsl` |
 | Multi-bounce leaks, stale cells, leases (3) | `SurfaceRadianceCache.add_passes`, `surface_cache_publish` | `surface_cache_common.wgsl`, `surface_cache_lookup.wgsl`, `surface_cache_schedule.wgsl`, `surface_cache_feedback.wgsl`, `surface_cache_publish.wgsl`, `surface_cache_seed.wgsl`, `surface_cache_debug.wgsl` |
 | World history and ray splitting (4–4a) | `bind_interval_history`, replay before `rtgi_src_deposit`, then `rtgi_src_save_keys` | `src_clear_active.wgsl`, `src_interval.wgsl`, `src_replay.wgsl`, `src_deposit.wgsl` |
+| World-space probe overlay | `rtgi_probes` splats raw deposits before merge, then composites over scene color | `src_probe_splat.wgsl`, `svlm_probe_debug_depth_clear.wgsl`, `svlm_probe_debug_resolve.wgsl`, `deferred_debug_pipeline.js`, `renderer_types.js` |
 | Raw probes vs merged atlas (5–6) | `set_cascade_debug` branches after deposit, before merge | `src_debug.wgsl`, `src_merge.wgsl`, `src_merge_c0.wgsl`, `src_resolve_c0_atlas.wgsl` |
 | Reconstruction and screen history (7) | `rtgi_src_shade`, `add_resolve_passes` | `src_lookup.wgsl`, `src_shade.wgsl`, `src_resolve.wgsl` |
 
