@@ -253,14 +253,21 @@ fn src_shell_lod(ratio: f32) -> SrcLod {
     return SrcLod(lod, blend);
 }
 
-// A planar tap can reach 1.5 cells to its center and another half to its
-// far face. The incoming shell has twice the spacing. Cap the guard so
-// even tiny render targets need at most the two shells encoded per ray.
+// Preserve the original guarded camera-shell overlap for allocation under
+// capacity pressure. A later dispatch may extend the same ray to its
+// adjacent coarse shell once baseline probe allocation is complete.
 fn src_observation_lod(ratio: f32, cell_ratio: f32) -> SrcLod {
     let guard = min(2.0 * cell_ratio, 0.15);
     let base = src_shell_lod(ratio / (1.0 + guard)).base;
     let overlap = base < SRC_MAX_LOD && ratio >= (0.9 - 2.0 * guard) * exp2(f32(base));
     return SrcLod(base, f32(overlap));
+}
+
+// At most one new coarse probe per originally allocated C0 probe. Keep
+// enough headroom for every optional allocation, and never let optional
+// support compete with baseline fine/guarded-overlap probes for slots.
+fn src_allow_broad_shells(baseline_count: u32) -> bool {
+    return SRC_FORCE_LOD < 0 && baseline_count <= SRC_MAX_PROBES_0 / 2u;
 }
 
 // Very rough conductors reflect a broad lobe that the irradiance atlas can
@@ -303,6 +310,31 @@ fn src_merge_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
     let local = vec3<f32>(raw.rgb) * SRC_RADIANCE_INV_SCALE;
     let far = upper.rgb / max(upper.w, 1e-10);
     return vec4<f32>((local + f32(passes) * far) / f32(count), 1.0);
+}
+
+// At the base cascade, preserve the independently measured opaque fraction
+// even if its transmitted part has no supported continuation. Return a
+// premultiplied radiance numerator and known angular mass.
+fn src_merge_c0_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
+    let count = raw.w & 0xffffu;
+    let passes = raw.w >> 16u;
+    if count > 0u && passes > 0u && upper.w <= 0.0 {
+        let known = f32(count - min(count, passes));
+        return vec4<f32>(vec3<f32>(raw.rgb) * (SRC_RADIANCE_INV_SCALE / f32(count)), known / f32(count));
+    }
+    return src_merge_interval(raw, upper);
+}
+
+// Coarser evidence is a spatially premultiplied estimate on the exact same
+// plane and angular bin. Fill only unresolved mass and leave every fully
+// measured cone, including opaque black, unchanged. Return normalized RGB
+// and measured support for the existing cosine atlas convolution.
+const SRC_COARSE_CONE_SUPPORT = 0.8;
+
+fn src_reconstruct_c0(fine: vec4<f32>, coarse: vec4<f32>) -> vec4<f32> {
+    let missing = (1.0 - fine.w) * SRC_COARSE_CONE_SUPPORT;
+    let support = fine.w + missing * coarse.w;
+    return vec4<f32>((fine.rgb + missing * coarse.rgb) / max(support, 1e-8), support);
 }
 
 // Preserve both radiance numerator and observed angular coverage. Known black

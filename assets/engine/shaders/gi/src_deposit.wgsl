@@ -17,6 +17,7 @@
 @group(1) @binding(11) var guided_radiance: texture_2d<f32>;
 
 @group(1) @binding(12) var<storage, read_write> oldest: SrcHistory;
+@group(1) @binding(13) var<uniform> baseline_counter: SrcCounter;
 
 #include "gi/src_interval.wgsl"
 
@@ -60,7 +61,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let leaf = src_deposit_lod(grid, direction_bin, q_rgb, terminal, key, guided, false);
     var path = leaf | (direction_bin << 16u) | (terminal << 27u);
-    if lod.blend > 0.0 && lod.base < SRC_MAX_LOD {
+    let collect_other = lod.blend > 0.0 || src_allow_broad_shells(baseline_counter.probe_count);
+    if collect_other && lod.base < SRC_MAX_LOD {
         let next_terminal = src_rank_terminal(ray.w, lod.base + 1u);
         let next = src_deposit_lod(grid >> vec3<u32>(1u), direction_bin, q_rgb, next_terminal, key + 1u, guided, false);
         if next != INVALID_IDX { path = path | 0x80000000u | (next_terminal << 29u); }
