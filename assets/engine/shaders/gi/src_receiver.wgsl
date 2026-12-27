@@ -89,10 +89,19 @@ fn src_receiver(
 // Projects the unjittered pixel-center ray onto the receiver plane so TAA jitter does not shift ray hashes.
 fn src_unjittered_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>, ds0: f32) -> vec3<f32> {
     let view = view_buffer[u32(frame_info.view_index)];
+    let jitter = view.projection_jitter.xy;
+    if all(jitter == vec2<f32>(0.0)) { return position; }
     if abs(view.projection_matrix[3][3]) >= 0.5 {
-        return position;
+        let offset = jitter / vec2<f32>(view.projection_matrix[0].x, view.projection_matrix[1].y);
+        let shift = (vec4<f32>(offset, 0.0, 0.0) * view.view_matrix).xyz;
+        let forward = safe_normalize(view.view_direction.xyz);
+        let denom = dot(forward, normal);
+        if abs(denom) < 1e-4 { return position; }
+        let delta = shift - forward * (dot(shift, normal) / denom);
+        if length(delta) > ds0 { return position; }
+        return position + delta;
     }
-    let ray_dir = visibility_camera_ray(coord_to_uv(pixel, size), vec2<f32>(0.0), u32(frame_info.view_index));
+    let ray_dir = visibility_camera_ray(coord_to_uv(pixel, size), view.projection_matrix[2].xy + jitter, u32(frame_info.view_index));
     let denom = dot(ray_dir, normal);
     if abs(denom) < 1e-4 {
         return position;
@@ -108,8 +117,8 @@ fn src_unjittered_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32
 // Use the same subpixel-stable probe address in allocation, deposit and lookup.
 // Only the geometric receiver plane is safe for moving an actual trace origin.
 fn src_probe_position(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let projection = view_buffer[u32(frame_info.view_index)].projection_matrix;
-    if all(projection[2].xy == vec2<f32>(0.0)) { return position; }
+    let jitter = view_buffer[u32(frame_info.view_index)].projection_jitter.xy;
+    if all(jitter == vec2<f32>(0.0)) { return position; }
     let lod = src_select_lod(position, normal, size.y, false);
     return src_unjittered_position(pixel, size, position, normal, src_spacing(0u, lod.base));
 }

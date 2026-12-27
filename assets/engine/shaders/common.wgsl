@@ -900,6 +900,26 @@ fn coord_to_uv(coord: vec2<i32>, resolution: vec2<u32>) -> vec2<f32> {
     return (vec2<f32>(coord) + 0.5) / vec2<f32>(f32(resolution.x), f32(resolution.y));
 }
 
+// Raster targets retain projection jitter. Use these helpers only when
+// mapping to a logical (unjittered) position or measuring actual motion.
+fn projection_jitter_uv(jitter: vec2<f32>) -> vec2<f32> {
+    return jitter * vec2<f32>(0.5, -0.5);
+}
+
+fn previous_raster_jitter_delta(view_index: u32) -> vec2<f32> {
+    let jitter = view_buffer[view_index].projection_jitter;
+    return projection_jitter_uv(jitter.zw - jitter.xy);
+}
+
+fn projection_without_jitter(projection: mat4x4<f32>, jitter: vec2<f32>) -> mat4x4<f32> {
+    return mat4x4<f32>(
+        projection[0] - vec4<f32>(jitter * projection[0].w, 0.0, 0.0),
+        projection[1] - vec4<f32>(jitter * projection[1].w, 0.0, 0.0),
+        projection[2] - vec4<f32>(jitter * projection[2].w, 0.0, 0.0),
+        projection[3] - vec4<f32>(jitter * projection[3].w, 0.0, 0.0)
+    );
+}
+
 fn reconstruct_world_position(uv: vec2<f32>, depth: f32, view_index: u32) -> vec3<f32> {
     let clip = vec4<f32>(
         uv.x * 2.0 - 1.0,
@@ -909,6 +929,27 @@ fn reconstruct_world_position(uv: vec2<f32>, depth: f32, view_index: u32) -> vec
     );
     let world = view_buffer[view_index].inverse_view_projection_matrix * clip;
     return world.xyz / world.w;
+}
+
+// Match primary rays to the actual raster projection (including lens shift and
+// engine jitter). Orthographic pixels have different origins, not directions.
+fn raster_camera_direction(uv: vec2<f32>, view_index: u32) -> vec3<f32> {
+    let view = view_buffer[view_index];
+    let projection = view.projection_matrix;
+    if abs(projection[3].w) >= 0.5 {
+        return normalize(view.view_direction.xyz);
+    }
+    let ndc = uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let camera = vec3<f32>((ndc + projection[2].xy) / vec2<f32>(projection[0].x, projection[1].y), -1.0);
+    return normalize((vec4<f32>(camera, 0.0) * view.view_matrix).xyz);
+}
+
+fn raster_camera_origin(uv: vec2<f32>, view_index: u32) -> vec3<f32> {
+    let view = view_buffer[view_index];
+    if abs(view.projection_matrix[3].w) >= 0.5 {
+        return reconstruct_world_position(uv, 0.0, view_index);
+    }
+    return view.view_position.xyz;
 }
 
 fn reconstruct_prev_world_position(uv: vec2<f32>, depth: f32, view_index: u32) -> vec3<f32> {

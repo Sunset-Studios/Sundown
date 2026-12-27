@@ -56,20 +56,14 @@ fn cs(
     bvh_stack_lane = local_idx;
     bvh_reset_traversal_stats();
 
-    let view = view_buffer[u32(frame_info.view_index)];
+    let view_index = u32(frame_info.view_index);
     let pixel_center = vec2<f32>(global_id.xy) + vec2<f32>(0.5);
     let uv = pixel_center / vec2<f32>(dimensions);
-    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let tan_half_fov = tan(view.fov * 0.5);
-    let sensor_x = ndc.x * view.aspect_ratio * tan_half_fov;
-    let sensor_y = ndc.y * tan_half_fov;
-    let forward = normalize(view.view_direction.xyz);
-    let right = normalize(view.view_right.xyz);
-    let up = normalize(cross(right, forward));
-    let direction = normalize(forward + right * sensor_x + up * sensor_y);
+    let direction = raster_camera_direction(uv, view_index);
+    let origin = raster_camera_origin(uv, view_index);
 
     var ray: Ray;
-    ray.origin_and_tmin = vec4<f32>(view.view_position.xyz + direction * 0.001, 0.0001);
+    ray.origin_and_tmin = vec4<f32>(origin + direction * 0.001, 0.0001);
     ray.direction_and_tmax = vec4<f32>(direction, 1e30);
     ray.inv_direction = vec4<f32>(
         1.0 / max(abs(direction.x), 1e-8) * select(1.0, -1.0, direction.x < 0.0),

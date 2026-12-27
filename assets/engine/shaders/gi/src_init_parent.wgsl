@@ -58,9 +58,9 @@ fn src_lattice_origin(p: SrcProbe) -> u32 {
     }
     let view = u32(frame_info.view_index);
     let local = view_buffer[view].view_matrix * vec4<f32>(center, 1.0);
-    let projection = view_buffer[view].projection_matrix;
-    let w = local.z * projection[2].w + projection[3].w;
-    let ndc = local.xy * vec2<f32>(projection[0].x, projection[1].y) / max(w, 1e-5);
+    let projection = projection_without_jitter(view_buffer[view].projection_matrix, view_buffer[view].projection_jitter.xy);
+    let clip = projection * local;
+    let ndc = clip.xy / max(clip.w, 1e-5);
     let uv = ndc * vec2<f32>(0.5, -0.5) + 0.5;
     let anchor = vec2<i32>(floor(uv * frame_info.resolution.xy));
     return src_probe_key_hash(phase_grid, (p.lod & ~15u) | (lod + phase_level)).x - src_lattice_index(anchor);

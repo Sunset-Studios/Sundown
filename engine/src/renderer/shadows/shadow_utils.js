@@ -74,7 +74,8 @@ export function compute_directional_light_rotation(light_position) {
 export function compute_directional_light_view_projection(
   cam_inverse_view_projection,
   light_dir,
-  far
+  far,
+  camera_jitter = null
 ) {
   // 1. Compute light rotation (world -> light space)
   // Light "forward" is -light_dir
@@ -109,7 +110,8 @@ export function compute_directional_light_view_projection(
   // 2. Center of bounds in light space
   const center_ws = vec4.transformMat4(
     vec4.create(),
-    vec4.fromValues(0.0, 0.0, 0.0, 1.0),
+    // The snapped shadow anchor is a logical camera center, not a raster sample.
+    vec4.fromValues(camera_jitter?.[0] ?? 0, camera_jitter?.[1] ?? 0, 0.0, 1.0),
     cam_inverse_view_projection
   );
   center_ws[0] /= center_ws[3];

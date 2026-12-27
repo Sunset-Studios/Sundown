@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { mat4, vec2, vec3, vec4 } from "gl-matrix";
+
 import { WgslExec, WgslParser, WgslReflect } from "wgsl_reflect/wgsl_reflect.module.js";
 import {
   shared_uv_transform,
@@ -930,6 +932,225 @@ test("TAA preserves stationary edge history through brightness changes", () => {
   assert.equal(result[0], Math.fround(0.1));
   assert.ok(result[1] > result[0]);
   assert.equal(result[2], 0.5);
+});
+
+// Execute the production view class with CPU-side collaborators; the actual
+// projection math and dirty/update paths are not mocked.
+function create_jitter_test_views() {
+  const source = readFileSync(new URL("../../engine/src/core/shared_data.js", import.meta.url), "utf8");
+  const clock = { index: 0, frame: 0, resolution: [640, 360] };
+  class Bits {
+    values = new Map();
+    get(i) { return this.values.get(i) ?? 0; }
+    set(i, value) { this.values.set(i, value); }
+  }
+  const SharedViewBuffer = runInNewContext(
+    source.slice(source.indexOf("const view_buffer_name"), source.indexOf("export class SharedEnvironmentData"))
+      .replace("export class SharedViewBuffer", "class SharedViewBuffer") + "\nSharedViewBuffer;",
+    {
+      mat4, vec2, vec3, vec4, Float32Array, Uint32Array, Math,
+      WORLD_FORWARD: [0, 0, 1, 0], WORLD_UP: [0, 1, 0, 0],
+      radians: (x) => x * Math.PI / 180,
+      ResizableBitArray: Bits,
+      TypedStack: class { is_empty() { return true; } },
+      RingBufferAllocator: class {
+        constructor(n, Type) { this.Type = Type; }
+        allocate() { return new this.Type(); }
+      },
+      SharedFrameInfoBuffer: {
+        get_view_index: () => clock.index,
+        get_frame_index: () => clock.frame,
+        frame_info: { get resolution() { return clock.resolution; } },
+      },
+      Buffer: { create: () => ({ write() {} }) },
+      Renderer: { get: () => ({ refresh_global_shader_bindings() {} }) },
+      GPUBufferUsage: { STORAGE: 1, COPY_DST: 2 },
+    }
+  );
+  return { SharedViewBuffer, clock };
+}
+
+test("view buffer stores actual current and previous NDC jitter across phase, resolution, lens and view changes", () => {
+  const { SharedViewBuffer: views, clock } = create_jitter_test_views();
+  const first = views.add_view_data();
+  const second = views.add_view_data();
+  views.set_temporal_jitter_enabled(true);
+  views.update_transforms();
+  const initial = Array.from(first.projection_matrix);
+  const initial_jitter = Array.from(first.projection_jitter).slice(0, 2);
+  assert.deepEqual(initial.slice(8, 10), initial_jitter.map((x) => -x));
+  clock.frame = 5;
+  clock.resolution = [800, 450];
+  views.update_transforms();
+  assert.deepEqual(Array.from(first.prev_projection_matrix), initial);
+  assert.deepEqual(Array.from(first.projection_jitter).slice(2), initial_jitter);
+
+  first.fov = 0;
+  clock.frame = 7;
+  views.update_transforms();
+  assert.deepEqual(Array.from(first.projection_matrix).slice(12, 14), Array.from(first.projection_jitter).slice(0, 2));
+  const old_projection = Array.from(first.projection_matrix);
+  const old_jitter = Array.from(first.projection_jitter).slice(0, 2);
+  const custom = mat4.perspective(mat4.create(), 1.0, 1.5, 0.1, 100.0);
+  custom[8] = 0.04;
+  custom[9] = -0.025;
+  first.custom_projection_enabled = 1;
+  first.projection_matrix = custom;
+  views.update_transforms();
+  assert.deepEqual(Array.from(first.projection_matrix), Array.from(custom));
+  assert.deepEqual(Array.from(first.prev_projection_matrix), old_projection);
+  assert.deepEqual(Array.from(first.projection_jitter), [0, 0, ...old_jitter]);
+  views.update_transforms();
+  assert.deepEqual(Array.from(first.projection_jitter), [0, 0, 0, 0]);
+
+  first.custom_projection_enabled = 0;
+  first.fov = 1.0;
+  clock.frame = 1;
+  views.update_transforms();
+  clock.index = second.get_index();
+  views.update_transforms();
+  assert.deepEqual(Array.from(first.projection_jitter).slice(0, 2), [0, 0]);
+  assert.notDeepEqual(Array.from(second.projection_jitter).slice(0, 2), [0, 0]);
+  views.update_transforms();
+  assert.deepEqual(Array.from(first.projection_jitter), [0, 0, 0, 0]);
+  views.set_temporal_jitter_enabled(false);
+  views.update_transforms();
+  assert.deepEqual(Array.from(second.projection_jitter).slice(0, 2), [0, 0]);
+
+  const view_source = readFileSync(new URL("../../assets/engine/shaders/common_types.wgsl", import.meta.url), "utf8");
+  const reflected = new WgslReflect(view_source.match(/struct View \{[\s\S]*?\};/)[0]).structs[0];
+  assert.equal(reflected.size, views.type_size_bytes);
+  assert.equal(reflected.members.find((m) => m.name === "projection_jitter").offset, views.offsets.projection_jitter * 4);
+});
+
+test("logical screen picking and world overlays ignore both perspective and orthographic jitter", () => {
+  const camera_source = readFileSync(new URL("../../engine/src/utility/camera.js", import.meta.url), "utf8");
+  const { screen_pos_to_world_pos, world_pos_to_screen_pos } = runInNewContext(
+    camera_source.replace(/^import .*$/gm, "").replace(/export function/g, "function") + "\n({ screen_pos_to_world_pos, world_pos_to_screen_pos });",
+    { vec3, vec4, warn: () => {} }
+  );
+  const { SharedViewBuffer: views, clock } = create_jitter_test_views();
+  const view = views.add_view_data();
+  views.set_temporal_jitter_enabled(true);
+  for (const fov of [1.0, 0]) {
+    view.fov = fov;
+    view.zoom = 0.001;
+    const samples = [];
+    for (const phase of [0, 3, 6]) {
+      clock.frame = phase;
+      views.update_transforms();
+      const point = screen_pos_to_world_pos(view, 230, 90, 640, 360, 4);
+      const screen = world_pos_to_screen_pos(view, point, 640, 360);
+      assert.ok(Math.abs(screen.x - 230) < 0.001);
+      assert.ok(Math.abs(screen.y - 90) < 0.001);
+      samples.push(point);
+    }
+    assert.ok(vec3.distance(samples[0], samples[1]) < 1e-4);
+    assert.ok(vec3.distance(samples[0], samples[2]) < 1e-4);
+  }
+});
+
+test("WGSL unjittering preserves authored lens offsets for perspective and orthographic projections", () => {
+  const common = readFileSync(new URL("../../assets/engine/shaders/common.wgsl", import.meta.url), "utf8");
+  const helper = common.slice(common.indexOf("fn projection_without_jitter"), common.indexOf("fn reconstruct_world_position"));
+  const source = `
+    ${helper}
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      let j = vec2<f32>(0.125, -0.0625);
+      let p = mat4x4<f32>(vec4<f32>(1,0,0,0),vec4<f32>(0,1,0,0),vec4<f32>(0.25-j.x,-0.125-j.y,-1,-1),vec4<f32>(0,0,-1,0));
+      let o = mat4x4<f32>(vec4<f32>(1,0,0,0),vec4<f32>(0,1,0,0),vec4<f32>(0,0,-1,0),vec4<f32>(0.25+j.x,-0.125+j.y,0,1));
+      result[0] = projection_without_jitter(p, j)[2];
+      result[1] = projection_without_jitter(o, j)[3];
+    }`;
+  const output = new Float32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: output } });
+  assert.deepEqual(Array.from(output), [0.25, -0.125, -1, -1, 0.25, -0.125, 0, 1]);
+});
+
+test("TAA rejects same-sized histories from a different active view", () => {
+  const source = readFileSync(new URL("../../engine/src/renderer/post_process/taa.js", import.meta.url), "utf8");
+  let view_index = 0;
+  const jitter = [0.001, -0.002, 0.003, 0.004];
+  const writes = [];
+  const TAA = runInNewContext(source.replace(/^import .*$/gm, "").replace("export class", "class") + "\nTemporalAntiAliasing;", {
+    SharedFrameInfoBuffer: { get_view_index: () => view_index },
+    SharedViewBuffer: { get_view_data: () => ({ projection_jitter: jitter }) },
+    Renderer: { get: () => ({ get_taa_feedback: () => 0.1 }) },
+    RenderPassFlags: { Compute: 1, GraphLocal: 2 },
+    rgba16float_format: "rgba16float",
+    GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2, COPY_SRC: 4, COPY_DST: 8 },
+    GPUBufferUsage: { UNIFORM: 1, COPY_DST: 2 },
+  });
+  const graph = {
+    create_image: () => 1, create_buffer: () => 2,
+    get_physical_pass: () => ({ dispatch() {} }),
+    get_physical_buffer: () => ({ write: (values) => writes.push(Array.from(values)) }),
+    add_pass(name, flags, options, execute) {
+      if (name === "taa_resolve") execute(this, {});
+    },
+  };
+  const taa = new TAA();
+  for (const next of [0, 0, 1, 1, 0]) {
+    view_index = next;
+    taa.add_passes(graph, 640, 360, 1, 2, 3, 4, 5, 6);
+  }
+  assert.deepEqual(writes.map((p) => p[5]), [0, 1, 0, 1, 0]);
+  assert.ok(writes.every((p) => p.slice(0, 4).every((v, i) => v === jitter[i])));
+});
+
+test("baked GI streaming matches logical projections rather than dropping authored lens offsets", () => {
+  const source = readFileSync(new URL("../../engine/src/renderer/global_illumination/svlm.js", import.meta.url), "utf8");
+  const { svlm_streaming_view_matches: matches, copy_svlm_streaming_view_state: copy } = runInNewContext(
+    source.slice(source.indexOf("function svlm_unjittered_projection_component"), source.indexOf("function parse_boolean_option")) +
+    "\n({ svlm_streaming_view_matches, copy_svlm_streaming_view_state });"
+  );
+  const { SharedViewBuffer: views, clock } = create_jitter_test_views();
+  const view = views.add_view_data();
+  views.set_temporal_jitter_enabled(true);
+  for (const fov of [1.0, 0]) {
+    view.fov = fov;
+    clock.frame = 0;
+    views.update_transforms();
+    const state = new Float32Array(32);
+    copy(view, state);
+    clock.frame = 5;
+    views.update_transforms();
+    assert.ok(matches(view, state));
+  }
+  view.custom_projection_enabled = 1;
+  const p = mat4.perspective(mat4.create(), 1.0, 1.5, 0.1, 100);
+  view.projection_matrix = p;
+  views.update_transforms();
+  const state = new Float32Array(32);
+  copy(view, state);
+  p[8] = 0.03;
+  view.projection_matrix = p;
+  views.update_transforms();
+  assert.equal(matches(view, state), false);
+});
+
+test("HZB using previous depth selects the previous raster only when the logical camera matches", () => {
+  const source = readFileSync(new URL("../../engine/src/renderer/pipelines/culling_pipeline.js", import.meta.url), "utf8");
+  const hzb_camera_mode = runInNewContext(source.slice(source.indexOf("function hzb_camera_mode"), source.indexOf("const hzb_image_config")) + "\nhzb_camera_mode;");
+  const { SharedViewBuffer: views, clock } = create_jitter_test_views();
+  const view = views.add_view_data();
+  views.set_temporal_jitter_enabled(true);
+  for (const fov of [1, 0]) {
+    view.fov = fov;
+    clock.frame = 1;
+    views.update_transforms();
+    clock.frame = 4;
+    views.update_transforms();
+    assert.equal(hzb_camera_mode(false, true, view), 1);
+    assert.equal(hzb_camera_mode(false, false, view), 2);
+    assert.equal(hzb_camera_mode(true, false, view), 0);
+    view.view_position = [1, 0, 0, 1];
+    views.update_transforms();
+    assert.equal(hzb_camera_mode(false, true, view), 2);
+    view.view_position = [0, 0, 0, 1];
+    views.update_transforms();
+  }
 });
 
 test("TAA removes unequal jitter from resolved history but not previous G-buffer coordinates", () => {

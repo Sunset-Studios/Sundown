@@ -4,7 +4,7 @@
 struct MeshletOcclusionParams {
     view_index: u32,
     list_capacity: u32,
-    _pad0: u32,
+    hzb_mode: u32, // 0 current, 1 previous stationary view, 2 bypass
     _pad1: u32,
 };
 
@@ -125,7 +125,11 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let radius_world = meshlet.center_radius.w * transform_max_scale(transform);
 
     var view = view_buffer[params.view_index];
-    if (is_occluded(center_world, radius_world, &view)) {
+    if params.hzb_mode == 1u {
+        view.view_matrix = view.prev_view_matrix;
+        view.projection_matrix = view.prev_projection_matrix;
+    }
+    if params.hzb_mode != 2u && is_occluded(center_world, radius_world, &view) {
         return;
     }
 

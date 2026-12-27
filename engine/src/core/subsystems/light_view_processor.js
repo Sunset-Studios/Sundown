@@ -99,7 +99,8 @@ export class LightViewProcessor extends SimulationLayer {
           let { view: light_view, proj: light_proj } = compute_directional_light_view_projection(
             camera_view.inverse_view_projection_matrix,
             light_dir,
-            view.far
+            view.far,
+            camera_view.projection_jitter
           );
           view.view_matrix = light_view;
           view.projection_matrix = light_proj;
@@ -171,7 +172,8 @@ export class LightViewProcessor extends SimulationLayer {
             compute_directional_light_view_projection(
               camera_view.inverse_view_projection_matrix,
               light_dir,
-              light_view.far
+              light_view.far,
+              camera_view.projection_jitter
             );
           const previous_view = light_view.view_matrix;
           for (let component = 0; component < 12; component++) {

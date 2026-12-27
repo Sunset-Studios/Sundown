@@ -124,7 +124,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let projection = view_buffer[view_index].projection_matrix;
     let prev_projection = view_buffer[view_index].prev_projection_matrix;
-    let jitter_delta = (prev_projection[2].xy - projection[2].xy) * vec2<f32>(0.5, -0.5) * projection[2].w;
+    let jitter_delta = previous_raster_jitter_delta(view_index);
     let surface_speed = length((surface_uv - uv - jitter_delta) * size);
     let focal_pixels = 0.5 * size.y * abs(prev_projection[1].y);
     let hit_ratio = ssr_unpack_hit_ratio(current.a);

@@ -63,7 +63,7 @@ fn sample_history_bilinear(prev_uv: vec2<f32>, dims: vec2<u32>) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let full_resolution = textureDimensions(normal_tex);
-    if (gid.x >= full_resolution.x || gid.y >= full_resolution.y) {
+    if gid.x >= full_resolution.x || gid.y >= full_resolution.y {
         return;
     }
 
@@ -72,7 +72,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let center_normal_raw = textureLoad(normal_tex, coord, 0).xyz;
     let center_normal_len = length(center_normal_raw);
     let center_depth = textureLoad(depth_tex, coord, 0).r;
-    if (center_depth >= 0.9999 || center_normal_len < 1e-6) {
+    if center_depth >= 0.9999 || center_normal_len < 1e-6 {
         textureStore(ao_output, coord, vec4<f32>(1.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -107,7 +107,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let tap_normal_raw = textureLoad(normal_tex, tap_full_coord, 0).xyz;
             let tap_normal_len = length(tap_normal_raw);
             let tap_depth = textureLoad(depth_tex, tap_full_coord, 0).r;
-            if (tap_depth >= 0.9999 || tap_normal_len < 1e-6) {
+            if tap_depth >= 0.9999 || tap_normal_len < 1e-6 {
                 continue;
             }
 
@@ -125,17 +125,17 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let normal_weight = normal_dot8 * normal_dot8;
             let weight = spatial_weight * depth_weight * normal_weight;
 
-            ao_sum += tap_ao * weight;
-            ao_sum_sq += tap_ao * tap_ao * weight;
-            weight_sum += weight;
-            if (weight > 1e-6) {
+            ao_sum   += tap_ao * weight;
+            ao_sum_sq   += tap_ao * tap_ao * weight;
+            weight_sum   += weight;
+            if weight > 1e-6 {
                 ao_min = min(ao_min, tap_ao);
                 ao_max = max(ao_max, tap_ao);
             }
         }
     }
 
-    if (weight_sum <= 1e-6) {
+    if weight_sum <= 1e-6 {
         textureStore(ao_output, coord, vec4<f32>(1.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -148,11 +148,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let history_max = min(1.0, max(ao_max, current_ao + clamp_extent));
 
     let motion = textureLoad(motion_tex, coord, 0).xy;
-    let projection = view_buffer[view_index].projection_matrix;
-    let jitter_delta = (view_buffer[view_index].prev_projection_matrix[2].xy - projection[2].xy) * vec2<f32>(0.5, -0.5) * projection[2].w;
+    let jitter_delta = previous_raster_jitter_delta(view_index);
     let offset = vec2<f32>(-0.5, 0.5) * motion;
     let still = length((offset - jitter_delta) * vec2<f32>(full_resolution)) < 0.05;
-    let prev_uv = uv + offset * select(1.0, 0.375, still);
+    // AO and previous depth/normal are raster-space targets, not TAA outputs.
+    let prev_uv = uv + offset;
     let prev_in_bounds = all(prev_uv >= vec2<f32>(0.0)) && all(prev_uv <= vec2<f32>(1.0));
     let prev_coord = uv_to_coord(prev_uv, full_resolution);
     let prev_depth = textureLoad(prev_depth_tex, prev_coord, 0).r;
@@ -160,9 +160,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prev_normal_len = length(prev_normal_raw);
 
     var surface_history_valid = false;
-    if (prev_in_bounds && prev_depth < 0.9999 && prev_normal_len > 1e-6) {
+    if prev_in_bounds && prev_depth < 0.9999 && prev_normal_len > 1e-6 {
         let current_position = reconstruct_world_position(uv, center_depth, view_index);
-        let previous_position = reconstruct_prev_world_position(prev_uv, prev_depth, view_index);
+        let previous_position = reconstruct_prev_world_position(coord_to_uv(prev_coord, full_resolution), prev_depth, view_index);
         let view_distance = distance(view_buffer[view_index].view_position.xyz, current_position);
         let position_threshold = max(
             POSITION_REJECT_MIN,
@@ -177,7 +177,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let history_raw = sample_history_bilinear(prev_uv, full_resolution);
     let margin = select(0.0, 0.15, still);
     let history_clamped = clamp(history_raw, history_min - margin, history_max + margin);
-    let velocity_response = clamp(length(motion) * VELOCITY_RESPONSE_SCALE, 0.0, 1.0);
+    let velocity_response = clamp(2.0 * length(offset - jitter_delta) * VELOCITY_RESPONSE_SCALE, 0.0, 1.0);
     let response = max(clamp(settings.temporal_response * select(1.0, 0.5, still), 0.01, 1.0), velocity_response);
     let temporal_ao = mix(history_clamped, current_ao, response);
     let resolved_ao = select(current_ao, temporal_ao, history_available);

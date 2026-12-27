@@ -6,6 +6,7 @@ import { mat4, vec3 } from "gl-matrix";
 import {
   compute_directional_light_view_projection,
   VSM_VIRTUAL_DIM,
+  VSM_WORLD_UNITS_PER_PAGE,
 } from "../../engine/src/renderer/shadows/shadow_utils.js";
 
 test("directional shadow rotation stays fixed and translation tracks whole texels", () => {
@@ -77,4 +78,19 @@ test("cached shadow tiles refresh only when snapped movement changes their world
         );
       }
   }
+});
+
+
+test("directional shadow snapping is unaffected by raster jitter at a texel boundary", () => {
+  const light = vec3.fromValues(0, 0, 1);
+  const position = vec3.fromValues(VSM_WORLD_UNITS_PER_PAGE * 0.51, 0, 1);
+  const logical_inverse = mat4.fromTranslation(mat4.create(), position);
+  const expected = compute_directional_light_view_projection(logical_inverse, light, 1000).snapped_center;
+  const old_centers = [];
+  for (const jitter of [[0.0002, 0], [-0.0002, 0]]) {
+    const inverse = mat4.translate(mat4.create(), logical_inverse, [-jitter[0], -jitter[1], 0]);
+    old_centers.push(Array.from(compute_directional_light_view_projection(inverse, light, 1000).snapped_center));
+    assert.deepEqual(compute_directional_light_view_projection(inverse, light, 1000, jitter).snapped_center, expected);
+  }
+  assert.notDeepEqual(old_centers[0], old_centers[1]);
 });
