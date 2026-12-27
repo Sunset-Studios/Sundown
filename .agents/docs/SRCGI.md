@@ -199,7 +199,7 @@ Construction experiments in `src_common.wgsl` require rerunning `node tools/shad
 `src_merge.wgsl` runs for `level = 3`, then `2`, then `1`, dispatched indirectly with **1 workgroup of 64 threads per allocated probe** (`PROBE_DISPATCH_OFFSET`):
 
 1. **Parent lookup:** Eight trilinear taps at all levels except terminal C3; only probes in the same LOD participate.
-2. **Interval merge:** `src_merge_interval` returns local radiance plus measured transmittance times the normalized upper gather. Ignore zero-count bins even if the parent has light (Section 5). Measured black remains valid. C3 is terminal.
+2. **Interval merge:** `src_merge_interval` returns local radiance plus measured transmittance times the normalized upper gather. Ignore zero-count bins even if the parent has light (Section 5). If a transmitted interval has no supported continuation, preserve its measured opaque fraction (including black) and premultiplied radiance rather than discard the entire bin. C3 is terminal.
 3. **4:1 Morton collapse:** Each four consecutive equal-area bins form one parent cone. Store the sum of valid radiance numerators and validity weights divided by four. Alpha preserves angular coverage through the spatial gather rather than claiming full confidence from a single observed child; measured black still contributes its weight. All upper cascades reduce in place behind the read cursor after a storage barrier.
 
 ---

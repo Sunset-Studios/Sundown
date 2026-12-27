@@ -299,30 +299,22 @@ fn src_rank_terminal(rank: f32, lod: u32) -> u32 {
     return u32(rank > level) + u32(rank > level + 2.0) + u32(rank > level + 4.0);
 }
 
-// Combine normalized interval radiance and transmittance. A missing continuation
-// cannot be treated as an opaque black observation.
+// Return a premultiplied radiance numerator and known angular mass at every
+// cascade level. An absent continuation only invalidates the transmitted
+// fraction; measured opaque hits (including black) remain valid evidence.
 fn src_merge_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
     let count = raw.w & 0xffffu;
     let passes = raw.w >> 16u;
-    if count == 0u || (passes > 0u && upper.w == 0.0) {
+    if count == 0u {
         return vec4<f32>(0.0);
     }
     let local = vec3<f32>(raw.rgb) * SRC_RADIANCE_INV_SCALE;
-    let far = upper.rgb / max(upper.w, 1e-10);
-    return vec4<f32>((local + f32(passes) * far) / f32(count), 1.0);
-}
-
-// At the base cascade, preserve the independently measured opaque fraction
-// even if its transmitted part has no supported continuation. Return a
-// premultiplied radiance numerator and known angular mass.
-fn src_merge_c0_interval(raw: vec4<u32>, upper: vec4<f32>) -> vec4<f32> {
-    let count = raw.w & 0xffffu;
-    let passes = raw.w >> 16u;
-    if count > 0u && passes > 0u && upper.w <= 0.0 {
+    if passes > 0u && upper.w <= 0.0 {
         let known = f32(count - min(count, passes));
         return vec4<f32>(vec3<f32>(raw.rgb) * (SRC_RADIANCE_INV_SCALE / f32(count)), known / f32(count));
     }
-    return src_merge_interval(raw, upper);
+    let far = upper.rgb / max(upper.w, 1e-10);
+    return vec4<f32>((local + f32(passes) * far) / f32(count), 1.0);
 }
 
 // Coarser evidence is a spatially premultiplied estimate on the exact same
