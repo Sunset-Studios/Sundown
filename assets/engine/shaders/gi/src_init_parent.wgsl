@@ -46,8 +46,8 @@ fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
 }
 
 // Anchor the sampling lattice to the unjittered projected world cell. Planar
-// descendants share one physical phase across LOD 0..4; other leaves keep their
-// own phase. Integer pans cancel without an issue-order-dependent ray rank.
+// descendants share physical phases across LOD 0..2 and LOD 3..5. Other leaves
+// keep their own phase. Integer pans cancel without an issue-order-dependent rank.
 fn src_lattice_origin(p: SrcProbe) -> u32 {
     let lod = src_parent_lod(p.lod);
     let phase_level = src_plane_phase_level(p.lod);

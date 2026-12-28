@@ -2531,17 +2531,21 @@ test("RTGI planar phase addresses stay identical across nested camera shells", (
       let lod = id.x;
       let pos = vec3<f32>(-7.425,2.45898,2.097);
       let key = src_leaf_key(lod,vec3<f32>(0,1,0),pos);
-      let grids = array<vec3<i32>,5>(vec3<i32>(-99,33,27),vec3<i32>(-50,16,13),vec3<i32>(-25,8,6),vec3<i32>(-13,4,3),vec3<i32>(-7,2,1));
+      let grids = array<vec3<i32>,6>(vec3<i32>(-99,33,27),vec3<i32>(-50,16,13),vec3<i32>(-25,8,6),vec3<i32>(-13,4,3),vec3<i32>(-7,2,1),vec3<i32>(-4,1,0));
       let grid = grids[lod];
       let level = src_plane_phase_level(key);
       result[lod] = vec4<i32>(src_phase_grid(grid,level), i32((key & ~15u) | (lod + level)));
-      result[5u+lod] = vec4<i32>(i32(src_plane_phase_level(lod)),0,0,0);
+      result[6u+lod] = vec4<i32>(i32(src_plane_phase_level(lod)),0,0,0);
     }`;
-  const result = new Int32Array(40);
-  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 5, { 0: { 0: result } });
-  for (let i = 1; i < 5; i++)
-    assert.deepEqual([...result.slice(i * 4, i * 4 + 4)], [...result.slice(0, 4)]);
-  assert.deepEqual([...result.slice(20)], new Array(20).fill(0));
+  const result = new Int32Array(48);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 6, { 0: { 0: result } });
+  for (const start of [0, 3]) {
+    for (let i = start + 1; i < start + 3; i++) {
+      assert.deepEqual([...result.slice(i * 4, i * 4 + 4)], [...result.slice(start * 4, start * 4 + 4)]);
+    }
+  }
+  assert.notDeepEqual([...result.slice(0, 4)], [...result.slice(12, 16)]);
+  assert.deepEqual([...result.slice(24)], new Array(24).fill(0));
 });
 
 test("RTGI emissive cells with structured signed-coordinate aliases get different keys", () => {
