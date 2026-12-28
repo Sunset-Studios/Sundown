@@ -90,3 +90,12 @@ fn rtgi_triangle_stratum(bary: vec2<f32>, index: u32) -> vec2<f32> {
     let offset = vec2<f32>(f32(index & 1u), f32(index >> 1u));
     return 0.5 * (offset + select(bary, -bary, index == 3u));
 }
+
+// Conservative hashed occupancy rows. Colliding rows OR their bits;
+// this can only cause extra empty-bucket checks, never miss an emitter.
+const RTGI_EMITTER_ROW_RECORDS=4096u;
+const RTGI_EMITTER_ROW_WORDS=RTGI_EMITTER_ROW_RECORDS*RTGI_EMITTER_RECORD_WORDS;
+fn rtgi_emitter_row_index(cell:vec3<i32>,width:f32)->u32 {
+    let row=vec3<i32>(cell.x >> 5u, cell.y, cell.z);
+    return hash(rtgi_emitter_key(row,width))&(RTGI_EMITTER_ROW_WORDS-1u);
+}

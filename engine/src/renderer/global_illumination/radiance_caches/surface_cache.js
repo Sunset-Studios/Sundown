@@ -20,7 +20,9 @@ export const RTGI_PIXEL_BATCH_SIZE = 262144;
 // Each twelve-slot bucket spans two ray records in the reserved tail.
 const EMITTER_BUCKET_RECORDS = 8192;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
-const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2;
+// Conservative hashed X-row occupancy, matching RTGI_EMITTER_ROW_RECORDS.
+const EMITTER_ROW_RECORDS = 4096;
+const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + EMITTER_ROW_RECORDS;
 
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl" } } };

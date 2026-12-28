@@ -16,6 +16,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let light = emitters.lights[index];
     let width = rtgi_emitter_width(light.normal_area.w);
     let cell = vec3<i32>(floor(light.position_radius.xyz / width));
+    let row_base=arrayLength(&reservoirs)-(RTGI_EMITTER_RECORDS+RTGI_EMITTER_GRIDS+RTGI_EMITTER_ROW_RECORDS)*RTGI_EMITTER_RECORD_WORDS;
+    atomicOr(&reservoirs[row_base+rtgi_emitter_row_index(cell,width)],1u << (bitcast<u32>(cell.x) & 31u));
     let grid = u32(width == RTGI_LARGE_EMITTER_CELL_SIZE);
     let bounds = arrayLength(&reservoirs) - (RTGI_EMITTER_RECORDS + RTGI_EMITTER_GRIDS - grid) * RTGI_EMITTER_RECORD_WORDS;
     let ordered = bitcast<vec3<u32>>(cell) ^ vec3<u32>(RTGI_CELL_SIGN);
