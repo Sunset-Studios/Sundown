@@ -417,3 +417,24 @@ ${read("src_world_pack")
   publish(1, 0, [0, 0, 5], key, [0.075, 0.075, 1.75, 1]);
   approx(run(2, 1, key, [0, 0, 2]), [0.075, 0.075, 1.75, 1]);
 });
+
+test("Buried world anchor repairs stay on the original tangent footprint", () => {
+  const source = `
+    ${read("src_anchor_common")}
+    @group(0) @binding(0) var<storage,read_write> result:array<vec2<f32>>;
+    @compute @workgroup_size(1) fn cs() {
+      result[0] = src_anchor_slab_exits(24.075,24.075,0.15,0.1,0.045);
+      result[1] = src_anchor_slab_exits(-35.925,-35.925,0.15,0.1,0.045);
+      result[2] = src_anchor_slab_exits(0.075,0.075,0.15,0.045,0.1);
+      result[3] = src_anchor_slab_exits(0.075,0.075,0.15,0.03,0.03);
+      result[4] = src_anchor_slab_exits(0.075,0.075,0.15,0.09,0.09);
+      result[5] = src_anchor_slab_exits(0.075,0.075,0.15,0.0731,0.09);
+      result[6] = src_anchor_slab_exits(0.075,0.075,0.15,0.072,0.09);
+    }`;
+  const result = new Float32Array(14);
+  exec(source, "cs", 1, { 0: { 0: result } });
+  const expected = [24.122, 1, -35.878, 1, 0.028, 1, 0, 0, 0, 0, 0, 0, 0.001, 1];
+  result.forEach((v, i) =>
+    assert.ok(Math.abs(v - expected[i]) < 1e-5, `slab exit ${i}: ${v} != ${expected[i]}`)
+  );
+});
