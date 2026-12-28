@@ -18,12 +18,15 @@
 
 @group(1) @binding(12) var<storage, read_write> oldest: SrcHistory;
 @group(1) @binding(13) var<uniform> baseline_counter: SrcCounter;
+@group(1) @binding(14) var emitter_influence: texture_2d<u32>;
+#include "gi/src_emitter_refinement.wgsl"
 
 #include "gi/src_interval.wgsl"
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    src_world_mode=baseline_counter._pad0;
+    src_world_mode = baseline_counter._pad0;
+    src_refinement_disabled = baseline_counter._pad4 != 0u;
     let size = textureDimensions(ray_radiance);
     if any(gid.xy >= size) { return; }
     let pixel = vec2<i32>(gid.xy);
@@ -48,7 +51,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let receiver = src_receiver(pixel, size, shading_normal, depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(normal, receiver.normal, receiver.planar);
     let position = src_probe_position(pixel, size, raster_position, receiver);
-    let lod = src_select_lod(position, address_normal, size.y, true);
+    let lod = src_refined_lod(src_select_lod(position, address_normal, size.y, true),position,address_normal);
     var direction: vec3<f32>;
     if src_use_stratified(lod.base, baseline_counter.probe_count) {
         direction = src_stratified_direction(indices_and_samples[index], receiver.normal);
@@ -68,7 +71,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let leaf = src_deposit_lod(grid, direction_bin, q_rgb, terminal, key, guided, false);
     var path = leaf | (direction_bin << 16u) | (terminal << 27u);
-    let collect_other = lod.blend > 0.0 || ((src_world_mode!=0u || src_plane_axis(address_normal) == 3u) && src_allow_broad_shells(baseline_counter.probe_count));
+    let collect_other = lod.blend > 0.0 || ((src_world_mode != 0u || src_plane_axis(address_normal) == 3u) && src_allow_broad_shells(baseline_counter.probe_count));
     if collect_other && lod.base < SRC_MAX_LOD {
         let next_terminal = src_rank_terminal(ray.w, lod.base + 1u);
         let next = src_deposit_lod(grid >> vec3<u32>(1u), direction_bin, q_rgb, next_terminal, key + 1u, guided, false);

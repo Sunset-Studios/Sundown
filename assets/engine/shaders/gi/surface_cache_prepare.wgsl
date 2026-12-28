@@ -17,6 +17,8 @@
 @group(1) @binding(11) var<uniform> baseline_counter: SrcCounter;
 @group(1) @binding(12) var<storage,read> world_hashmaps: array<SrcHashEntry>;
 @group(1) @binding(13) var<storage,read> world_anchors: array<vec4<f32>>;
+@group(1) @binding(14) var emitter_influence: texture_2d<u32>;
+#include "gi/src_emitter_refinement.wgsl"
 
 // Generic and very distant probes collect contiguous directions from a world-key seed.
 // Near/mid planar probes and both light samplers retain their projected lattice.
@@ -45,6 +47,7 @@ var<workgroup> offsets: array<u32, SORT_BINS>;
 
 fn prepare_ray(local_index: u32) -> u32 {
     src_world_mode = params.world_mode;
+    src_refinement_disabled = params._pad0 != 0u;
     if local_index >= batch.size {
         return INACTIVE_BIN;
     }
@@ -104,7 +107,7 @@ fn prepare_ray(local_index: u32) -> u32 {
         );
         position = src_probe_position(pixel, params.resolution, position, receiver);
         let address_normal = src_address_normal(normal_data.xyz,receiver.normal,receiver.planar);
-        world_overlap = params.world_mode != 0u && src_select_lod(position,address_normal,params.resolution.y,true).blend > 0.0;
+        world_overlap = params.world_mode != 0u && src_refined_lod(src_select_lod(position,address_normal,params.resolution.y,true),position,address_normal).blend > 0.0;
     }
 
     let normal = receiver.normal;

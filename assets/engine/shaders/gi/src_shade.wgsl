@@ -13,6 +13,8 @@
 @group(1) @binding(7) var<storage, read> receiver_samples: array<u32>;
 @group(1) @binding(8) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(9) var<storage, read> cells: array<SurfaceCacheCell>;
+@group(1) @binding(10) var emitter_influence: texture_2d<u32>;
+#include "gi/src_emitter_refinement.wgsl"
 
 #include "gi/surface_cache_lookup.wgsl"
 
@@ -64,6 +66,31 @@ fn src_sample_lod(position: vec3<f32>, oct_local: vec2<f32>, key: u32) -> vec4<f
     }
     if sum.w > 1e-6 { return vec4<f32>(sum.rgb / sum.w, sum.w); }
     return vec4<f32>(0.0);
+}
+
+// Integrate one pixel's projected receiver-plane footprint, not neighboring
+// pixels. The same physical RC field and surface layer are evaluated at each
+// Gauss point, independent of screen history or raster sample jitter.
+fn src_sample_emitter_footprint(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f32>, plane: vec3<f32>, oct_local: vec2<f32>, key: u32) -> vec4<f32> {
+    let view_index = u32(frame_info.view_index);
+    let view = view_buffer[view_index];
+    let camera = view.view_position.xyz;
+    let numerator = dot(position - camera, plane);
+    let offset = view.projection_matrix[2].xy;
+    let uv = coord_to_uv(pixel, size);
+    var sum = vec4<f32>(0.0);
+    for (var j = 0u; j < 4u; j++) {
+        let point = (vec2<f32>(f32(j & 1u),f32(j >> 1u)) * 2.0 - 1.0) * 0.2886751346;
+        let ray = visibility_camera_ray(uv + point / vec2<f32>(size), offset,view_index);
+        let denominator = dot(ray, plane);
+        if abs(denominator) < 1e-5 { continue; }
+        let t = numerator / denominator;
+        if t <= 0.0 { continue; }
+        let sample = src_sample_lod(camera + ray * t, oct_local, key);
+        sum     += vec4<f32>(sample.rgb * sample.w, sample.w) * 0.25;
+    }
+    if sum.w <= 1e-6 { return src_sample_lod(position, oct_local, key); }
+    return vec4<f32>(sum.rgb / sum.w,sum.w);
 }
 
 // Blend by measured cosine support, not just distance to the shell boundary.
@@ -123,9 +150,17 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     let address_normal = src_address_normal(normal_data.xyz, receiver.normal, receiver.planar);
     let position = src_probe_position(pixel, size, raster_position, receiver);
     let oct_local = vec2<f32>(1.0) + encode_octahedral_normalized(normal) * 6.0;
-    let lod = src_select_lod(position, address_normal, size.y, false);
+    let lod = src_refined_lod(src_select_lod(position, address_normal, size.y, false),position,address_normal);
     let key = src_leaf_key(lod.base, address_normal, position);
-    var estimate = src_sample_lod(position, oct_local, key);
+    var estimate: vec4<f32>;
+    let view = view_buffer[u32(frame_info.view_index)];
+    let footprint = src_pixel_footprint(position - view.view_position.xyz, receiver.normal);
+    let refine = !src_refinement_disabled && SRC_FORCE_LOD < 0 && src_world_mode == 1u && lod.base == SRC_EMITTER_REFINED_LOD && lod.blend == 0.0 && src_plane_axis(address_normal) < 3u && src_emitter_influence_at(position);
+    if refine && receiver.planar && src_plane_axis(address_normal) < 3u && abs(view.projection_matrix[3].w) < 0.5 && footprint.x / footprint.y > 0.5 * src_spacing(0u,lod.base) {
+        estimate = src_sample_emitter_footprint(pixel,size,raster_position,receiver.normal,oct_local,key);
+    } else {
+        estimate = src_sample_lod(select(position,raster_position,refine), oct_local, key);
+    }
     if lod.base < SRC_MAX_LOD && lod.blend > 0.0 {
         let hi = src_sample_lod(position, oct_local, key + 1u);
         estimate = src_blend_lod(estimate, hi, lod.blend);
@@ -167,7 +202,8 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    src_world_mode=params.world_mode;
+    src_world_mode = params.world_mode;
+    src_refinement_disabled = params._pad0 != 0u;
     let size = textureDimensions(depth_texture);
     if all(gid.xy < size) {
         let pixel = vec2<i32>(gid.xy);

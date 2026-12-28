@@ -1,3 +1,4 @@
+import { EMISSIVE_LIGHT_WORD_STRIDE } from "../pipelines/light_sampling_pipeline.js";
 import { CVarSystem } from "../../core/cvar_system.js";
 import { EngineCVars } from "../../../config/cvars.js";
 import { DebugDrawType, RenderPassFlags } from "../renderer_types.js";
@@ -91,6 +92,23 @@ export class RTGI {
       inputs: Array(5),
       outputs: Array(1),
     };
+    this.influence_buffer_config = {
+      name: "rtgi_emitter_influence_data",
+      size: 8192,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    };
+    this.influence_texture_config = {
+      name: "rtgi_emitter_influence",
+      width: 256,
+      height: 32,
+      format: "r32uint",
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.influence_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_emitter_influence.wgsl" } } },
+      inputs: Array(2),
+      outputs: Array(1),
+    };
     this.world_anchor_config = {
       name: "rtgi_world_anchors",
       size: PROBE_WORDS,
@@ -141,13 +159,13 @@ export class RTGI {
     }));
     this.world_anchor_passes = PROBE_LIMITS.map(() => ({
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_world_anchor.wgsl" } } },
-      inputs: Array(12),
+      inputs: Array(13),
       outputs: Array(1),
     }));
     this.world_pack_passes = PROBE_LIMITS.map(() => ({
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_world_pack.wgsl" } } },
-      inputs: Array(4),
-      outputs: Array(1),
+      inputs: Array(8),
+      outputs: Array(2),
     }));
     this.frame = {};
     this.output_config = {
@@ -280,19 +298,19 @@ export class RTGI {
     }));
     this.capacity_begin = capacity_pass("gi/src_capacity_begin.wgsl", 2, 2);
     this.capacity_upper_pressure = capacity_pass("gi/src_capacity_upper_pressure.wgsl", 4, 1);
-    this.capacity_checks = Array.from({ length: 2 }, () =>
-      capacity_pass("gi/src_capacity_check.wgsl", 2, 1)
+    this.capacity_checks = Array.from({ length: 3 }, () =>
+      capacity_pass("gi/src_capacity_check.wgsl", 3, 1)
     );
-    this.capacity_clears = Array.from({ length: 2 }, () =>
+    this.capacity_clears = Array.from({ length: 3 }, () =>
       capacity_pass("gi/src_capacity_clear.wgsl", 5, 4)
     );
-    this.capacity_runs = Array.from({ length: 3 }, () => ({
-      init: capacity_pass("gi/src_init_c0.wgsl", 10, 6),
+    this.capacity_runs = Array.from({ length: 4 }, () => ({
+      init: capacity_pass("gi/src_init_c0.wgsl", 11, 6),
       baseline: capacity_pass("gi/src_capacity_snapshot.wgsl", 4, 2),
-      expand: capacity_pass("gi/src_expand_c0.wgsl", 7, 4),
-      expand_small: capacity_pass("gi/src_expand_c0.wgsl", 7, 4, "cs_small"),
+      expand: capacity_pass("gi/src_expand_c0.wgsl", 8, 4),
+      expand_small: capacity_pass("gi/src_expand_c0.wgsl", 8, 4, "cs_small"),
       halo_snapshot: capacity_pass("gi/src_capacity_snapshot.wgsl", 4, 2),
-      halo: capacity_pass("gi/src_expand_c0.wgsl", 7, 4, "cs_world_halo"),
+      halo: capacity_pass("gi/src_expand_c0.wgsl", 8, 4, "cs_world_halo"),
     }));
     this.halo_counter_config = {
       ...this.baseline_c0_counter_config,
@@ -321,17 +339,17 @@ export class RTGI {
             level === 0 ? THREAD_DISPATCH_OFFSET : PROBE_DISPATCH_OFFSET
           ),
     }));
-    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(14), outputs: Array(6) };
+    this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(15), outputs: Array(6) };
     this.probe_overlay = null;
     this.debug_level = -1;
-    this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(9), outputs: Array(1) };
+    this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(10), outputs: Array(1) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
     this.resolve_c0_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_resolve_c0_atlas.wgsl" } } },
       inputs: Array(5),
       outputs: Array(1),
     };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(10), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(11), outputs: Array(1) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
@@ -516,17 +534,25 @@ export class RTGI {
     );
     frame.ray_ranges = graph.create_buffer(this.ranges_config);
     this.bind_interval_history(graph, pixel_count);
+    this.add_emitter_influence(graph, frame);
     this.add_probe_init(graph, frame);
     this.radiance_cache.begin_frame(graph, width, height, pixel_count, emissive_lights);
-    graph.add_pass("rtgi_src_copy_capacity_mode", RenderPassFlags.GraphLocal, {}, (g, f, e) =>
+    graph.add_pass("rtgi_src_copy_capacity_mode", RenderPassFlags.GraphLocal, {}, (g, f, e) => {
       e.copyBufferToBuffer(
         g.get_physical_buffer(frame.baseline_c0_counter).buffer,
         4,
         g.get_physical_buffer(this.radiance_cache.params).buffer,
         32,
         4
-      )
-    );
+      );
+      e.copyBufferToBuffer(
+        g.get_physical_buffer(frame.baseline_c0_counter).buffer,
+        44,
+        g.get_physical_buffer(this.radiance_cache.params).buffer,
+        36,
+        4
+      );
+    });
     frame.world_hashmaps = this.hashmaps;
     frame.world_anchors = graph.create_buffer(this.world_anchor_config);
     frame.world_dispatches = this.world_dispatch_configs.map((config) =>
@@ -577,6 +603,40 @@ export class RTGI {
     this.debug_texture = null;
   }
 
+  add_emitter_influence(graph, frame) {
+    const buffer = graph.create_buffer(this.influence_buffer_config);
+    frame.emitter_influence = graph.create_image(this.influence_texture_config);
+    graph.add_pass(
+      "rtgi_clear_emitter_influence",
+      RenderPassFlags.GraphLocal,
+      { outputs: [buffer] },
+      (g, f, e) => e.clearBuffer(g.get_physical_buffer(buffer).buffer)
+    );
+    const pass = this.influence_pass;
+    pass.inputs[0] = frame.emissive_lights;
+    pass.inputs[1] = pass.outputs[0] = buffer;
+    const count = Math.min(
+      65536,
+      Math.floor(
+        (graph.get_resource_config(frame.emissive_lights).size - 4) / EMISSIVE_LIGHT_WORD_STRIDE
+      )
+    );
+    graph.add_pass("rtgi_build_emitter_influence", RenderPassFlags.Compute, pass, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch(Math.ceil(count / 128), 1, 1)
+    );
+    graph.add_pass(
+      "rtgi_copy_emitter_influence",
+      RenderPassFlags.GraphLocal,
+      { inputs: [buffer], outputs: [frame.emitter_influence] },
+      (g, f, e) =>
+        e.copyBufferToTexture(
+          { buffer: g.get_physical_buffer(buffer).buffer, bytesPerRow: 1024 },
+          { texture: g.get_physical_image(frame.emitter_influence).image },
+          { width: 256, height: 32, depthOrArrayLayers: 1 }
+        )
+    );
+  }
+
   add_probe_init(graph, frame) {
     this.hashmaps = graph.create_buffer(this.hashmaps_config);
     this.probes = graph.create_buffer(this.probes_config);
@@ -595,7 +655,7 @@ export class RTGI {
     graph.add_pass("rtgi_src_capacity_begin", RenderPassFlags.Compute, begin, (g, f) =>
       g.get_physical_pass(f.current_pass).dispatch(1, 1, 1)
     );
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       const run = this.capacity_runs[attempt];
       const init = run.init;
       init.inputs = [
@@ -609,6 +669,7 @@ export class RTGI {
         frame.ray_indices,
         frame.extra_c0_counts,
         frame.capacity,
+        frame.emitter_influence,
       ];
       init.outputs = [
         this.hashmaps,
@@ -649,6 +710,7 @@ export class RTGI {
           frame.extra_c0_counts,
           frame.baseline_c0_counter,
           frame.capacity,
+          frame.emitter_influence,
         ];
         pass.outputs = [this.hashmaps, this.probes, this.counters[0], frame.ray_ranges];
         graph.add_pass(`rtgi_src_${tag}_${attempt}`, RenderPassFlags.Compute, pass, (g, f) =>
@@ -677,6 +739,7 @@ export class RTGI {
         frame.extra_c0_counts,
         frame.halo_counter,
         frame.capacity,
+        frame.emitter_influence,
       ];
       halo.outputs = [this.hashmaps, this.probes, this.counters[0], frame.ray_ranges];
       graph.add_pass(`rtgi_src_world_halo_${attempt}`, RenderPassFlags.Compute, halo, (g, f) =>
@@ -684,9 +747,9 @@ export class RTGI {
           .get_physical_pass(f.current_pass)
           .dispatch_indirect(g.get_physical_buffer(frame.capacity_dispatches[1]), 0)
       );
-      if (attempt < 2) {
+      if (attempt < 3) {
         const check = this.capacity_checks[attempt];
-        check.inputs = [frame.capacity, this.counters[0]];
+        check.inputs = [frame.capacity, this.counters[0], frame.halo_counter];
         check.outputs = [frame.capacity];
         graph.add_pass(
           `rtgi_src_capacity_check_${attempt}`,
@@ -787,14 +850,25 @@ export class RTGI {
     a[9] = this.radiance_cache.entity_index_lookup;
     a[10] = this.stages[l];
     a[11] = frame.capacity;
+    a[12] = frame.emitter_influence;
     graph.add_pass(`rtgi_world_anchors_${l}`, RenderPassFlags.Compute, pass, (g, f) =>
       g
         .get_physical_pass(f.current_pass)
         .dispatch_indirect(g.get_physical_buffer(this.counters[l]), THREAD_DISPATCH_OFFSET)
     );
     const pack = this.world_pack_passes[l];
-    pack.inputs = [this.counters[l], this.stages[l], frame.world_anchors, packets];
+    pack.inputs = [
+      this.counters[l],
+      this.stages[l],
+      frame.world_anchors,
+      packets,
+      this.probes,
+      this.hashmaps,
+      frame.capacity,
+      frame.emitter_influence,
+    ];
     pack.outputs[0] = packets;
+    pack.outputs[1] = frame.world_anchors;
     graph.add_pass(`rtgi_world_pack_${l}`, RenderPassFlags.Compute, pack, (g, f) =>
       g
         .get_physical_pass(f.current_pass)
@@ -894,6 +968,7 @@ export class RTGI {
     dep[9] = this.deposit_pass.outputs[3] = this.cascades[3];
     dep[11] = frame.history;
     dep[13] = frame.baseline_c0_counter;
+    dep[14] = frame.emitter_influence;
     dep[10] = this.deposit_pass.outputs[4] = frame.ray_indices;
     graph.add_pass(
       "rtgi_src_deposit",
@@ -924,6 +999,7 @@ export class RTGI {
       inputs[6] = this.cascades[this.debug_level];
       inputs[7] = this.debug_pass.outputs[0] = frame.output;
       inputs[8] = frame.capacity;
+      inputs[9] = frame.emitter_influence;
       graph.add_pass(
         cascade_debug_names[this.debug_level],
         RenderPassFlags.Compute,
@@ -1039,6 +1115,7 @@ export class RTGI {
     shade[7] = frame.ray_indices;
     shade[8] = this.radiance_cache.params;
     shade[9] = this.radiance_cache.cells;
+    shade[10] = frame.emitter_influence;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,
