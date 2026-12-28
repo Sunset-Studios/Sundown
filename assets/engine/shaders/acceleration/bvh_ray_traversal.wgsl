@@ -4,6 +4,8 @@ const BVH_TRAVERSAL_WORKGROUP_SIZE = 64u;
 const BVH_TRAVERSAL_WORKGROUP_SIZE = 128u;
 #endif
 
+const TLAS_NODE_STACK_SIZE = 32;
+
 // BLAS traversal is nested inside TLAS traversal, so only the deeper BLAS stack moves to
 // workgroup memory. Lane-interleaving keeps each wave's stack accesses bank-friendly while
 // avoiding the dynamically indexed private array that commonly spills to thread-local memory.
@@ -237,7 +239,7 @@ fn bvh_trace_closest(
         return finalize_closest_hit(result, tlas_only);
     }
 
-    var node_stack: array<BVHDeferredNode, NODE_STACK_SIZE>;
+    var node_stack: array<BVHDeferredNode, TLAS_NODE_STACK_SIZE>;
     var stack_size = 0u;
     var current_ray = *ray;
     var node = tlas_bvh2_bounds[tlas_bvh_info.bvh2_count - 1u];
@@ -376,7 +378,7 @@ fn bvh_trace_any(ray: ptr<function, Ray>) -> bool {
         return false;
     }
 
-    var node_stack: array<u32, NODE_STACK_SIZE>;
+    var node_stack: array<u32, TLAS_NODE_STACK_SIZE>;
     var stack_size = 0u;
     var node = tlas_bvh2_bounds[tlas_bvh_info.bvh2_count - 1u];
 #if BVH_TRAVERSAL_COLLECT_STATS

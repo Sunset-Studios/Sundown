@@ -24,6 +24,7 @@ class ComputeTask {
     task.dispatch_y = dispatch_y;
     task.dispatch_z = dispatch_z;
     task.entry_point = entry_point;
+    task.indirect = null;
   }
 }
 
@@ -87,6 +88,10 @@ export class ComputeTaskQueue {
           }
         }
 
+        const dispatch_args = task.indirect
+          ? render_graph.register_buffer(task.indirect.buffer.config.name)
+          : null;
+        const inputs = task.indirect ? [...task.inputs, dispatch_args] : task.inputs;
         render_graph.add_pass(
           task.name,
           RenderPassFlags.Compute,
@@ -94,12 +99,19 @@ export class ComputeTaskQueue {
             shader_setup: {
               pipeline_shaders: { compute: { path: task.shader, entry_point: task.entry_point } },
             },
-            inputs: task.inputs,
+            inputs,
             outputs: task.outputs,
           },
-        (graph, frame_data) => {
+          (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            pass.dispatch(task.dispatch_x, task.dispatch_y, task.dispatch_z);
+            if (task.indirect) {
+              pass.dispatch_indirect(
+                graph.get_physical_buffer(dispatch_args),
+                task.indirect.offset
+              );
+            } else {
+              pass.dispatch(task.dispatch_x, task.dispatch_y, task.dispatch_z);
+            }
           }
         );
       }
@@ -127,6 +139,10 @@ export class ComputeTaskQueue {
           }
         }
 
+        const dispatch_args = task.indirect
+          ? render_graph.register_buffer(task.indirect.buffer.config.name)
+          : null;
+        const inputs = task.indirect ? [...task.inputs, dispatch_args] : task.inputs;
         render_graph.add_pass(
           task.name,
           RenderPassFlags.Compute,
@@ -134,12 +150,19 @@ export class ComputeTaskQueue {
             shader_setup: {
               pipeline_shaders: { compute: { path: task.shader, entry_point: task.entry_point } },
             },
-            inputs: task.inputs,
+            inputs,
             outputs: task.outputs,
           },
-        (graph, frame_data) => {
+          (graph, frame_data) => {
             const pass = graph.get_physical_pass(frame_data.current_pass);
-            pass.dispatch(task.dispatch_x, task.dispatch_y, task.dispatch_z);
+            if (task.indirect) {
+              pass.dispatch_indirect(
+                graph.get_physical_buffer(dispatch_args),
+                task.indirect.offset
+              );
+            } else {
+              pass.dispatch(task.dispatch_x, task.dispatch_y, task.dispatch_z);
+            }
           }
         );
       }

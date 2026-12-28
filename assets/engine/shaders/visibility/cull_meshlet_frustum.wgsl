@@ -100,6 +100,8 @@ fn is_meshlet_backfacing(
         return false;
     }
 
+    // A disabled normal cone cannot establish a conservative backface reject.
+    if meshlet.normal_cone.w >= 1.0 {return false;}
     let transform = entity_transforms[entity_resolved].transform;
     let scale_x = length(transform[0].xyz);
     let scale_y = length(transform[1].xyz);

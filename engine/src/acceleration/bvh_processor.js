@@ -33,6 +33,7 @@ import { FragmentGpuBuffer } from "../core/ecs/solar/memory.js";
 import { Buffer } from "../renderer/buffer.js";
 import { StaticMeshFragment } from "../core/ecs/fragments/static_mesh_fragment.js";
 import { MeshData } from "../renderer/mesh_data.js";
+import { TLASRefit, TLAS_REFIT_MIN_SLOTS } from "./tlas_refit.js";
 
 // ╔══════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
 // ║                                          COMPUTE TASK IDENTIFIERS                                             ║
@@ -120,6 +121,7 @@ export class BVHProcessor {
   // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
   
   // ─── OneSweep Radix Sort Uniforms ─────────────────────────────────────────────────────────────────────────────────
+  tlas_refit = null;
   sort_uniforms_buffers = [];                    // Per-pass uniform buffers (4 passes for 32-bit keys)
   radix_uniforms_data = new Uint32Array(4);      // [element_count, radix_shift, thread_blocks, padding]
   
@@ -227,20 +229,39 @@ export class BVHProcessor {
 
     const primitive_count = this._get_primitive_slot_count();
     const live_primitive_count = EntityManager.get_total_subscribed(TransformFragment);
-    if (primitive_count === 0 || live_primitive_count === 0) return;
-
-    // Dynamic capacity management - grow when needed with 2x expansion
-    // This amortizes reallocation cost while handling dynamic scenes
-    if (this.max_primitives < primitive_count) {
-      this.resize(primitive_count * 2);         // Double capacity for future growth
+    if (primitive_count === 0 || live_primitive_count === 0) {
+      BVH.to_gpu_data().bvh_info_buffer.write(new Uint32Array(6));
+      this.tlas_refit?.invalidate();
+      return;
     }
 
-    // ═══ Execute H-PLOC Pipeline Phases ═══════════════════════════════════════════════════════════════════════════
-    this.update_bounds();                       // Phase 1: Entity AABB computation & scene bounds
-    this.compute_morton_codes();                // Phase 2: 3D positions → Morton Z-order codes
-    this.clear_onesweep();                      // Phase 3a: Initialize OneSweep sort workspace
-    this.radix_sort();                          // Phase 3b: Sort primitives by Morton codes
-    this.build_bvh2();                          // Phase 4: Construct binary BVH using H-PLOC
+    const reuse_enabled = primitive_count >= TLAS_REFIT_MIN_SLOTS;
+    const required_capacity = primitive_count * (reuse_enabled ? 2 : 1);
+    if (this.max_primitives < required_capacity) {
+      this.resize(Math.max(required_capacity, this.max_primitives * 2, primitive_count * 2));
+    }
+
+    this.update_bounds();
+
+    if (!reuse_enabled) {
+      this.tlas_refit?.invalidate();
+      this.compute_morton_codes();
+      this.clear_onesweep();
+      this.radix_sort();
+      this.build_bvh2();
+      return;
+    }
+
+    this.tlas_refit ??= new TLASRefit();
+    const bvh = BVH.to_gpu_data();
+    const bounds = EntityManager.get_fragment_gpu_buffer(TransformFragment, bounds_name);
+    const first_build_task = this.tlas_refit.begin(bvh, bounds, primitive_count);
+
+    this.compute_morton_codes(false);
+    this.clear_onesweep();
+    this.radix_sort();
+    this.build_bvh2();
+    this.tlas_refit.end(bvh, bounds.buffer, primitive_count, first_build_task);
   }
 
   // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -353,7 +374,7 @@ export class BVHProcessor {
    * 
    * @returns {void}
    */
-  compute_morton_codes() {
+  compute_morton_codes(reset_info = true) {
     // Bounds are written into a dense active-chunk slot domain, which can still
     // contain holes. Keep downstream TLAS stages on that same domain so valid
     // bounds in later slots are not skipped when live entities are sparse.
@@ -381,7 +402,7 @@ export class BVHProcessor {
     this.bvh2_data[3] = 0;                      // prim_base - Base index for primitive storage
     this.bvh2_data[4] = 0;                      // node_base - Base index for node storage
     this.bvh2_data[5] = 0;                      // is_blas - 0 for TLAS (store AABB indices)
-    bvh.bvh_info_buffer.write(this.bvh2_data);
+    if (reset_info) bvh.bvh_info_buffer.write(this.bvh2_data);
 
     // ─── Configure Morton Code Generation Inputs ─────────────────────────────────────────────────────────────────
     this.morton_code_inputs[0] = bounds_buffer.buffer;         // Entity bounding boxes for center computation
@@ -755,6 +776,8 @@ export class BVHProcessor {
    */
   destroy() {
     // Destroy the underlying BVH system and all associated GPU buffers
+    this.tlas_refit?.destroy();
+    this.tlas_refit = null;
     BVH.destroy();
     
     // Clean up OneSweep radix sort uniform buffers

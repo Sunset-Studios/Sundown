@@ -5,10 +5,13 @@ Start with the matching overview. Stop when it answers the question. For deeper 
 | Task | First read | Detail |
 | --- | --- | --- |
 | RTGI / SRCGI / Split Radiance Cascades, emissive sampling, multi-bounce surface cache, accumulation, SSR fallback, deferred lighting, `rtgi_stats` | [RTGI overview and implementation map](renderer/gi/rtgi.md) | [Dataflow](renderer/gi/srcgi.md#4-visual-dataflow), [invariants](renderer/gi/srcgi.md#5-non-negotiable-invariants), [verification](renderer/gi/srcgi.md#6-agent-verification-checklist) |
+| TLAS / BVH construction, topology reuse, GPU refitting | [GPU TLAS construction and refitting](acceleration/tlas.md) | [Validation](acceleration/tlas.md#verification) |
 | Diagnostics, smoke catalogs, Electron smoke lifecycle and reports | [Runtime smoke checks](tools/smoke.md) | [Repair workflow](../skills/smoke-repair/SKILL.md) |
 | Tray launch configuration, popup windows and tray example | [Desktop tray mode](desktop/tray.md) | |
 
 ## Source freshness
+
+[tlas.sha256](acceleration/tlas.sha256) tracks the GPU TLAS guide.
 
 [rtgi.sha256](renderer/gi/rtgi.sha256) tracks the source snapshot shared by the RTGI overview and SRCGI guide. From the repo root, check it without reading the manifest into context:
 

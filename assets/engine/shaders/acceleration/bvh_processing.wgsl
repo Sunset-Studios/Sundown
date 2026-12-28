@@ -401,6 +401,12 @@ fn build_bvh2_hploc(
     @builtin(subgroup_size) subgroup_size: u32
 ) {
     let total = bvh_data.leaf_count;
+    if bvh_data.is_blas == 0u && total < 2u {
+        if gid.x == 0u {
+            atomicStore(&bvh_data.bvh2_count, select(0u, atomicLoad(&cluster_idx[0]) + 1u, total == 1u));
+        }
+        return;
+    }
 
     let lane = subgroup_id;
     let warp_ctx = make_warp_ctx(local_id.x, lane, subgroup_size);

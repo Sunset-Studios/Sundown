@@ -82,6 +82,8 @@ fn is_occluded(center_world: vec3<f32>, radius: f32, view: ptr<function, View>) 
     let level = clamp(level_floor, 0.0, f32(textureNumLevels(input_texture) - 1u));
 
     var max_depth = 0.0;
+    var max_raw_depth = 0.0;
+    let monotone_depth = (*view).near > 0.0 && (*view).far > (*view).near;
     for (var ix = 0u; ix < 3u; ix = ix + 1u) {
         for (var iy = 0u; iy < 3u; iy = iy + 1u) {
             let uv = vec2<f32>(
@@ -89,10 +91,17 @@ fn is_occluded(center_world: vec3<f32>, radius: f32, view: ptr<function, View>) 
                 mix(uv_rect.y, uv_rect.w, f32(iy) * 0.5)
             );
             let raw_depth = textureSampleLevel(input_texture, non_filtering_sampler, uv, level).r;
-            max_depth = max(max_depth, linearize_depth(raw_depth, (*view).near, (*view).far, params.view_index));
+            if monotone_depth {
+                max_raw_depth = max(max_raw_depth,raw_depth);
+            } else {
+                max_depth = max(max_depth,linearize_depth(raw_depth,(*view).near,(*view).far,params.view_index));
+            }
         }
     }
 
+    if monotone_depth {
+        max_depth = max(0.0,linearize_depth(max_raw_depth,(*view).near,(*view).far,params.view_index));
+    }
     return sphere_depth >= max_depth + 1.0;
 }
 
