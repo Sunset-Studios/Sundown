@@ -96,12 +96,10 @@ fn is_occluded(center_world: vec3<f32>, radius: f32, view: ptr<function, View>) 
     return sphere_depth >= max_depth + 1.0;
 }
 
-@compute @workgroup_size(64)
-fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let meshlet_list_index = global_id.x;
+fn evaluate_occlusion_meshlet(meshlet_list_index: u32, entry: ptr<function, vec4<u32>>) -> bool {
     let visible_count = atomicLoad(&in_draw_command[0].instance_count);
     if (meshlet_list_index >= visible_count || meshlet_list_index >= params.list_capacity) {
-        return;
+        return false;
     }
 
     let visible_entry = in_visible_meshlets[meshlet_list_index];
@@ -111,12 +109,12 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let row = object_instances[object_instance_index].row;
     let entity_row = get_entity_row(row);
     if (entity_row >= arrayLength(&entity_index_lookup)) {
-        return;
+        return false;
     }
 
     let entity_resolved = entity_index_lookup[entity_row];
     if (entity_resolved == INVALID_IDX || entity_resolved >= arrayLength(&entity_transforms)) {
-        return;
+        return false;
     }
 
     let transform = entity_transforms[entity_resolved].transform;
@@ -130,10 +128,26 @@ fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
         view.projection_matrix = view.prev_projection_matrix;
     }
     if params.hzb_mode != 2u && is_occluded(center_world, radius_world, &view) {
-        return;
+        return false;
     }
 
-    let append_index = atomicAdd(&out_draw_command[0].instance_count, 1u);
+    *entry = visible_entry;
+    return true;
+}
 
-    out_visible_meshlets[append_index] = visible_entry;
+@compute @workgroup_size(64)
+fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    var entry = vec4<u32>(0u);
+    let visible = evaluate_occlusion_meshlet(global_id.x, &entry);
+    let count = u32(visible);
+    let offset = subgroupExclusiveAdd(count);
+    let total = subgroupAdd(count);
+    var base = 0u;
+    if subgroupElect() && total != 0u {
+        base = atomicAdd(&out_draw_command[0].instance_count, total);
+    }
+    base = subgroupBroadcastFirst(base);
+    if visible {
+        out_visible_meshlets[base + offset] = entry;
+    }
 }

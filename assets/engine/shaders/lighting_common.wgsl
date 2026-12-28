@@ -54,7 +54,7 @@ struct EmissiveLightsHeader {
     light_count: u32,
     _pad0: u32, // quantized total sampling weight (sum(w) * EMISSIVE_WEIGHT_QUANTIZATION)
     _pad1: u32, // quantized max sampling weight (max(w) * EMISSIVE_WEIGHT_QUANTIZATION)
-    _pad2: u32,
+    _pad2: u32, // conservative any-emissive-material flag for compaction
 };
 
 struct EmissiveLightsBuffer {
@@ -66,7 +66,7 @@ struct EmissiveLightsHeaderA {
     light_count: atomic<u32>,
     _pad0: atomic<u32>, // quantized total sampling weight
     _pad1: atomic<u32>, // quantized max sampling weight
-    _pad2: u32,
+    _pad2: u32, // conservative any-emissive-material flag for compaction
 };
 
 struct EmissiveLightsBufferA {
