@@ -122,12 +122,12 @@ fn rtgi_projected_solid_angle(tri: EmitterTriangle, normal: vec3<f32>) -> f32 {
         let db = dot(normal, b);
         if da > 0.0 {
             clipped[count] = safe_normalize(a);
-            count           += 1u;
+            count             += 1u;
         }
         let crosses_horizon = (da > 0.0) != (db > 0.0);
         if crosses_horizon {
             clipped[count] = safe_normalize(mix(a, b, da / (da - db)));
-            count           += 1u;
+            count             += 1u;
         }
     }
     if count < 3u { return 0.0; }
@@ -138,7 +138,7 @@ fn rtgi_projected_solid_angle(tri: EmitterTriangle, normal: vec3<f32>) -> f32 {
         let axis = cross(a, b);
         let sine = length(axis);
         if sine > 1e-7 {
-            projected           += atan2(sine, dot(a, b)) * dot(axis, normal) / sine;
+            projected             += atan2(sine, dot(a, b)) * dot(axis, normal) / sine;
         }
     }
     return abs(projected) * 0.5;
@@ -172,7 +172,7 @@ fn rtgi_extra_sample(pixel: vec2<i32>, normal: vec3<f32>, importance: f32) -> bo
 }
 
 // Evaluate both proposals against this receiver's entire candidate distribution.
-// Clip traversal to occupied bounds but retain the original 54-cell RNG indices.
+// Clip traversal to occupied bounds and retain stable RNG indices for both grids.
 // The relative density of the primary hit must not depend on which triangle won.
 fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>, exact_geometry: bool) -> EmitterChoice {
     var choice = EmitterChoice(INVALID_IDX, 0.0, INVALID_IDX, 0.0, 0.0, 0.0, 0.0, 0.0, vec3<f32>(0.0));
@@ -182,10 +182,12 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
         let lower = bitcast<vec3<i32>>((~bounds.a.xyz) ^ vec3<u32>(RTGI_CELL_SIGN));
         let upper = bitcast<vec3<i32>>(bounds.b.xyz ^ vec3<u32>(RTGI_CELL_SIGN));
         let width = select(RTGI_EMITTER_CELL_SIZE, RTGI_LARGE_EMITTER_CELL_SIZE, layer != 0u);
-        let grid = position / width;
-        let base = vec3<i32>(floor(grid)) - 1;
+        let search_radius = rtgi_emitter_search_radius(width, !exact_geometry);
+        let support_width = rtgi_emitter_support_width(width, !exact_geometry);
+        let grid = vec3<i32>(floor(position / width));
+        let base = grid - search_radius;
         let first = max(base, lower);
-        let last = min(base + 2, upper);
+        let last = min(grid + search_radius, upper);
         if any(first > last) {
             continue;
         }
@@ -194,8 +196,10 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
             for (var y = 0; y <= extent.y; y++) {
                 for (var x = 0; x <= extent.x; x++) {
                     let cell = first + vec3<i32>(x, y, z);
-                    let offset = vec3<u32>(cell - base);
-                    let i = layer * 27u + offset.z * 9u + offset.y * 3u + offset.x;
+                    if !exact_geometry && !rtgi_emitter_cell_in_hemisphere(cell, width, position, normal) {
+                        continue;
+                    }
+                    let i = rtgi_emitter_cell_sequence(layer, cell - grid, search_radius);
                     let key = rtgi_emitter_key(cell, width);
                     var bucket = INVALID_IDX;
                     for (var probe = 0u; probe < RTGI_EMITTER_HASH_PROBES; probe++) {
@@ -233,7 +237,7 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                         if rtgi_emitter_width(light.normal_area.w) != width || any(vec3<i32>(floor(center / width)) != cell) {
                             continue;
                         }
-                        let support = rtgi_emitter_support(delta, width);
+                        let support = rtgi_emitter_support(delta, support_width);
                         if support == 0.0 { continue; }
                         let distance_sq = max(dot(delta, delta), 1e-6);
                         let direction = delta * inverseSqrt(distance_sq);
@@ -245,10 +249,10 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                             projected = rtgi_projected_solid_angle(triangle, normal);
                         }
                         let weight = support * luminance(light.radiance_weight.rgb) * projected;
-                        choice.total                 += weight;
+                        choice.total                   += weight;
                         if exact_geometry && rtgi_near_emitter(light,position) {
                             let lf = rtgi_local_fraction(triangle,light,projected);
-                            choice.local_unoccluded     += rtgi_local_unoccluded(light.radiance_weight.rgb, projected, support, lf);
+                            choice.local_unoccluded       += rtgi_local_unoccluded(light.radiance_weight.rgb, projected, support, lf);
                         }
                         if all(traced.a == light.triangle) {
                             let facing = -dot(primary, light.normal_area.xyz);
@@ -406,7 +410,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
                 let spatial_score = (1.0 - local_fraction) * rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache), cosine_pdf, samples);
                 let local_score = local_fraction * cosine_pdf / max(f32(samples) * pdf,1e-12);
                 let score = spatial_score + local_score;
-                weight                                 += score;
+                weight                                   += score;
                 if uint_to_normalized_float(hash(sequence ^ (0x7f4a7c15u + i * 4u + j))) * weight < score {
                     bary = candidate;
                     selected_delta = delta;
@@ -417,10 +421,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         if weight <= 0.0 {
             continue;
         }
-        weight                 *= rtgi_emitter_support(center, rtgi_emitter_width(light.normal_area.w)) / f32(strata);
+        let support_width = rtgi_emitter_support_width(rtgi_emitter_width(light.normal_area.w), cache);
+        weight                   *= rtgi_emitter_support(center, support_width) / f32(strata);
         var ray = rtgi_ray(origin, normalize(selected_delta), length(selected_delta) * 0.9999);
         if !trace_ray_any(&ray) {
-            total                                           += weight;
+            total                                             += weight;
             if result.a.x == INVALID_IDX || uint_to_normalized_float(hash(sequence ^ 0x6284d7a1u)) * total < weight {
                 result.a = light.triangle;
                 result.b.x = pack2x16unorm(bary);
@@ -428,7 +433,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
                 selected_proxy = light.radiance_weight.rgb;
             }
         } else {
-            local_base     -= rtgi_local_blocked(light.radiance_weight.rgb, weight, sample_local_ratio);
+            local_base       -= rtgi_local_blocked(light.radiance_weight.rgb, weight, sample_local_ratio);
         }
     }
     let has_local = !cache && (any(local_base != vec3<f32>(0.0)) || selected_frac > 0.0);
