@@ -389,12 +389,14 @@ fn src_probe_coords(position: vec3<f32>, level: u32, key: u32) -> vec3<f32> {
     return coords;
 }
 
-// Adjacent camera shells share one physical phase cell on keyed planes.
-// Unlayered probes keep their original local phase; large LODs need no shift.
+// Preserve the 1.2 m phase on near keyed planes. The mid-distance shells
+// share a 2.4 m phase so coarsening from LOD 4 to 5 does not reseed rays.
+// Unlayered probes and larger LODs retain their own local phase.
 fn src_plane_phase_level(key: u32) -> u32 {
     let lod = src_parent_lod(key);
     let plane = ((key >> 4u) & 3u) != 0u;
-    return select(0u, 4u - min(lod, 4u), plane);
+    let phase = select(4u, 5u, lod >= 3u);
+    return select(0u, phase - min(lod, phase), plane);
 }
 
 fn src_phase_grid(grid: vec3<i32>, level: u32) -> vec3<i32> {
