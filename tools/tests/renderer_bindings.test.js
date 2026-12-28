@@ -981,8 +981,11 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
-    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))}
-    ${prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute")).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
+    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")}
+    ${prepare
+      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check_candidates() {
@@ -1025,6 +1028,118 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   assert.ok(result[5] > 0 && result[5] < 1);
   assert.equal(result[6], 0);
   assert.equal(result[7], 1);
+
+  // Exercise the actual shared WGSL builder and independent per-ray replay.
+  // Keep the same fixture and candidate order, including a hit which loses
+  // the reservoir draw. Also force overflow and require the exact fallback.
+  const nativeStructs = prepare
+    .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
+    .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "");
+  const nativeSelector = prepare
+    .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+    .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+    .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)");
+  const enabled = (wgsl) => wgsl.replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
+  const sharedSource = source
+    .replace(
+      "const INVALID_IDX = 0xffffffffu;",
+      "const INVALID_IDX = 0xffffffffu; const RTGI_WORLD_INTERVAL_SKIP = 0xfffffffbu;"
+    )
+    .replace(
+      nativeStructs,
+      enabled(
+        prepare.slice(
+          prepare.indexOf("struct EmitterChoice"),
+          prepare.indexOf("fn rtgi_extra_sample")
+        )
+      )
+    )
+    .replace(
+      nativeSelector,
+      enabled(
+        prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      ).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")
+    )
+    .replace(
+      "let choice = rtgi_select_emitter(vec3<f32>(0.0), up, 0u, hit, up, true, false, false, false);",
+      `
+      shared_count[0] = 0u;
+      let distribution = rtgi_select_emitter_impl(vec3<f32>(0.0), up, 0u, hit, up, true, false, false, true, 0u);
+      shared_total[0] = distribution.total;
+      let choice = rtgi_select_shared_or_fallback(0u, vec3<f32>(0.0), up, 0u, hit, up);
+      let other = RTGIRayWork(vec4<u32>(2u), vec4<u32>(bitcast<u32>(3.0)));
+      let replay = rtgi_select_shared_or_fallback(0u, vec3<f32>(0.0), up, 17u, other, up);
+      let independent = rtgi_select_emitter(vec3<f32>(0.0), up, 17u, other, up, true, false, false, false);
+      result[8] = f32(shared_count[0]);
+      result[9] = f32(replay.index == independent.index && replay.second_index == independent.second_index && replay.weight == independent.weight && replay.second_weight == independent.second_weight);
+      result[10] = f32(replay.hit_density == independent.hit_density && replay.hit_support == independent.hit_support && replay.total == independent.total);
+    `
+    );
+  work[row_words] = 1; // Both membership bits hash to bit zero in this fixture.
+  for (const capacity of [64, 1]) {
+    const sharedResult = new Float32Array(11);
+    const variant = sharedSource.replace(
+      "const SHARED_EMITTER_CAP = 64u;",
+      `const SHARED_EMITTER_CAP = ${capacity}u;`
+    );
+    new WgslExec(new WgslParser().parse(variant)).dispatchWorkgroups("check_candidates", 1, {
+      0: { 0: work, 1: sharedResult },
+    });
+    assert.deepEqual([...sharedResult.subarray(0, 8)], [...result]);
+    assert.deepEqual([...sharedResult.subarray(8)], [2, 1, 1]);
+  }
+
+  // Vary the random draw independently of the fixture's spatial hash.
+  // Include a real nearby non-degenerate triangle, whose solid-angle
+  // conditional PDF and local transfer fraction must survive sharing.
+  const variedSource = sharedSource
+    .replace("fn hash(x: u32) -> u32 { return 0u; }", `
+      fn hash(x: u32) -> u32 { return 0u; }
+      fn rng(x: u32) -> u32 { return ((x * 1664525u + 1013904223u) >> 8u) & 65535u; }
+      struct TestParams { max_ray_length: f32 }
+      var<private> params: TestParams;
+    `)
+    .replace("fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }", "fn uint_to_normalized_float(x: u32) -> f32 { return f32(x) / 65536.0; }")
+    .replace("hash(seed + i * RTGI_EMITTER_SLOTS + j)", "rng(seed + i * RTGI_EMITTER_SLOTS + j)")
+    .replace("hash(seed + candidate.ordinal)", "rng(seed + candidate.ordinal)")
+    .replace(/@compute @workgroup_size\(1\) fn check_candidates\(\) \{[\s\S]*$/, `
+      @compute @workgroup_size(1) fn check_varied() {
+        let up = vec3<f32>(0.0, 1.0, 0.0);
+        params.max_ray_length = 128.0;
+        vertex_buffer[0] = vec3<f32>(-1.0, 0.5, -1.0);
+        vertex_buffer[1] = vec3<f32>(1.0, 0.5, -1.0);
+        vertex_buffer[2] = vec3<f32>(0.0, 0.5, 1.0);
+        let near_hit = RTGIRayWork(vec4<u32>(1u, 0u, 1u, 2u), vec4<u32>(bitcast<u32>(0.5)));
+        let far_hit = RTGIRayWork(vec4<u32>(2u), vec4<u32>(bitcast<u32>(3.0)));
+        emitters.lights[1] = Light(near_hit.a, vec4<f32>(up * 0.5, 1.5), vec4<f32>(-up, 2.0), vec4<f32>(1.0));
+        emitters.lights[2] = Light(far_hit.a, vec4<f32>(up * 3.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(3.0));
+        shared_count[0] = 0u;
+        let distribution = rtgi_select_emitter_impl(vec3<f32>(0.0), up, 0u, near_hit, up, true, false, false, true, 0u);
+        shared_total[0] = distribution.total;
+        var failures = 0u;
+        var selected_mask = 0u;
+        for (var seed = 0u; seed < 64u; seed++) {
+          var hit = near_hit;
+          if seed % 2u == 1u { hit = far_hit; }
+          let reference = rtgi_select_emitter(vec3<f32>(0.0), up, seed * 997u, hit, up, true, false, false, false);
+          let replay = rtgi_select_shared_or_fallback(0u, vec3<f32>(0.0), up, seed * 997u, hit, up);
+          if reference.index < 32u { selected_mask |= 1u << reference.index; }
+          if reference.index != replay.index || reference.second_index != replay.second_index || reference.weight != replay.weight ||
+             reference.second_weight != replay.second_weight || reference.total != replay.total || reference.hit_density != replay.hit_density ||
+             reference.hit_support != replay.hit_support || reference.hit_local != replay.hit_local { failures += 1u; }
+        }
+        result[0] = f32(failures);
+        result[1] = f32(selected_mask);
+        result[2] = shared_candidates[0].solid_angle;
+        result[3] = shared_candidates[0].local_fraction;
+      }`);
+  const variedResult = new Float32Array(4);
+  new WgslExec(new WgslParser().parse(variedSource)).dispatchWorkgroups("check_varied", 1, {
+    0: { 0: work, 1: variedResult },
+  });
+  assert.equal(variedResult[0], 0);
+  assert.equal(variedResult[1], 6); // Both lights win independent draws.
+  assert.ok(variedResult[2] > 0 && variedResult[3] > 0);
 });
 
 test("RTGI cache emitter PDF covers distant fine-grid lights without changing pixel support", () => {
@@ -1050,8 +1165,11 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
-    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))}
-    ${prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute")).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
+    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")}
+    ${prepare
+      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check_far() {
@@ -1443,7 +1561,8 @@ function create_rtgi() {
 
 test("SRC clears only the allocated angular slots, including the C0 guided slot", () => {
   const clear_shader = readFileSync(
-    new URL("../../assets/engine/shaders/gi/src_clear_active.wgsl", import.meta.url), "utf8"
+    new URL("../../assets/engine/shaders/gi/src_clear_active.wgsl", import.meta.url),
+    "utf8"
   ).replace(/^#include.*$/gm, "");
   const source = `
     struct SrcStageParams { level: u32, dirs: u32, debug_metric: u32, debug_next: u32 };
@@ -1452,20 +1571,64 @@ test("SRC clears only the allocated angular slots, including the C0 guided slot"
     fn src_max_probes(level: u32) -> u32 { return 5u; }
     ${clear_shader}
   `;
-  for (const [level, dirs] of [[0, 32], [1, 128], [2, 512], [3, 2048]]) {
+  for (const [level, dirs] of [
+    [0, 32],
+    [1, 128],
+    [2, 512],
+    [3, 2048],
+  ]) {
     for (const count of [0, 3, 6]) {
       const stage = new Uint32Array([level, dirs, 0, 0]);
       const counter = new Uint32Array([count]);
       const storage = new Uint32Array((level === 0 ? 165 : dirs * 6) * 4).fill(0xdeadbeef);
-      const groups = level === 0 ? [Math.max(1, Math.ceil(Math.min(count, 5) / 2)), 2, 1] : [Math.max(1, Math.min(count, 5)), 1, 1];
-      new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", groups, {
-        1: { 0: stage, 1: counter, 2: storage },
-      });
+      const groups =
+        level === 0
+          ? [Math.max(1, Math.ceil(Math.min(count, 5) / 2)), 2, 1]
+          : [Math.max(1, Math.min(count, 5)), 1, 1];
+      new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups(
+        level === 0 ? "cs_c0" : "cs",
+        level === 0 ? [1, 1, 1] : groups,
+        {
+          1: { 0: stage, 1: counter, 2: storage },
+        }
+      );
       for (let slot = 0; slot < storage.length / 4; slot++) {
-        const active = slot < Math.min(count, 5) * dirs ||
+        const active =
+          slot < Math.min(count, 5) * dirs ||
           (level === 0 && slot >= 160 && slot < 160 + Math.min(count, 5));
-        for (let lane = 0; lane < 4; lane++) assert.equal(storage[slot * 4 + lane], active ? 0 : 0xdeadbeef);
+        for (let lane = 0; lane < 4; lane++)
+          assert.equal(storage[slot * 4 + lane], active ? 0 : 0xdeadbeef);
       }
+    }
+  }
+});
+
+test("Packed C0 clear covers partial 64-probe blocks and leaves inactive capacity untouched", () => {
+  const shader = readFileSync(
+    new URL("../../assets/engine/shaders/gi/src_clear_active.wgsl", import.meta.url),
+    "utf8"
+  ).replace(/^#include.*$/gm, "");
+  const source = `
+    struct SrcStageParams { level: u32, dirs: u32, debug_metric: u32, debug_next: u32 };
+    struct SrcCounter { probe_count: u32 };
+    const SRC_GUIDED_OFFSET = 96u * 32u;
+    fn src_max_probes(level: u32) -> u32 { return 96u; }
+    ${shader}
+  `;
+  for (const count of [1, 63, 64, 65, 95, 99]) {
+    const active = Math.min(count, 96);
+    const storage = new Uint32Array(96 * 33 * 4).fill(0xdeadbeef);
+    new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups(
+      "cs_c0",
+      [Math.ceil(active / 64), 1, 1],
+      {
+        1: { 0: new Uint32Array([0, 32, 0, 0]), 1: new Uint32Array([count]), 2: storage },
+      }
+    );
+    for (let slot = 0; slot < 96 * 33; slot++) {
+      const clear = slot < active * 32 || (slot >= 96 * 32 && slot < 96 * 32 + active);
+      for (let lane = 0; lane < 4; lane++)
+        assert.equal(storage[slot * 4 + lane], clear ? 0 : 0xdeadbeef);
     }
   }
 });

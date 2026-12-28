@@ -12,6 +12,16 @@ const WORLD_PACKET = true;
 #else
 const WORLD_PACKET = false;
 #endif
+#if RTGI_CACHE_RAYS
+const CACHE_RAYS = true;
+#else
+const CACHE_RAYS = false;
+#endif
+#if RTGI_WORLD_UPPER
+const WORLD_UPPER = true;
+#else
+const WORLD_UPPER = false;
+#endif
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
 @group(1) @binding(2) var<storage, read_write> ray_work: array<RTGIRayWork>;
@@ -38,6 +48,26 @@ struct EmitterChoice {
     total: f32,
     local_unoccluded: vec3<f32>,
 };
+
+#if RTGI_WORLD_SHARED_EMITTERS
+// C0 packets contain 16 rays with identical receiver position and normal.
+// Build the exact ordered distribution once per packet; overflow uses the
+// original independent selector, never a truncated or approximate PDF.
+const SHARED_EMITTER_CAP = 64u;
+const SHARED_PACKET_RAYS = 16u;
+struct SharedEmitterCandidate {
+    index: u32,
+    ordinal: u32,
+    weight: f32,
+    prefix: f32,
+    support: f32,
+    solid_angle: f32,
+    local_fraction: f32,
+};
+var<workgroup> shared_candidates: array<SharedEmitterCandidate, 256>;
+var<workgroup> shared_count: array<u32, 4>;
+var<workgroup> shared_total: array<f32, 4>;
+#endif
 
 struct EmitterTriangle {
     v0: vec3<f32>,
@@ -211,7 +241,7 @@ fn rtgi_emitter_row(cell: vec3<i32>, width: f32) -> u32 {
 // Evaluate both proposals against this receiver's entire candidate distribution.
 // Clip traversal to occupied bounds and retain stable RNG indices for both grids.
 // The relative density of the primary hit must not depend on which triangle won.
-fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>, exact_geometry: bool, evaluate_local: bool, local_only: bool, primary_only: bool) -> EmitterChoice {
+fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>, exact_geometry: bool, evaluate_local: bool, local_only: bool, primary_only: bool, record_group: u32) -> EmitterChoice {
     var choice = EmitterChoice(INVALID_IDX, 0.0, INVALID_IDX, 0.0, 0.0, 0.0, 0.0, 0.0, vec3<f32>(0.0));
     let buckets = arrayLength(&ray_work) - RTGI_EMITTER_RECORDS;
     for (var layer = 0u; layer < RTGI_EMITTER_GRIDS; layer++) {
@@ -319,6 +349,26 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
                             }
                             let weight = support * luminance(light.radiance_weight.rgb) * projected;
                             choice.total                     += weight;
+#if RTGI_WORLD_SHARED_EMITTERS
+                            if record_group != INVALID_IDX {
+                                if weight != 0.0 {
+                                    let offset = shared_count[record_group];
+                                    if offset < SHARED_EMITTER_CAP {
+                                        let near = rtgi_near_emitter(light, position);
+                                        var solid_angle = 0.0;
+                                        var local_fraction = 0.0;
+                                        if near {
+                                            solid_angle = triangle.solid_angle;
+                                            local_fraction = rtgi_local_fraction(triangle, light, projected);
+                                        }
+                                        shared_candidates[record_group * SHARED_EMITTER_CAP + offset] =
+                                            SharedEmitterCandidate(index, i * RTGI_EMITTER_SLOTS + j, weight, choice.total, support, solid_angle, local_fraction);
+                                    }
+                                    shared_count[record_group] = min(offset + 1u, SHARED_EMITTER_CAP + 1u);
+                                }
+                                continue;
+                            }
+#endif
                             if evaluate_local && rtgi_near_emitter(light,position) {
                                 let lf = rtgi_local_fraction(triangle,light,projected);
                                 if lf > 0.0 {
@@ -360,6 +410,53 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
     return choice;
 }
 
+fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>, exact_geometry: bool, evaluate_local: bool, local_only: bool, primary_only: bool) -> EmitterChoice {
+    return rtgi_select_emitter_impl(position, normal, seed, traced, primary, exact_geometry, evaluate_local, local_only, primary_only, INVALID_IDX);
+}
+
+#if RTGI_WORLD_SHARED_EMITTERS
+fn rtgi_shared_emitter(group: u32, seed: u32, traced: RTGIRayWork, primary: vec3<f32>) -> EmitterChoice {
+    var choice = EmitterChoice(INVALID_IDX, 0.0, INVALID_IDX, 0.0, 0.0, 0.0, 0.0, shared_total[group], vec3<f32>(0.0));
+    let primary_emissive = rtgi_maybe_emissive(traced.a);
+    for (var i = 0u; i < shared_count[group]; i++) {
+        let candidate = shared_candidates[group * SHARED_EMITTER_CAP + i];
+        if primary_emissive {
+          let light = emitters.lights[candidate.index];
+          if all(traced.a == light.triangle) {
+            let facing = -dot(primary, light.normal_area.xyz);
+            if facing > 0.0 {
+                let distance = bitcast<f32>(traced.b.w);
+                var density = rtgi_triangle_pdf(distance * distance, facing, light.normal_area.w);
+                if candidate.solid_angle > 0.0 { density = 1.0 / candidate.solid_angle; }
+                choice.hit_density = candidate.weight * density;
+                choice.hit_support = candidate.support;
+                choice.hit_local = candidate.local_fraction;
+            }
+          }
+        }
+        // Preserve each ray's original reservoir decisions, including
+        // cumulative FP32 weight, candidate order and independent RNG lanes.
+        let draw = uint_to_normalized_float(hash(seed + candidate.ordinal));
+        if draw * candidate.prefix < candidate.weight {
+            choice.index = candidate.index;
+            choice.weight = candidate.weight;
+        }
+        if fract(draw + 0.5) * candidate.prefix < candidate.weight {
+            choice.second_index = candidate.index;
+            choice.second_weight = candidate.weight;
+        }
+    }
+    return choice;
+}
+
+fn rtgi_select_shared_or_fallback(group: u32, position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>) -> EmitterChoice {
+    if shared_count[group] <= SHARED_EMITTER_CAP {
+        return rtgi_shared_emitter(group, seed, traced, primary);
+    }
+    return rtgi_select_emitter(position, normal, seed, traced, primary, true, false, false, false);
+}
+#endif
+
 fn rtgi_membership_bit(bit: u32) -> bool {
     let base = arrayLength(&ray_work) - RTGI_EMITTER_RECORDS - RTGI_EMITTER_GRIDS - RTGI_EMITTER_MEMBERSHIP_RECORDS;
     let word = bit >> 5u;
@@ -375,11 +472,32 @@ fn rtgi_maybe_emissive(tri: vec4<u32>) -> bool {
 
 @compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+#if RTGI_WORLD_SHARED_EMITTERS
+    // Dispatch the original dense C0 slots, not the permuted compact queue.
+    // Prepare initializes padded lanes to INACTIVE, including the last group.
+    let group = lane / SHARED_PACKET_RAYS;
+    if lane % SHARED_PACKET_RAYS == 0u {
+        shared_count[group] = 0u;
+        shared_total[group] = 0.0;
+        if gid.x < batch.size && emitters.header.light_count > 0u && ray_work[gid.x].a.x != RTGI_INACTIVE {
+            let receiver = ray_work[batch.size + gid.x];
+            let origin = bitcast<vec3<f32>>(receiver.a.xyz);
+            let normal = surface_cache_normal(receiver.a.w);
+            let choice = rtgi_select_emitter_impl(origin, normal, 0u, ray_work[gid.x], normal, true, false, false, true, group);
+            shared_total[group] = choice.total;
+        }
+    }
+    workgroupBarrier();
+#endif
     if gid.x >= batch.size {
         return;
     }
     var local_index = gid.x;
+#if RTGI_WORLD_SHARED_EMITTERS
+    if ray_work[local_index].a.x == RTGI_INACTIVE { return; }
+#else
     if WORLD_PACKET {local_index = ray_work[2u * batch.size + gid.x].b.z;if local_index == INVALID_IDX {return;}}
+#endif
     let output_index = batch.size + local_index;
     bvh_stack_lane = lane;
     let receiver = ray_work[output_index];
@@ -387,9 +505,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let index = batch.start + local_index;
     let pixel = src_ray_pixel(index, params.resolution.x);
     let traced = ray_work[local_index];
-    let cache = batch.cache_mode == 1u;
+    let cache = CACHE_RAYS;
     let world = WORLD_PACKET;
-    if emitters.header.light_count == 0u || traced.a.x == RTGI_INACTIVE || (traced.a.x == RTGI_WORLD_INTERVAL_SKIP && batch.cache_mode > 2u) {
+    if emitters.header.light_count == 0u || traced.a.x == RTGI_INACTIVE || (traced.a.x == RTGI_WORLD_INTERVAL_SKIP && WORLD_UPPER) {
         ray_work[output_index] = result;
         return;
     }
@@ -397,10 +515,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let normal = surface_cache_normal(receiver.a.w);
     let primary = surface_cache_normal(receiver.b.x);
     let sequence = receiver.b.w;
-    let upper = world && (WORLD_PACKET && batch.cache_mode > 2u);
+    let upper = WORLD_UPPER;
     let deferred = traced.a.x == RTGI_WORLD_DEFERRED;
     if upper && !rtgi_maybe_emissive(traced.a) {ray_work[output_index] = result;return;}
-    if deferred {
+    if !cache && !world && deferred {
         let choice = rtgi_select_emitter(origin,normal,0u,traced,normal,true,true,true,false);
         if any(choice.local_unoccluded != vec3<f32>(0.0)) {
             ray_work[2u * batch.size + local_index] = RTGIRayWork(vec4<u32>(bitcast<vec3<u32>>(choice.local_unoccluded),0u),vec4<u32>(0u));
@@ -408,12 +526,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         }
         ray_work[output_index] = result;return;
     }
-    let choice = rtgi_select_emitter(origin,normal,hash(sequence ^ 0xa73349b9u),traced,primary,!cache,!cache && !world,false,upper);
+    let emitter_seed = hash(sequence ^ 0xa73349b9u);
+    var choice: EmitterChoice;
+#if RTGI_WORLD_SHARED_EMITTERS
+    choice = rtgi_select_shared_or_fallback(group, origin, normal, emitter_seed, traced, primary);
+#else
+    choice = rtgi_select_emitter(origin,normal,emitter_seed,traced,primary,!cache,!cache && !world,false,upper);
+#endif
     if choice.index == INVALID_IDX && !upper {
-        ray_work[output_index] = result;
-        return;
-    }
-    if traced.a.x == RTGI_WORLD_DEFERRED && all(choice.local_unoccluded == vec3<f32>(0.0)) {
         ray_work[output_index] = result;
         return;
     }

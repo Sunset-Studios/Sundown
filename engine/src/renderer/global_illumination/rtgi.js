@@ -306,7 +306,11 @@ export class RTGI {
     }));
     this.clear_cascade_passes = CASCADE_DIRS.map((_, level) => ({
       name: `rtgi_src_clear_active_${level}`,
-      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_clear_active.wgsl" } } },
+      shader_setup: {
+        pipeline_shaders: {
+          compute: { path: "gi/src_clear_active.wgsl", entry_point: level === 0 ? "cs_c0" : "cs" },
+        },
+      },
       inputs: Array(3),
       outputs: Array(1),
       execute: (graph, frame_data) =>
@@ -314,7 +318,7 @@ export class RTGI {
           .get_physical_pass(frame_data.current_pass)
           .dispatch_indirect(
             graph.get_physical_buffer(this.counters[level]),
-            PROBE_DISPATCH_OFFSET
+            level === 0 ? THREAD_DISPATCH_OFFSET : PROBE_DISPATCH_OFFSET
           ),
     }));
     this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(14), outputs: Array(6) };
