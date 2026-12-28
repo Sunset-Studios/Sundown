@@ -3,6 +3,11 @@
 #include "gi/src_common.wgsl"
 #include "gi/src_receiver.wgsl"
 
+#if RTGI_WORLD_PACKET
+const WORLD_PACKET = true;
+#else
+const WORLD_PACKET = false;
+#endif
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
 @group(1) @binding(2) var<storage, read_write> cells: array<SurfaceCacheWritableCell>;
@@ -113,10 +118,10 @@ fn surface_cache_observe_receiver(index: u32) {
 
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    src_world_mode=params.world_mode;
-    if gid.x>=batch.size {return;}
-    var local_index=gid.x;
-    if batch.cache_mode>=2u {local_index=ray_work[2u*batch.size+gid.x].b.z;}
+    src_world_mode = params.world_mode;
+    if gid.x >= batch.size {return;}
+    var local_index = gid.x;
+    if WORLD_PACKET {local_index = ray_work[2u * batch.size + gid.x].b.z;}
     if local_index >= batch.size {
         return;
     }

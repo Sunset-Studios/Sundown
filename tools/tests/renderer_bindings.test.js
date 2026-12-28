@@ -1590,7 +1590,7 @@ test("RTGI rotates three independent world-space streams and discards expired ob
     replayed.length = 0;
     order.length = 0;
     gi.bind_interval_history(graph, 13 * 11);
-    gi.add_deposit_merge_and_shade(graph, {world_parent_budgets:[0,1,2],world_dispatches:[0,1,2,3],native_counters:[0,1,2,3]});
+    gi.add_deposit_merge_and_shade(graph, {world_parent_budgets:[0,1,2],world_dispatches:[0,1,2,3],world_packets:[0,1,2,3],native_counters:[0,1,2,3]});
     assert.ok(order.indexOf("surface_cache_seed") > order.indexOf("rtgi_src_shade"));
     const start = Math.max(frame >= 8 ? 8 : 0, frame - 3);
     assert.deepEqual(
@@ -2613,7 +2613,7 @@ test("RTGI emissive bucket collision and weak CAS keep distinct cell reservation
   // bucket and a spurious CAS failure to test the early-empty lookup invariant.
   const s = source.slice(
     source.indexOf("    var start = INVALID_IDX;"),
-    source.indexOf("    let seed = hash(light.triangle")
+    source.indexOf("    // Bound every triangle")
   );
   assert.ok(s.includes("atomicCompareExchangeWeak"));
   const body = s

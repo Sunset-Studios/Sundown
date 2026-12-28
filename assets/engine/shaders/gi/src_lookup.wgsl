@@ -8,7 +8,7 @@ fn src_lookup_local(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
         if entry.tag == 0u {
             return INVALID_IDX;
         }
-        if entry.tag == kh.y && entry.probe_index != 0u {
+        if entry.tag == kh.y && entry.probe_index != 0u && entry.probe_index <= src_max_probes(level) {
             let local_idx = entry.probe_index - 1u;
             let p = probe_base + local_idx;
             if all(probes[p].grid == grid) && probes[p].lod == lod {

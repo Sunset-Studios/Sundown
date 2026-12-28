@@ -5,6 +5,11 @@
 #include "gi/surface_cache_common.wgsl"
 #include "gi/src_common.wgsl"
 
+#if RTGI_WORLD_PACKET
+const WORLD_PACKET = true;
+#else
+const WORLD_PACKET = false;
+#endif
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
 @group(1) @binding(2) var<storage, read> cells: array<SurfaceCacheCell>;
@@ -107,17 +112,17 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
 
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x>=batch.size {return;}
-    var local_index=gid.x;
-    if batch.cache_mode>=2u {local_index=ray_work[2u*batch.size+gid.x].b.z;}
+    if gid.x >= batch.size {return;}
+    var local_index = gid.x;
+    if WORLD_PACKET {local_index = ray_work[2u * batch.size + gid.x].b.z;}
     if local_index >= batch.size {
         return;
     }
 
     let traced = ray_work[local_index];
-    if batch.cache_mode >= 2u && traced.a.x == RTGI_WORLD_INTERVAL_SKIP {
-        ray_work[batch.size+local_index].a=vec4<u32>(0u,0u,0u,traced.b.w);
-        ray_work[local_index]=RTGIRayWork(vec4<u32>(0u),vec4<u32>(0u,0u,0u,params.frame));
+    if WORLD_PACKET && batch.cache_mode > 2u && traced.a.x == RTGI_WORLD_INTERVAL_SKIP {
+        ray_work[batch.size + local_index].a = vec4<u32>(0u,0u,0u,traced.b.w);
+        ray_work[local_index] = RTGIRayWork(vec4<u32>(0u),vec4<u32>(0u,0u,0u,params.frame));
         return;
     }
     if batch.reflection_mode != 0u {
@@ -162,8 +167,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let weight = bitcast<f32>(guide.b.z & 0x7fffffffu);
             let sample = rtgi_shade_hit(guide, weight, true, 0.0);
             guided = bitcast<vec3<f32>>(sample.b.xyz);
-            local_guide       += rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
-            guided       *= 1.0 - guided_local_ratio;
+            local_guide         += rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
+            guided         *= 1.0 - guided_local_ratio;
         }
         hit_distance = bitcast<f32>(traced.b.w);
     }
@@ -188,7 +193,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), 0u);
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
-    } else if traced.a.x != RTGI_INACTIVE && traced.a.x != RTGI_WORLD_DEFERRED {
+    } else if traced.a.x != RTGI_INACTIVE && traced.a.x != RTGI_WORLD_DEFERRED && traced.a.x != RTGI_WORLD_INTERVAL_SKIP {
         shaded = rtgi_shade_hit(traced, primary_weight, false, light_weight);
     }
 
@@ -208,11 +213,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
-            textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x==RTGI_WORLD_DEFERRED)));
+            textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x == RTGI_WORLD_DEFERRED)));
             textureStore(guided_output, pixel, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
         }
     }
     if batch.cache_mode == 0u { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(local_guide),0u); }
-    if batch.cache_mode >= 2u { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(guided),bitcast<u32>(hit_distance)); }
+    if WORLD_PACKET { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(guided),bitcast<u32>(hit_distance)); }
     ray_work[local_index] = shaded;
 }

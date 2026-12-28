@@ -13,6 +13,7 @@
 @group(1) @binding(7) var<storage, read> world_anchors: array<vec4<f32>>;
 @group(1) @binding(8) var<uniform> capacity: SrcCapacityControl;
 
+@group(1) @binding(9) var<storage,read_write> native_budget: array<atomic<u32>>;
 #include "gi/src_insert_parent.wgsl"
 
 // Anchor the sampling lattice to the unjittered projected world cell. Planar
@@ -57,8 +58,17 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if level == 0u && plane != 0u && world_anchors[index].w > 0.0 {
         native = atomicLoad(&tickets[SRC_HASH_SIZE_0 + slot]) > 0u;
     }
-    if ((native || capacity.mode>=2u) && (p.lod <= SRC_MAX_LOD || count_rays >= min_rays || (plane != 0u && capacity.mode<2u))) {
-        let parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
+    let native_child = native || capacity.mode >= 2u;
+    let sufficient_support = p.lod <= SRC_MAX_LOD || count_rays >= min_rays || (plane != 0u && capacity.mode < 2u);
+    if native_child && sufficient_support {
+        var parent = INVALID_IDX;
+        if capacity.mode >= 2u {
+            let r = src_reserve_parent(level + 1u,p.grid >> vec3<u32>(1u),p.lod);
+            parent = r.slot;
+            if parent == INVALID_IDX {atomicAdd(&dst_counter._pad2,1u);}
+        } else {
+            parent = src_insert_parent(level + 1u,p.grid >> vec3<u32>(1u),p.lod);
+        }
         if parent != INVALID_IDX { atomicAdd(&ranges.cursor[parent], count_rays); }
     }
     if level == 0u {
@@ -69,3 +79,45 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 }
+
+// Count one candidate per reserved parent, after child observations have
+// accumulated. Native upper levels may saturate even when C0 is sparse,
+// especially on scenes with many signed plane keys. Preserve C0 resolution
+// and prioritize actual angular evidence instead of coarsening the whole view.
+fn src_native_parent_slot(grid: vec3<i32>, key: u32, level: u32) -> u32 {
+    let kh = src_probe_key_hash(grid,key);
+    for (var i = 0u; i < SRC_HASH_PROBES; i++) {
+        let slot = src_hash_offset(level) + ((kh.x + i) & (src_hash_size(level) - 1u));
+        let tag = atomicLoad(&hashmaps[slot].tag);
+        if tag == 0u {break;}
+        if tag == kh.y {return slot;}
+    }
+    return INVALID_IDX;
+}
+fn src_native_priority(grid: vec3<i32>, key: u32, count: u32) -> u32 {
+    let support = min(15u,firstLeadingBit(max(1u,count)));
+    return 63u - support * 4u - (src_parent_halo_bucket(grid,key) & 3u);
+}
+fn src_native_admit(id: vec3<u32>, publish: bool) {
+    if capacity.mode < 2u || id.x >= min(src_counter.probe_count,src_max_probes(stage.level)) {return;}
+    let p = probes[src_probe_offset(stage.level) + id.x];
+    let grid = p.grid >> vec3<u32>(1u);
+    let level = stage.level + 1u;
+    let slot = src_native_parent_slot(grid,p.lod,level);
+    if slot == INVALID_IDX {return;}
+    let count = atomicLoad(&ranges.cursor[slot]);
+    let bucket = src_native_priority(grid,p.lod,count);
+    let accepted = publish && bucket < atomicLoad(&native_budget[64]);
+    for (var retry = 0u; retry < 4u; retry++) {
+        let before = select(0u,INVALID_IDX,publish);
+        let after = select(INVALID_IDX,select(0u,INVALID_IDX - 1u,accepted),publish);
+        let r = atomicCompareExchangeWeak(&hashmaps[slot].probe_index,before,after);
+        if r.exchanged {
+            if !publish {atomicAdd(&native_budget[bucket],1u);} else if accepted {let valid = src_publish_parent(level,slot,grid,p.lod);} else {atomicAdd(&dst_counter._pad3,1u);}
+            break;
+        }
+        if r.old_value != before {break;}
+    }
+}
+@compute @workgroup_size(64)fn cs_count(@builtin(global_invocation_id) id: vec3<u32>) {src_native_admit(id,false);}
+@compute @workgroup_size(64)fn cs_publish(@builtin(global_invocation_id) id: vec3<u32>) {src_native_admit(id,true);}
