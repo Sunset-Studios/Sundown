@@ -171,6 +171,13 @@ fn rtgi_extra_sample(pixel: vec2<i32>, normal: vec3<f32>, importance: f32) -> bo
     return textureLoad(history_texture, prev, 0).w < 0.15 || dot(normal, textureLoad(prev_normal_texture, prev, 0).xyz) < 0.94;
 }
 
+fn rtgi_emitter_row(cell:vec3<i32>,width:f32)->u32 {
+    let base=arrayLength(&ray_work)-RTGI_EMITTER_RECORDS-RTGI_EMITTER_GRIDS-RTGI_EMITTER_ROW_RECORDS;
+    let word=rtgi_emitter_row_index(cell,width);
+    let rec=ray_work[base+(word>>3u)];
+    return select(rec.a[word&3u],rec.b[word&3u],(word&4u)!=0u);
+}
+
 // Evaluate both proposals against this receiver's entire candidate distribution.
 // Clip traversal to occupied bounds and retain stable RNG indices for both grids.
 // The relative density of the primary hit must not depend on which triangle won.
@@ -194,8 +201,26 @@ fn rtgi_select_emitter(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced
         let extent = last - first;
         for (var z = 0; z <= extent.z; z++) {
             for (var y = 0; y <= extent.y; y++) {
-                for (var x = 0; x <= extent.x; x++) {
-                    let cell = first + vec3<i32>(x, y, z);
+                // Iterate occupied X cells in the exact original order.
+                // A signed shift handles negative world rows on block boundaries.
+                var row_x=first.x;
+                let row_y=first.y+y;
+                let row_z=first.z+z;
+                loop {
+                    if row_x>last.x {break;}
+                    let row_block = row_x >> 5u;
+                    let mask=rtgi_emitter_row(vec3<i32>(row_x,row_y,row_z),width);
+                    let low_bit = bitcast<u32>(row_x) & 31u;
+                    let remaining = mask & (0xffffffffu << low_bit);
+                    if remaining==0u {
+                        row_x = (row_block + 1) * 32;
+                        continue;
+                    }
+                    let set_bit = firstTrailingBit(remaining);
+                    let candidate_x = row_block * 32 + i32(set_bit);
+                    if candidate_x>last.x {break;}
+                    let cell=vec3<i32>(candidate_x,row_y,row_z);
+                    row_x=candidate_x+1;
                     if !exact_geometry && !rtgi_emitter_cell_in_hemisphere(cell, width, position, normal) {
                         continue;
                     }

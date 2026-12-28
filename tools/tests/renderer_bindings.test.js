@@ -965,6 +965,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     const INVALID_IDX = 0xffffffffu;
     const PI = 3.14159265;
     fn hash(x: u32) -> u32 { return 0u; }
+    fn test_trailing_bit(x:u32)->u32 {var i=0u;var y=x;loop {if ((y&1u)!=0u) {break;} y=y>>1u;i+=1u;}return i;}
     fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }
     fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
     struct RTGIRayWork { a: vec4<u32>, b: vec4<u32> }
@@ -980,7 +981,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
     ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))}
-    ${prepare.slice(prepare.indexOf("fn rtgi_select_emitter"), prepare.indexOf("@compute"))}
+    ${prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute")).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check_candidates() {
@@ -1002,15 +1003,18 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       result[7] = rtgi_emitter_support(vec3<f32>(5.0, -5.0, 5.0), rtgi_emitter_width(1.0));
     }
   `;
-  const work = new Uint32Array((records + 2) * words);
+  const row_words = 4096 * words;
+  const work = new Uint32Array(row_words + (records + 2) * words);
+  work[0] = 1; // Hashed row (stub hash 0), occupied X=0.
+  const tail = work.subarray(row_words);
   // Both grids contain only cell (0, 0, 0), with inverted sign-biased minima.
-  work.fill(0x7fffffff, 0, 3);
-  work.fill(0x80000000, 4, 7);
-  work.copyWithin(words, 0, words);
-  work.fill(0x01000000, 2 * words, 3 * words + 3);
-  work[2 * words] = 1;
-  work[3 * words + 3] = 2;
-  work[3 * words + 4] = 1; // Cell tag with the deterministic hash stub.
+  tail.fill(0x7fffffff, 0, 3);
+  tail.fill(0x80000000, 4, 7);
+  tail.copyWithin(words, 0, words);
+  tail.fill(0x01000000, 2 * words, 3 * words + 3);
+  tail[2 * words] = 1;
+  tail[3 * words + 3] = 2;
+  tail[3 * words + 4] = 1; // Cell tag with the deterministic hash stub.
   const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_candidates", 1, {
     0: { 0: work, 1: result },
@@ -1029,6 +1033,7 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     const INVALID_IDX = 0xffffffffu;
     const PI = 3.14159265;
     fn hash(x: u32) -> u32 { return 0u; }
+    fn test_trailing_bit(x:u32)->u32 {var i=0u;var y=x;loop {if ((y&1u)!=0u) {break;} y=y>>1u;i+=1u;}return i;}
     fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }
     fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
     struct RTGIRayWork { a: vec4<u32>, b: vec4<u32> }
@@ -1044,7 +1049,7 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
     ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))}
-    ${prepare.slice(prepare.indexOf("fn rtgi_select_emitter"), prepare.indexOf("@compute"))}
+    ${prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute")).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
     @compute @workgroup_size(1) fn check_far() {
@@ -1071,14 +1076,17 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     }`;
   const records = 8192,
     words = 8;
-  const work = new Uint32Array((records + 2) * words);
+  const row_words = 4096 * words;
+  const work = new Uint32Array(row_words + (records + 2) * words);
+  work[0] = 1;
+  const tail = work.subarray(row_words);
   // The small grid contains only cell (0,0,0); the large grid is empty.
-  work[0] = work[2] = 0x7fffffff;
-  work[1] = 0x7fffffff;
-  work[4] = work[6] = 0x80000000;
-  work[5] = 0x80000000;
-  work[2 * words] = 1;
-  work[3 * words + 4] = 1;
+  tail[0] = tail[2] = 0x7fffffff;
+  tail[1] = 0x7fffffff;
+  tail[4] = tail[6] = 0x80000000;
+  tail[5] = 0x80000000;
+  tail[2 * words] = 1;
+  tail[3 * words + 4] = 1;
   const result = new Float32Array(15);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_far", 1, {
     0: { 0: work, 1: result },
