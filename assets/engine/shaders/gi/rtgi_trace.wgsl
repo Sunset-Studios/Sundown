@@ -22,6 +22,9 @@ const WORLD_PACKET = false;
 @group(1) @binding(8) var<storage, read> index_buffer: array<u32>;
 @group(1) @binding(9) var<storage, read> entity_index_lookup: array<u32>;
 @group(1) @binding(10) var<storage, read> dense_lights_buffer: DenseLightsBuffer;
+#if RTGI_REFLECTION_COMPACT
+@group(1) @binding(11) var<uniform> reflection_dispatch: vec4<u32>;
+#endif
 
 fn store_hit(index: u32, a: vec4<u32>, b: vec4<u32>) {
     ray_work[index] = RTGITraceWork(a, b.x, b.y, b.z, b.w);
@@ -74,12 +77,15 @@ fn cs(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_index) lane: u32,
 ) {
-    if gid.x >= batch.size {
-        return;
-    }
-    bvh_stack_lane = lane;
+#if RTGI_REFLECTION_COMPACT
+    if gid.x >= reflection_dispatch.x { return; }
+    var local_index = ray_work[2u * batch.size + gid.x].trace_index;
+#else
+    if gid.x >= batch.size { return; }
     var local_index = ray_work[batch.size + gid.x].trace_index;
     if WORLD_PACKET { local_index = ray_work[2u * batch.size + gid.x].trace_index; }
+#endif
+    bvh_stack_lane = lane;
     if local_index == INVALID_IDX {
         return;
     }
@@ -89,10 +95,13 @@ fn cs(
     let source = ray_work[batch.size + local_index];
     let origin = bitcast<vec3<f32>>(source.a.xyz);
     let emitter_sequence = source.sequence;
+#if RTGI_REFLECTION_COMPACT
+#else
     if batch.cache_mode == 0u && ray_work[local_index].direction_or_level == RTGI_WORLD_DEFERRED {
         store_hit(local_index,vec4<u32>(RTGI_WORLD_DEFERRED,0u,0u,0u),vec4<u32>(bitcast<vec3<u32>>(direction),bitcast<u32>(MAX_HIT_DISTANCE)));
         return;
     }
+#endif
     var ray_limit = params.max_ray_length;
     if WORLD_PACKET {
         let packed = ray_work[local_index].direction_or_level;

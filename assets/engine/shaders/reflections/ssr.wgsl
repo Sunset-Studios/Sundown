@@ -18,6 +18,9 @@
 @group(1) @binding(6) var depth_texture: texture_2d<f32>;
 @group(1) @binding(7) var motion_texture: texture_2d<f32>;
 @group(1) @binding(8) var albedo_texture: texture_2d<f32>;
+@group(1) @binding(9) var<storage, read_write> reflection_dispatch: array<atomic<u32>>;
+var<workgroup> active_rays: atomic<u32>;
+var<workgroup> active_base: u32;
 #endif
 
 // R2 steps decorrelate GGX directions from the four receiver phases without Halton loops.
@@ -109,16 +112,12 @@ fn trace_hiz(
     return vec3<f32>(hit_uv, hit_distance);
 }
 
-#if BVH_REFLECTIONS
-@compute @workgroup_size(128, 1, 1)
-#else
-@compute @workgroup_size(8, 8, 1)
-#endif
-fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
+fn ssr_prepare(invocation: vec3<u32>) -> bool {
+    var needs_bvh_ray = false;
     let full_resolution = textureDimensions(out_raycast_hit);
 #if BVH_REFLECTIONS
     let local_index = invocation.x;
-    if local_index >= batch.size { return; }
+    if local_index >= batch.size { return false; }
     let source = batch.size + local_index;
     ray_work[local_index].a.x = RTGI_INACTIVE;
     ray_work[source].trace_index = INVALID_IDX;
@@ -127,7 +126,7 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
 #else
     let gid = invocation.xy;
     if (gid.x >= full_resolution.x || gid.y >= full_resolution.y) {
-        return;
+        return false;
     }
 #endif
     let full_coord = vec2<i32>(gid);
@@ -135,14 +134,14 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let roughness = clamp(smra.g, 0.0, 1.0);
     let cell = gid / 2u;
     if roughness > SSR_MIRROR_ROUGHNESS && any(gid != ssr_glossy_receiver(cell, full_resolution)) {
-        return;
+        return false;
     }
     let full_uv = (vec2<f32>(gid) + 0.5) / vec2<f32>(full_resolution);
     let normal_data = textureLoad(gbuffer_normal, full_coord, 0).xyz;
     let reflection_strength = ssr_strength(smra, normal_data);
     if reflection_strength == 0.0 {
         textureStore(out_raycast_hit, full_coord, vec4<f32>(0.0));
-        return;
+        return false;
     }
 
     let view_index = u32(frame_info.view_index);
@@ -174,7 +173,7 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     if dot(normal, ray_dir) <= 0.0 {
         textureStore(out_raycast_hit, full_coord, vec4<f32>(0.0));
-        return;
+        return false;
     }
     let trace = trace_hiz(
         position + normal * 0.0001,
@@ -188,6 +187,7 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
 #if BVH_REFLECTIONS
     if trace.z == 0.0 && depth < 1.0 {
+        needs_bvh_ray = true;
         let lod_error = max(-textureLoad(albedo_texture, full_coord, 0).a, 0.0);
         let origin = rtgi_origin(position, normal, correction) + normal * lod_error;
         let seed = hash(index ^ hash(u32(frame_info.frame_index)));
@@ -202,5 +202,41 @@ fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let out_hit = vec4<f32>(trace.xy, 0.0, trace.z);
 
     textureStore(out_raycast_hit, full_coord, out_hit);
+    return needs_bvh_ray;
 }
+
+#if BVH_REFLECTIONS
+// Compact only SSR misses that need an actual BVH ray. All receiver/hit
+// records keep their original pixel indices; only the trace queue changes.
+// Use one global reservation per needs_bvh_ray workgroup and no additional ray pass.
+@compute @workgroup_size(128, 1, 1)
+fn cs(@builtin(global_invocation_id) invocation: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let needs_bvh_ray = ssr_prepare(invocation);
+    let count = u32(needs_bvh_ray);
+    let prefix = subgroupExclusiveAdd(count);
+    let total = subgroupAdd(count);
+    var subgroup_base = 0u;
+    if subgroupElect() && total > 0u {
+        subgroup_base = atomicAdd(&active_rays, total);
+    }
+    subgroup_base = subgroupBroadcastFirst(subgroup_base);
+    workgroupBarrier();
+    if lane == 0u {
+        let group_count = atomicLoad(&active_rays);
+        if group_count > 0u {
+            active_base = atomicAdd(&reflection_dispatch[0], group_count);
+            atomicMax(&reflection_dispatch[1], (active_base + group_count + 63u) / 64u);
+        }
+    }
+    workgroupBarrier();
+    if needs_bvh_ray {
+        ray_work[batch.size * 2u + active_base + subgroup_base + prefix].trace_index = invocation.x;
+    }
+}
+#else
+@compute @workgroup_size(8, 8, 1)
+fn cs(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    _ = ssr_prepare(invocation);
+}
+#endif
 

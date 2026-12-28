@@ -1,3 +1,4 @@
+import { MATERIAL_PARAMS_SIZE } from "../material_allocation_table.js";
 import { BVH } from "../../acceleration/bvh.js";
 import { ChunkDispatch } from "../../core/ecs/solar/chunk_dispatch.js";
 import { LightFragment } from "../../core/ecs/fragments/light_fragment.js";
@@ -21,6 +22,9 @@ const compact_emissive_lights_shader_setup = {
   },
 };
 
+const scan_emissive_materials_shader_setup = {
+  pipeline_shaders: { compute: { path: "system_compute/scan_emissive_materials.wgsl" } },
+};
 const prepare_emissive_light_instances_shader_setup = {
   pipeline_shaders: {
     compute: { path: "system_compute/prepare_emissive_light_instances.wgsl" },
@@ -86,6 +90,21 @@ export class LightSamplingPipeline {
     });
 
     render_graph.add_pass(
+      "scan_emissive_materials",
+      RenderPassFlags.Compute,
+      {
+        shader_setup: scan_emissive_materials_shader_setup,
+        inputs: [material_buffers.params_gpu_buffer, emissive_lights],
+        outputs: [emissive_lights],
+      },
+      (graph, frame_data) => {
+        graph.get_physical_buffer(emissive_lights).write_raw(EMPTY_LIGHT_LIST_HEADER, 0);
+        const material_count = Math.floor(graph.get_resource_config(material_buffers.params_gpu_buffer).size / (MATERIAL_PARAMS_SIZE * 4));
+        graph.get_physical_pass(frame_data.current_pass).dispatch(Math.max(1, Math.ceil(material_count / COMPUTE_WORKGROUP_SIZE)), 1, 1);
+      }
+    );
+
+    render_graph.add_pass(
       "prepare_emissive_light_instances",
       RenderPassFlags.Compute,
       {
@@ -95,6 +114,7 @@ export class LightSamplingPipeline {
           material_buffers.material_offsets_buffer,
           emissive_light_instances,
           occupied_bases,
+          emissive_lights,
         ],
         outputs: [emissive_light_instances],
       },
@@ -142,7 +162,6 @@ export class LightSamplingPipeline {
       (graph, frame_data) => {
         // TLAS leaves occupy the active slot domain, not the internal nodes or spare capacity.
         const slots = BVH.get_active_transform_slot_count();
-        graph.get_physical_buffer(emissive_lights).write_raw(EMPTY_LIGHT_LIST_HEADER, 0);
         if (slots === 0) return;
         graph
           .get_physical_pass(frame_data.current_pass)

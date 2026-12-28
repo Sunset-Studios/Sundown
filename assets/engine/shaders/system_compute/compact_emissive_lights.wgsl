@@ -27,6 +27,7 @@ fn triangle_area_and_normal(p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32>) -> vec4
 
 @compute @workgroup_size(128)
 fn cs(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    if emissive_lights_buffer.header._pad2 == 0u { return; }
     let node_index = global_id.x;
     if node_index >= tlas_bvh_info.bvh2_count {
         return;

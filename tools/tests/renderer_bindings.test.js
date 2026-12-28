@@ -2819,3 +2819,87 @@ test("RTGI emissive bucket collision and weak CAS keep distinct cell reservation
     0xffffffff
   );
 });
+
+test("Hybrid reflection prepare and trace share the exact indirect dispatch buffer", () => {
+  const source = readFileSync(
+    new URL("../../engine/src/renderer/reflections/ssr.js", import.meta.url), "utf8"
+  );
+  const calls = [];
+  class RayTraceBatch {
+    constructor() {
+      this.data = new Uint32Array([0, 65, 0, 1]);
+      this.uniform = "batch";
+      this.trace_pass = {};
+      this.execute = (graph, frame) => graph.get_physical_pass(frame.current_pass).dispatch(1, 1, 1);
+    }
+    begin() {}
+    add_trace() { calls.push(["trace", this.trace_pass.inputs[11]]); }
+    add_shade() {}
+  }
+  const batch_class = runInNewContext(
+    source.slice(source.indexOf("class ReflectionBatch"), source.indexOf("export class SSR")) + "\nReflectionBatch;",
+    {
+      RayTraceBatch,
+      hybrid_shader: {},
+      compact_reflection_trace_shader: {},
+      empty_reflection_dispatch: new Uint32Array([0, 0, 1, 1]),
+      GPUBufferUsage: { STORAGE: 1, UNIFORM: 2, INDIRECT: 4, COPY_DST: 8 },
+      RenderPassFlags: { Compute: 1 },
+    }
+  );
+  const batch = new batch_class(0, 0);
+  const dispatch = { write_raw: (values) => calls.push(["reset", Array.from(values)]) };
+  const graph = {
+    create_buffer: (config) => {
+      assert.equal(config.size, 4);
+      assert.equal(config.usage, 15);
+      return "reflection_args";
+    },
+    get_physical_buffer: (handle) => {
+      assert.equal(handle, "reflection_args");
+      return dispatch;
+    },
+    get_physical_pass: () => ({
+      dispatch: (...args) => calls.push(["prepare", ...args]),
+      dispatch_indirect: (...args) => calls.push(["indirect", ...args]),
+    }),
+    add_pass: (_name, _type, _pass, execute) => execute(graph, { current_pass: 1 }),
+  };
+  batch.add_passes(graph, {
+    radiance_cache: { ray_work: "wavefront" },
+    frame: { normal: "normal", depth: "depth", motion: "motion", albedo: "albedo" },
+  }, "smra", "hzb", "output");
+  assert.equal(batch.prepare_pass.inputs[9], "reflection_args");
+  assert.equal(batch.prepare_pass.outputs[2], "reflection_args");
+  batch.execute_trace(graph, { current_pass: 2 });
+  assert.deepEqual(calls, [
+    ["reset", [0, 0, 1, 1]], ["prepare", 1, 1, 1],
+    ["trace", "reflection_args"], ["indirect", dispatch, 4],
+  ]);
+});
+
+test("Emissive scan proves absence only for nonpositive scalars", () => {
+  // Interpret the production predicate with a one-lane subgroup fixture.
+  const shader = readFileSync(
+    new URL("../../assets/engine/shaders/system_compute/scan_emissive_materials.wgsl", import.meta.url), "utf8"
+  ).replace(/^#include.*$/gm, "")
+    .replace("@workgroup_size(128)", "@workgroup_size(1)")
+    .replace("subgroupAny(possible)", "possible")
+    .replace("subgroupElect()", "true")
+    .replace("atomicOr(&emissive_header[3], 1u)", "atomicStore(&emissive_header[3], 1u)");
+  const source = `struct StandardMaterialParams { emission_roughness_metallic_tiling: vec4<f32> };\n${shader}`;
+  for (const [emissions, expected] of [
+    [[0, -1, -0], 0],
+    [[0, -1, 0.001], 1],
+    [[0, NaN, -1], 1],
+    [[0, Infinity, -1], 1],
+  ]) {
+    const materials = new Float32Array(emissions.length * 4);
+    emissions.forEach((value, i) => materials[i * 4] = value);
+    const header = new Uint32Array([0, 0, 0, 0]);
+    new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", emissions.length, {
+      1: { 0: materials, 1: header },
+    });
+    assert.deepEqual([...header], [0, 0, 0, expected], String(emissions));
+  }
+});

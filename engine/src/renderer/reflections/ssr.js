@@ -65,18 +65,37 @@ const hybrid_shader = {
   },
 };
 
+const compact_reflection_trace_shader = {
+  pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl", defines: { RTGI_REFLECTION_COMPACT: true } } },
+};
+const empty_reflection_dispatch = new Uint32Array([0, 0, 1, 1]);
+
 /** Reuse the wavefront after RTGI has consumed its receiver samples. */
 class ReflectionBatch extends RayTraceBatch {
   constructor(index, start) {
     super(`reflection_${index}`, start, false, true);
     this.prepare_name = `reflection_${index}_ssr`;
-    this.prepare_pass = { shader_setup: hybrid_shader, inputs: Array(9), outputs: Array(2) };
+    this.prepare_pass = { shader_setup: hybrid_shader, inputs: Array(10), outputs: Array(3) };
+    this.dispatch_config = {
+      name: `reflection_${index}_dispatch`,
+      size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    };
+    this.trace_pass.shader_setup = compact_reflection_trace_shader;
+    this.trace_pass.inputs = Array(12);
+    this.execute_prepare = (graph, frame_data) => {
+      graph.get_physical_buffer(this.dispatch_args).write_raw(empty_reflection_dispatch);
+      this.execute(graph, frame_data);
+    };
+    this.execute_trace = (graph, frame_data) =>
+      graph.get_physical_pass(frame_data.current_pass).dispatch_indirect(graph.get_physical_buffer(this.dispatch_args), 4);
   }
 
   add_passes(graph, rtgi, smra, hzb, output) {
     this.begin(graph);
     const cache = rtgi.radiance_cache;
     const frame = rtgi.frame;
+    this.dispatch_args = graph.create_buffer(this.dispatch_config);
     const inputs = this.prepare_pass.inputs;
     inputs[0] = frame.normal;
     inputs[1] = smra;
@@ -87,7 +106,9 @@ class ReflectionBatch extends RayTraceBatch {
     inputs[6] = frame.depth;
     inputs[7] = frame.motion;
     inputs[8] = frame.albedo;
-    graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute);
+    inputs[9] = this.prepare_pass.outputs[2] = this.dispatch_args;
+    graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute_prepare);
+    this.trace_pass.inputs[11] = this.dispatch_args;
     this.add_trace(graph, cache, frame);
     this.add_shade(graph, cache, frame, output);
   }

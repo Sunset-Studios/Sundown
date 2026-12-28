@@ -134,11 +134,9 @@ fn is_meshlet_backfacing(
     return dot(camera_to_center / camera_distance, cone_axis_world) >= conservative_cutoff;
 }
 
-@compute @workgroup_size(64)
-fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let meshlet_instance_index = gid.x;
+fn evaluate_frustum_meshlet(meshlet_instance_index: u32) -> vec4<u32> {
     if meshlet_instance_index >= params.meshlet_count || meshlet_instance_index >= arrayLength(&meshlet_instances) {
-        return;
+        return vec4<u32>(0u);
     }
 
 #if SHADOWS_ENABLED
@@ -149,18 +147,18 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let object_instance_index = meshlet_instance.object_instance_index;
     var global_meshlet_index = meshlet_instance.meshlet_index;
     if object_instance_index >= arrayLength(&object_instances) || global_meshlet_index >= arrayLength(&meshlets) {
-        return;
+        return vec4<u32>(0u);
     }
 
     let row = object_instances[object_instance_index].row;
     let entity_row = get_entity_row(row);
     if entity_row >= arrayLength(&entity_index_lookup) {
-        return;
+        return vec4<u32>(0u);
     }
 
     let entity_resolved = entity_index_lookup[entity_row];
     if entity_resolved == INVALID_IDX || entity_resolved >= arrayLength(&entity_transforms) || entity_resolved >= arrayLength(&entity_flags) {
-        return;
+        return vec4<u32>(0u);
     }
 
     let object_instance = object_instances[object_instance_index];
@@ -175,14 +173,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     frustum_result.selection[meshlet_instance_index] = ShadowMeshletSelection(object_instance_index, global_meshlet_index + 1u, previous_id);
 #endif
     if global_meshlet_index == INVALID_IDX {
-        return;
+        return vec4<u32>(0u);
     }
     let meshlet = meshlets[global_meshlet_index];
     let center_world = transform * vec4<f32>(meshlet.center_radius.xyz, 1.0);
     let radius_world = meshlet.center_radius.w * scale * 1.2;
 
     if is_in_frustum(center_world, radius_world, &view) == 0u {
-        return;
+        return vec4<u32>(0u);
     }
 
     if is_meshlet_backfacing(
@@ -193,9 +191,23 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         radius_world,
         &view
     ) {
-        return;
+        return vec4<u32>(0u);
     }
 
-    let append_index = atomicAdd(&frustum_result.command.instance_count, 1u);
-    out_visible_meshlets[append_index].draw = vec3<u32>(object_instance_index, global_meshlet_index, meshlet.triangle_count);
+    return vec4<u32>(object_instance_index, global_meshlet_index, meshlet.triangle_count, 1u);
+}
+
+@compute @workgroup_size(64)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let entry = evaluate_frustum_meshlet(gid.x);
+    let offset = subgroupExclusiveAdd(entry.w);
+    let total = subgroupAdd(entry.w);
+    var base = 0u;
+    if subgroupElect() && total != 0u {
+        base = atomicAdd(&frustum_result.command.instance_count, total);
+    }
+    base = subgroupBroadcastFirst(base);
+    if entry.w != 0u {
+        out_visible_meshlets[base + offset].draw = entry.xyz;
+    }
 }
