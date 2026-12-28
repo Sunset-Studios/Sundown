@@ -35,7 +35,26 @@ const world_shade_shader = {
 };
 const world_emissive_shader = {
   pipeline_shaders: {
-    compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { RTGI_WORLD_PACKET: true } },
+    compute: {
+      path: "gi/rtgi_emissive_prepare.wgsl",
+      defines: { RTGI_WORLD_PACKET: true, RTGI_WORLD_UPPER: true },
+    },
+  },
+};
+const world_c0_emissive_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/rtgi_emissive_prepare.wgsl",
+      defines: { RTGI_WORLD_PACKET: true, RTGI_WORLD_SHARED_EMITTERS: true },
+    },
+  },
+};
+const native_emissive_shader = {
+  pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
+};
+const cache_emissive_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { RTGI_CACHE_RAYS: true } },
   },
 };
 const world_feedback_shader = {
@@ -154,7 +173,7 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     };
     this.compact_finalize = pass("gi/src_world_compact_finalize.wgsl", 3, 2);
     this.emissive = pass("gi/rtgi_emissive_prepare.wgsl", 14, 1);
-    this.emissive.shader_setup = world_emissive_shader;
+    this.emissive.shader_setup = level === 0 ? world_c0_emissive_shader : world_emissive_shader;
     this.deposit = pass("gi/src_world_deposit.wgsl", 8, 1);
     this.feedback = {
       shader_setup: world_feedback_shader,
@@ -224,7 +243,12 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     this.emissive.inputs[12] = frame.prev_normal;
     this.emissive.inputs[13] = frame.history;
     this.emissive.outputs[0] = cache.ray_work;
-    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive, this.execute_trace);
+    graph.add_pass(
+      this.emissive_name,
+      RenderPassFlags.Compute,
+      this.emissive,
+      this.level === 0 ? (g, f) => launch(g, f, 3) : this.execute_trace
+    );
     this.add_shade(graph, cache, frame, frame.output);
     this.feedback.inputs = [
       cache.params,
@@ -282,9 +306,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
         .get_physical_pass(frame_data.current_pass)
         .dispatch(Math.ceil(this.data[1] / 1024), 1, 1);
     this.emissive_pass = {
-      shader_setup: {
-        pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
-      },
+      shader_setup: cache_mode ? cache_emissive_shader : native_emissive_shader,
       inputs: Array(14),
       outputs: Array(1),
     };
