@@ -1021,6 +1021,76 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   assert.equal(result[7], 1);
 });
 
+test("RTGI cache emitter PDF covers distant fine-grid lights without changing pixel support", () => {
+  const shader_dir = new URL("../../assets/engine/shaders/gi/", import.meta.url);
+  const common = readFileSync(new URL("rtgi_emissive_common.wgsl", shader_dir), "utf8");
+  const prepare = readFileSync(new URL("rtgi_emissive_prepare.wgsl", shader_dir), "utf8");
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    const PI = 3.14159265;
+    fn hash(x: u32) -> u32 { return 0u; }
+    fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }
+    fn luminance(rgb: vec3<f32>) -> f32 { return rgb.x; }
+    struct RTGIRayWork { a: vec4<u32>, b: vec4<u32> }
+    struct Light { triangle: vec4<u32>, position_radius: vec4<f32>, normal_area: vec4<f32>, radiance_weight: vec4<f32> }
+    alias EmissiveLight = Light;
+    var<private> vertex_buffer: array<vec3<f32>, 3>;
+    var<private> compact_transforms: array<u32, 3>;
+    fn vertex_position(p: vec3<f32>) -> vec3<f32> { return p; }
+    fn transform_local_point_from_instance(t: u32, p: vec3<f32>) -> vec3<f32> { return p; }
+    fn safe_normalize(v: vec3<f32>) -> vec3<f32> { return v / max(length(v), 1e-12); }
+    struct Lights { lights: array<Light, 3> }
+    var<private> emitters: Lights;
+    fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
+    ${common}
+    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))}
+    ${prepare.slice(prepare.indexOf("fn rtgi_select_emitter"), prepare.indexOf("@compute"))}
+    @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
+    @group(0) @binding(1) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check_far() {
+      let up = vec3<f32>(0.0, 1.0, 0.0);
+      let hit = RTGIRayWork(vec4<u32>(1u), vec4<u32>(bitcast<u32>(14.5)));
+      emitters.lights[1] = Light(hit.a, vec4<f32>(up * 5.5, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(1.0));
+      let cache = rtgi_select_emitter(vec3<f32>(0.0,-9.0,0.0), up, 0u, hit, up, false);
+      let pixel = rtgi_select_emitter(vec3<f32>(0.0,-9.0,0.0), up, 0u, hit, up, true);
+      result[0] = f32(cache.index);
+      result[1] = cache.hit_density / cache.total;
+      result[2] = cache.hit_support;
+      result[3] = f32(pixel.index == INVALID_IDX);
+      result[4] = rtgi_primary_weight(result[1], 0.25, 1u) + result[1] * rtgi_guided_weight(result[1], 0.25, 0.25, 1u) / 0.25;
+      result[5] = rtgi_emitter_support_width(6.0, true);
+      result[6] = rtgi_emitter_support_width(6.0, false);
+      result[7] = rtgi_emitter_support_width(32.0, true);
+      result[8] = f32(rtgi_emitter_cell_in_hemisphere(vec3<i32>(0,-2,0),6.0,vec3<f32>(0.0),up));
+      result[9] = f32(rtgi_emitter_cell_in_hemisphere(vec3<i32>(0,-1,0),6.0,vec3<f32>(0.0),up));
+      result[10] = f32(rtgi_emitter_cell_sequence(0u,vec3<i32>(0),3));
+      result[11] = f32(rtgi_emitter_cell_sequence(1u,vec3<i32>(0),1));
+      result[12] = f32(rtgi_emitter_cell_sequence(0u,vec3<i32>(0,2,0),3));
+      result[13] = rtgi_emitter_support(vec3<f32>(0.0,18.1,0.0),rtgi_emitter_support_width(6.0,true));
+      result[14] = rtgi_emitter_support(vec3<f32>(0.0,17.1,0.0),rtgi_emitter_support_width(6.0,true));
+    }`;
+  const records = 8192,
+    words = 8;
+  const work = new Uint32Array((records + 2) * words);
+  // The small grid contains only cell (0,0,0); the large grid is empty.
+  work[0] = work[2] = 0x7fffffff;
+  work[1] = 0x7fffffff;
+  work[4] = work[6] = 0x80000000;
+  work[5] = 0x80000000;
+  work[2 * words] = 1;
+  work[3 * words + 4] = 1;
+  const result = new Float32Array(15);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_far", 1, {
+    0: { 0: work, 1: result },
+  });
+  assert.deepEqual([...result.slice(0, 4)], [1, (14.5 * 14.5) / 2, 1, 1]);
+  assert.ok(Math.abs(result[4] - 1) < 1e-6);
+  assert.deepEqual([...result.slice(5, 12)], [18, 6, 32, 0, 1, 13, 40]);
+  assert.ok(result[12] >= 54);
+  assert.equal(result[13], 0);
+  assert.ok(result[14] > 0 && result[14] < 1);
+});
+
 test("TAA limits isolated spikes without clipping axial or diagonal highlights", () => {
   const taa = readFileSync(
     new URL("../../assets/engine/shaders/effects/taa_resolve.wgsl", import.meta.url),

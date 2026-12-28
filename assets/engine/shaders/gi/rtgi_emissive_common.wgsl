@@ -1,5 +1,6 @@
 const RTGI_EMITTER_CELL_SIZE = 6.0;
 const RTGI_LARGE_EMITTER_CELL_SIZE = 32.0;
+const RTGI_CACHE_FINE_EMITTER_RADIUS = 3;
 const RTGI_EMITTER_SLOTS = 12u;
 const RTGI_EMITTER_RECORD_WORDS = 8u;
 const RTGI_EMITTER_RECORDS = 8192u;
@@ -18,8 +19,37 @@ fn rtgi_emitter_width(area: f32) -> f32 {
     return select(RTGI_EMITTER_CELL_SIZE, RTGI_LARGE_EMITTER_CELL_SIZE, area >= 3.0);
 }
 
+// Cache transport sees many distant emitters through narrow openings. Keep
+// the per-pixel proposal local, but give cache rays a wider fine-grid PDF.
+fn rtgi_emitter_search_radius(width: f32, cache: bool) -> i32 {
+    return select(1, RTGI_CACHE_FINE_EMITTER_RADIUS, cache && width == RTGI_EMITTER_CELL_SIZE);
+}
+
+fn rtgi_emitter_support_width(width: f32, cache: bool) -> f32 {
+    return width * f32(rtgi_emitter_search_radius(width, cache));
+}
+
+// A cache proposal uses centroid geometry. Reject only cells whose entire
+// centroid AABB is behind the receiver, before touching their ranked slots.
+fn rtgi_emitter_cell_in_hemisphere(cell: vec3<i32>, width: f32, position: vec3<f32>, normal: vec3<f32>) -> bool {
+    let far_corner = (vec3<f32>(cell) + select(vec3<f32>(0.0), vec3<f32>(1.0), normal >= vec3<f32>(0.0))) * width;
+    return dot(normal, far_corner - position) >= -1e-5;
+}
+
+// Keep the original RNG lanes for the central 27 cells of each grid. New
+// outer-shell cells get distinct lanes after both original neighborhoods.
+fn rtgi_emitter_cell_sequence(layer: u32, offset: vec3<i32>, radius: i32) -> u32 {
+    if all(abs(offset) <= vec3<i32>(1)) {
+        let c = vec3<u32>(offset + 1);
+        return layer * 27u + c.z * 9u + c.y * 3u + c.x;
+    }
+    let c = vec3<u32>(offset + radius);
+    let diameter = u32(radius * 2 + 1);
+    return 54u + c.z * diameter * diameter + c.y * diameter + c.x;
+}
+
 // Full support through 90% of the cell width, fading before a centroid
-// can leave the 27 visited cells along any axis.
+// can leave the selected neighborhood along any axis.
 fn rtgi_emitter_support(delta: vec3<f32>, width: f32) -> f32 {
     let d = abs(delta);
     return 1.0 - smoothstep(0.9, 1.0, max(max(d.x, d.y), d.z) / width);
