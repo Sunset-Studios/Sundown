@@ -35,6 +35,14 @@ const SRC_MAX_LOD: u32 = 15u;
 // Negative values select normal camera shells; use 0..15 for single-shell captures.
 const SRC_FORCE_LOD = -1;
 const SRC_WORLD_PLANAR_LOD = 1u;
+// 0: fixed world-owned probes; 1: world-owned fine/native distant; 2+: native/coarser capacity fallback.
+const SRC_CAPACITY_MAX_MODE:u32 = 12u;
+var<private> src_world_mode:u32 = 0u;
+struct SrcCapacityControl {
+    mode: u32, enabled: u32, _pad0:u32, _pad1:u32,
+    screen_x:u32, screen_y:u32, screen_z:u32, _pad2:u32,
+    clear_x:u32, clear_y:u32, clear_z:u32, _pad3:u32,
+};
 const SRC_UNIT_RADIANCE = false;
 // Benchmark only: 1 = primary only, 2 = guided MIS term, 3 = single bounce
 // with MIS, 4 = single bounce without emission, 5 = unfiltered primary reference.
@@ -80,15 +88,19 @@ struct SrcRayRanges {
     collect_stats: u32,
 };
 
+// Counter word layout remains identical to SrcCounter and the GPU indirect
+// dispatch records. C0: word 1 mode, words 2/3 sampled plane/total, word 7
+// unique reservation attempts. Upper levels: word 2 reservation attempts,
+// word 3 rejected mandatory publications; probe_count is always published.
 struct SrcCounterAtomic {
     probe_count: atomic<u32>,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    _pad1: atomic<u32>,
+    _pad2: atomic<u32>,
     thread_dispatch_x: atomic<u32>,
     thread_dispatch_y: u32,
     thread_dispatch_z: u32,
-    _pad3: u32,
+    _pad3: atomic<u32>,
     probe_dispatch_x: atomic<u32>,
     probe_dispatch_y: u32,
     probe_dispatch_z: u32,
@@ -213,7 +225,7 @@ fn src_pixel_footprint(relative: vec3<f32>, normal: vec3<f32>) -> vec2<f32> {
 // pixels. Aim for at least 32 primary rays (two per C0 hemisphere bin) at
 // the shell edge, with bounded coarsening at the horizon.
 fn src_plane_radius(radius: f32, footprint: vec2<f32>) -> f32 {
-    let projected = footprint.x * sqrt(32.0 / footprint.y) / SRC_BASE_SPACING;
+    let projected = footprint.x * sqrt(select(32.0,64.0,src_world_mode==1u) / footprint.y) / SRC_BASE_SPACING;
     return clamp(projected, radius, 2.5 * radius);
 }
 
@@ -232,19 +244,23 @@ fn src_select_lod(position: vec3<f32>, normal: vec3<f32>, height: u32, collectin
     let view = view_buffer[u32(frame_info.view_index)];
     let relative = position - view.view_position.xyz;
     let delta = abs(relative);
-    let shell_end = SRC_LOD0_DIST_1080P * (f32(height) / 1080.0);
+    let shell_end = SRC_LOD0_DIST_1080P * (f32(height) / 1080.0) / exp2(f32(max(src_world_mode,2u)-2u));
     let ratio = max(delta.x, max(delta.y, delta.z)) / shell_end;
     let cell_ratio = SRC_BASE_SPACING / shell_end;
     let axis = src_plane_axis(normal);
-    if axis < 3u { return SrcLod(SRC_WORLD_PLANAR_LOD,0.0); }
+    if axis < 3u && src_world_mode == 0u { return SrcLod(SRC_WORLD_PLANAR_LOD,0.0); }
     if axis < 3u && abs(view.projection_matrix[3].w) < 0.5 {
         let footprint = src_pixel_footprint(relative, normal);
         let adjusted = src_plane_radius(ratio, footprint);
         if collecting {
             let slope = src_plane_slope(relative, axis, adjusted * shell_end);
-            return src_observation_lod(adjusted, cell_ratio * slope);
+            let lod=src_observation_lod(adjusted,cell_ratio*slope);
+            if src_world_mode==1u {return SrcLod(max(lod.base,1u),select(lod.blend,0.0,lod.base==0u));}
+            return lod;
         }
-        return src_shell_lod(adjusted);
+        let lod=src_shell_lod(adjusted);
+        if src_world_mode==1u {return SrcLod(max(lod.base,1u),select(lod.blend,0.0,lod.base==0u));}
+        return lod;
     }
     if collecting { return src_observation_lod(ratio, cell_ratio); }
     return src_shell_lod(ratio);

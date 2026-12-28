@@ -19,7 +19,6 @@ const THREAD_DISPATCH_OFFSET = 16;
 const PROBE_DISPATCH_OFFSET = 32;
 const CASCADE_DIRS = [32, 128, 512, 2048];
 
-const init_c0_shader = { pipeline_shaders: { compute: { path: "gi/src_init_c0.wgsl" } } };
 const init_parent_shader = { pipeline_shaders: { compute: { path: "gi/src_init_parent.wgsl" } } };
 const deposit_shader = { pipeline_shaders: { compute: { path: "gi/src_deposit.wgsl" } } };
 const cascade_debug_shader = { pipeline_shaders: { compute: { path: "gi/src_debug.wgsl" } } };
@@ -45,11 +44,18 @@ export class RTGI {
     this.batches = [];
     this.world_batches = PROBE_LIMITS.map((n,l)=>Array.from({length:Math.ceil(n*(16*4**l)/RTGI_PIXEL_BATCH_SIZE)},(_,i)=>new WorldProbeTraceBatch(`rtgi_world_${l}_${i}`, i*RTGI_PIXEL_BATCH_SIZE,RTGI_PIXEL_BATCH_SIZE,l)));
     this.world_dispatch_configs=this.world_batches.map((batches,l)=>({name:`rtgi_world_dispatch_${l}`,size:batches.length*9,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT}));
-    this.world_dispatch_passes=this.world_batches.map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_dispatch.wgsl"}}},inputs:Array(3),outputs:Array(1)}));
+    this.world_dispatch_passes=this.world_batches.map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_dispatch.wgsl"}}},inputs:Array(4),outputs:Array(1)}));
     this.world_request_config={name:"rtgi_world_requests",size:65536,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST};
     this.world_request_passes=Array.from({length:3},()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_request.wgsl"}}},inputs:Array(6),outputs:Array(1)}));
     this.world_anchor_config = {name:"rtgi_world_anchors",size:PROBE_WORDS,usage:GPUBufferUsage.STORAGE};
-    this.world_anchor_passes = PROBE_LIMITS.map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_anchor.wgsl"}}},inputs:Array(11),outputs:Array(1)}));
+    this.native_counter_configs = PROBE_LIMITS.map((_,l)=>({name:`rtgi_src_native_counter_${l}`,size:COUNTER_WORDS,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST}));
+    this.world_parent_passes = [0,1,2].map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_parent.wgsl"}}},inputs:Array(9),outputs:Array(5)}));
+    this.world_parent_halo_passes = [0,1,2].map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_parent.wgsl",entry_point:"cs_halo_count"}}},inputs:Array(9),outputs:Array(5)}));
+    this.world_parent_publish_passes=[0,1,2].map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_parent.wgsl",entry_point:"cs_halo_publish"}}},inputs:Array(9),outputs:Array(5)}));
+    this.world_parent_budget_passes=[0,1,2].map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_halo_budget.wgsl"}}},inputs:Array(3),outputs:Array(1)}));
+    this.world_parent_budget_configs=[0,1,2].map(l=>({name:`rtgi_world_halo_budget_${l}`,size:17,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST}));
+    this.clear_new_passes = [0,1,2,3].map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_clear_new.wgsl"}}},inputs:Array(4),outputs:Array(1)}));
+    this.world_anchor_passes = PROBE_LIMITS.map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_anchor.wgsl"}}},inputs:Array(12),outputs:Array(1)}));
     this.frame = {};
     this.output_config = {
       name: "rtgi_indirect_diffuse",
@@ -150,41 +156,24 @@ export class RTGI {
     this.baseline_c0_counter_config = {
       name: "rtgi_src_baseline_c0_counter",
       size: COUNTER_WORDS,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.STORAGE,
     };
-    this.init_c0_pass = { shader_setup: init_c0_shader, inputs: Array(9), outputs: Array(6) };
-    this.expand_c0_pass = {
-      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_expand_c0.wgsl" } } },
-      inputs: Array(6),
-      outputs: Array(4),
-    };
-    this.expand_small_c0_pass = {
-      shader_setup: {
-        pipeline_shaders: { compute: { path: "gi/src_expand_c0.wgsl", entry_point: "cs_small" } },
-      },
-      inputs: this.expand_c0_pass.inputs,
-      outputs: this.expand_c0_pass.outputs,
-    };
-    this.world_halo_pass = {
-      shader_setup:{pipeline_shaders:{compute:{path:"gi/src_expand_c0.wgsl",entry_point:"cs_world_halo"}}},
-      inputs:this.expand_c0_pass.inputs, outputs:this.expand_c0_pass.outputs,
-    };
-    this.copy_baseline_c0_counter = (graph, _frame_data, encoder) => {
-      encoder.copyBufferToBuffer(
-        graph.get_physical_buffer(this.counters[0]).buffer,
-        0,
-        graph.get_physical_buffer(this.frame.baseline_c0_counter).buffer,
-        0,
-        COUNTER_WORDS * 4
-      );
-    };
-    this.dispatch_expand_c0 = (graph, frame_data) =>
-      graph
-        .get_physical_pass(frame_data.current_pass)
-        .dispatch_indirect(
-          graph.get_physical_buffer(this.frame.baseline_c0_counter),
-          THREAD_DISPATCH_OFFSET
-        );
+    this.capacity_config={name:"rtgi_src_capacity_control",size:12,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.UNIFORM|GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_DST};
+    const capacity_pass=(path,inputs,outputs,entry_point)=>({shader_setup:{pipeline_shaders:{compute:{path, ...(entry_point?{entry_point}:{})}}},inputs:Array(inputs),outputs:Array(outputs)});
+    this.capacity_dispatch_configs=["baseline","halo"].map(name=>({name:`rtgi_src_${name}_dispatch`,size:3,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT}));
+    this.capacity_begin=capacity_pass("gi/src_capacity_begin.wgsl",2,2);
+    this.capacity_upper_pressure=capacity_pass("gi/src_capacity_upper_pressure.wgsl",4,1);
+    this.capacity_checks=Array.from({length:2},()=>capacity_pass("gi/src_capacity_check.wgsl",2,1));
+    this.capacity_clears=Array.from({length:2},()=>capacity_pass("gi/src_capacity_clear.wgsl",5,4));
+    this.capacity_runs=Array.from({length:3},()=>({
+      init:capacity_pass("gi/src_init_c0.wgsl",10,6),
+      baseline:capacity_pass("gi/src_capacity_snapshot.wgsl",4,2),
+      expand:capacity_pass("gi/src_expand_c0.wgsl",7,4),
+      expand_small:capacity_pass("gi/src_expand_c0.wgsl",7,4,"cs_small"),
+      halo_snapshot:capacity_pass("gi/src_capacity_snapshot.wgsl",4,2),
+      halo:capacity_pass("gi/src_expand_c0.wgsl",7,4,"cs_world_halo"),
+    }));
+    this.halo_counter_config = { ...this.baseline_c0_counter_config, name: "rtgi_src_halo_counter" };
     this.replay_passes = this.interval_configs.map((config) => ({
       name: `${config.name}_replay`,
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_replay.wgsl" } } },
@@ -207,7 +196,7 @@ export class RTGI {
     this.deposit_pass = { shader_setup: deposit_shader, inputs: Array(14), outputs: Array(6) };
     this.probe_overlay = null;
     this.debug_level = -1;
-    this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(8), outputs: Array(1) };
+    this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(9), outputs: Array(1) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
     this.resolve_c0_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_resolve_c0_atlas.wgsl" } } },
@@ -219,7 +208,7 @@ export class RTGI {
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
       shader_setup: init_parent_shader,
-      inputs: Array(7),
+      inputs: Array(9),
       outputs: Array(5),
       execute: (graph, frame_data) =>
         graph
@@ -257,6 +246,7 @@ export class RTGI {
         .get_physical_pass(frame_data.current_pass)
         .dispatch_indirect(graph.get_physical_buffer(this.counters[0]), PROBE_DISPATCH_OFFSET);
     this.clear_state = (graph, _frame_data, encoder) => {
+      if(this.capacity_needs_reset){graph.get_physical_buffer(this.frame.capacity).write_raw(new Uint32Array(12));this.capacity_needs_reset=false;}
       const ranges = graph.get_physical_buffer(this.frame.ray_ranges);
       const flag_offset = ranges.buffer.size - 4;
       encoder.clearBuffer(ranges.buffer, 0, this.stats_request ? flag_offset : ranges.buffer.size);
@@ -334,6 +324,7 @@ export class RTGI {
     }
 
     force_recreate ||= width !== this.output_config.width || height !== this.output_config.height;
+    if(force_recreate) this.capacity_needs_reset=true;
     this.output_config.width = width;
     this.output_config.height = height;
 
@@ -366,26 +357,24 @@ export class RTGI {
     frame.ray_indices = graph.create_buffer(this.indices_config);
     frame.extra_c0_counts = graph.create_buffer(this.extra_c0_counts_config);
     frame.baseline_c0_counter = graph.create_buffer(this.baseline_c0_counter_config);
+    frame.halo_counter = graph.create_buffer(this.halo_counter_config);
+    frame.capacity=graph.create_buffer(this.capacity_config);
+    frame.capacity_dispatches=this.capacity_dispatch_configs.map(config=>graph.create_buffer(config));
     frame.ray_ranges = graph.create_buffer(this.ranges_config);
     this.bind_interval_history(graph, pixel_count);
     this.add_probe_init(graph, frame);
     this.radiance_cache.begin_frame(graph, width, height, pixel_count, emissive_lights);
+    graph.add_pass("rtgi_src_copy_capacity_mode",RenderPassFlags.GraphLocal,{},(g,f,e)=>e.copyBufferToBuffer(g.get_physical_buffer(frame.baseline_c0_counter).buffer,4,g.get_physical_buffer(this.radiance_cache.params).buffer,32,4));
     frame.world_hashmaps = this.hashmaps;
     frame.world_anchors = graph.create_buffer(this.world_anchor_config);
     frame.world_dispatches=this.world_dispatch_configs.map(config=>graph.create_buffer(config));
-    for(let l=0;l<4;l++) {
-      const pass = this.world_anchor_passes[l];
-      const a = pass.inputs;
-      a[0]=this.probes; a[1]=this.counters[l]; a[2]=pass.outputs[0]=frame.world_anchors;
-      a[3]=frame.tlas_bounds; a[4]=frame.tlas_info; a[5]=frame.blas_nodes; a[6]=frame.blas_directory;
-      a[7]=frame.compact_transforms; a[8]=frame.index_buffer; a[9]=this.radiance_cache.entity_index_lookup; a[10]=this.stages[l];
-      graph.add_pass(`rtgi_world_anchors_${l}`,RenderPassFlags.Compute,pass,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(this.counters[l]),THREAD_DISPATCH_OFFSET));
-      const dispatch=this.world_dispatch_passes[l];
-      dispatch.inputs=[this.counters[l],this.stages[l],frame.world_dispatches[l]];
-      dispatch.outputs[0]=frame.world_dispatches[l];
-      graph.add_pass(`rtgi_world_dispatch_${l}`,RenderPassFlags.Compute,dispatch,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(Math.ceil(this.world_batches[l].length/8),1,1));
-
-    }
+    frame.native_counters=this.native_counter_configs.map(config=>graph.create_buffer(config));
+    frame.world_parent_budgets=this.world_parent_budget_configs.map(config=>graph.create_buffer(config));
+    this.add_world_anchor_dispatch(graph,frame,0);
+    this.add_native_parents(graph,frame);
+    graph.add_pass("rtgi_src_save_native_counts",RenderPassFlags.GraphLocal,{},(g,f,e)=>{
+      for(let l=1;l<4;l++)e.copyBufferToBuffer(g.get_physical_buffer(this.counters[l]).buffer,0,g.get_physical_buffer(frame.native_counters[l]).buffer,0,COUNTER_WORDS*4);
+    });
 
     const batch_count = Math.ceil(pixel_count / RTGI_PIXEL_BATCH_SIZE);
     for (let index = 0; index < batch_count; ++index) {
@@ -424,54 +413,37 @@ export class RTGI {
 
     graph.add_pass("rtgi_src_clear", RenderPassFlags.GraphLocal, {}, this.clear_state);
 
-    const init_c0 = this.init_c0_pass.inputs;
-    init_c0[0] = frame.depth;
-    init_c0[1] = frame.normal;
-    init_c0[2] = frame.motion;
-    init_c0[3] = this.init_c0_pass.outputs[0] = this.hashmaps;
-    init_c0[4] = this.init_c0_pass.outputs[1] = this.probes;
-    init_c0[5] = this.init_c0_pass.outputs[2] = this.counters[0];
-    init_c0[6] = this.init_c0_pass.outputs[3] = frame.ray_ranges;
-    init_c0[7] = this.init_c0_pass.outputs[4] = frame.ray_indices;
-    init_c0[8] = this.init_c0_pass.outputs[5] = frame.extra_c0_counts;
-    graph.add_pass(
-      "rtgi_src_init_c0",
-      RenderPassFlags.Compute,
-      this.init_c0_pass,
-      this.dispatch_screen
-    );
+    const begin=this.capacity_begin;
+    begin.inputs=[frame.capacity,this.counters[0]];begin.outputs=[frame.capacity,this.counters[0]];
+    graph.add_pass("rtgi_src_capacity_begin",RenderPassFlags.Compute,begin,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(1,1,1));
+    for(let attempt=0;attempt<3;attempt++) {
+      const run=this.capacity_runs[attempt];
+      const init=run.init;
+      init.inputs=[frame.depth,frame.normal,frame.motion,this.hashmaps,this.probes,this.counters[0],frame.ray_ranges,frame.ray_indices,frame.extra_c0_counts,frame.capacity];
+      init.outputs=[this.hashmaps,this.probes,this.counters[0],frame.ray_ranges,frame.ray_indices,frame.extra_c0_counts];
+      graph.add_pass(`rtgi_src_init_c0_${attempt}`,RenderPassFlags.Compute,init,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(frame.capacity),16));
+      const base=run.baseline;base.inputs=[frame.capacity,this.counters[0],frame.baseline_c0_counter,frame.capacity_dispatches[0]];base.outputs=[frame.baseline_c0_counter,frame.capacity_dispatches[0]];
+      graph.add_pass(`rtgi_src_snapshot_baseline_${attempt}`,RenderPassFlags.Compute,base,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(1,1,1));
+      for(const [pass,tag] of [[run.expand,"expand"],[run.expand_small,"expand_small"]]) {
+        pass.inputs=[this.hashmaps,this.probes,this.counters[0],frame.ray_ranges,frame.extra_c0_counts,frame.baseline_c0_counter,frame.capacity];
+        pass.outputs=[this.hashmaps,this.probes,this.counters[0],frame.ray_ranges];
+        graph.add_pass(`rtgi_src_${tag}_${attempt}`,RenderPassFlags.Compute,pass,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(frame.capacity_dispatches[0]),0));
+      }
+      const snap=run.halo_snapshot;snap.inputs=[frame.capacity,this.counters[0],frame.halo_counter,frame.capacity_dispatches[1]];snap.outputs=[frame.halo_counter,frame.capacity_dispatches[1]];
+      graph.add_pass(`rtgi_src_snapshot_halo_${attempt}`,RenderPassFlags.Compute,snap,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(1,1,1));
+      const halo=run.halo;halo.inputs=[this.hashmaps,this.probes,this.counters[0],frame.ray_ranges,frame.extra_c0_counts,frame.halo_counter,frame.capacity];halo.outputs=[this.hashmaps,this.probes,this.counters[0],frame.ray_ranges];
+      graph.add_pass(`rtgi_src_world_halo_${attempt}`,RenderPassFlags.Compute,halo,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(frame.capacity_dispatches[1]),0));
+      if(attempt<2){
+        const check=this.capacity_checks[attempt];check.inputs=[frame.capacity,this.counters[0]];check.outputs=[frame.capacity];
+        graph.add_pass(`rtgi_src_capacity_check_${attempt}`,RenderPassFlags.Compute,check,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(1,1,1));
+        const clear=this.capacity_clears[attempt];clear.inputs=[frame.capacity,this.hashmaps,frame.ray_ranges,frame.extra_c0_counts,this.counters[0]];clear.outputs=[this.hashmaps,frame.ray_ranges,frame.extra_c0_counts,this.counters[0]];
+        graph.add_pass(`rtgi_src_capacity_clear_${attempt}`,RenderPassFlags.Compute,clear,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(frame.capacity),32));
+      }
+    }
 
-    // Guarded and optional next-shell support is allocated after primary
-    // probes. Indirect dispatch and the budget decision use the frozen
-    // primary counter, never the counter that expansion is incrementing.
-    graph.add_pass(
-      "rtgi_src_snapshot_baseline_c0",
-      RenderPassFlags.GraphLocal,
-      {},
-      this.copy_baseline_c0_counter
-    );
-    const expand = this.expand_c0_pass.inputs;
-    expand[0] = this.expand_c0_pass.outputs[0] = this.hashmaps;
-    expand[1] = this.expand_c0_pass.outputs[1] = this.probes;
-    expand[2] = this.expand_c0_pass.outputs[2] = this.counters[0];
-    expand[3] = this.expand_c0_pass.outputs[3] = frame.ray_ranges;
-    expand[4] = frame.extra_c0_counts;
-    expand[5] = frame.baseline_c0_counter;
-    graph.add_pass(
-      "rtgi_src_expand_c0",
-      RenderPassFlags.Compute,
-      this.expand_c0_pass,
-      this.dispatch_expand_c0
-    );
+  }
 
-    graph.add_pass(
-      "rtgi_src_expand_c0_small",
-      RenderPassFlags.Compute,
-      this.expand_small_c0_pass,
-      this.dispatch_expand_c0
-    );
-
-    graph.add_pass("rtgi_src_world_halo",RenderPassFlags.Compute,this.world_halo_pass,this.dispatch_expand_c0);
+  add_native_parents(graph,frame) {
     for (let level = 0; level < 3; ++level) {
       const pass = this.init_parent_passes[level];
       pass.inputs[0] = this.stages[level];
@@ -481,8 +453,38 @@ export class RTGI {
       pass.inputs[4] = pass.outputs[2] = this.counters[level + 1];
       pass.inputs[5] = pass.outputs[3] = frame.ray_ranges;
       pass.inputs[6] = pass.outputs[4] = frame.extra_c0_counts;
+      pass.inputs[7] = frame.world_anchors;
+      pass.inputs[8] = frame.capacity;
       graph.add_pass(pass.name, RenderPassFlags.Compute, pass, pass.execute);
     }
+  }
+
+  add_world_anchor_dispatch(graph,frame,l) {
+    const pass=this.world_anchor_passes[l];const a=pass.inputs;
+    a[0]=this.probes;a[1]=this.counters[l];a[2]=pass.outputs[0]=frame.world_anchors;
+    a[3]=frame.tlas_bounds;a[4]=frame.tlas_info;a[5]=frame.blas_nodes;a[6]=frame.blas_directory;
+    a[7]=frame.compact_transforms;a[8]=frame.index_buffer;a[9]=this.radiance_cache.entity_index_lookup;a[10]=this.stages[l];a[11]=frame.capacity;
+    graph.add_pass(`rtgi_world_anchors_${l}`,RenderPassFlags.Compute,pass,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(this.counters[l]),THREAD_DISPATCH_OFFSET));
+    const dispatch=this.world_dispatch_passes[l];dispatch.inputs=[this.counters[l],this.stages[l],frame.world_dispatches[l],frame.capacity];dispatch.outputs[0]=frame.world_dispatches[l];
+    graph.add_pass(`rtgi_world_dispatch_${l}`,RenderPassFlags.Compute,dispatch,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(Math.ceil(this.world_batches[l].length/8),1,1));
+  }
+
+  add_world_parents(graph,frame,l) {
+    const budget=frame.world_parent_budgets[l];
+    graph.add_pass(`rtgi_world_clear_halo_budget_${l}`,RenderPassFlags.GraphLocal,{},(g,f,e)=>e.clearBuffer(g.get_physical_buffer(budget).buffer));
+    const add=(pass,tag)=>{
+      pass.inputs=[this.stages[l],this.hashmaps,this.probes,this.counters[l],this.counters[l+1],frame.ray_ranges,frame.world_anchors,this.cascades[l],budget];
+      pass.outputs=[this.hashmaps,this.probes,this.counters[l+1],frame.ray_ranges,budget];
+      graph.add_pass(`rtgi_world_parent_${l}_${tag}`,RenderPassFlags.Compute,pass,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(this.counters[l]),PROBE_DISPATCH_OFFSET));
+    };
+    add(this.world_parent_passes[l],"primary");
+    add(this.world_parent_halo_passes[l],"halo_count");
+    const plan=this.world_parent_budget_passes[l];plan.inputs=[this.stages[l],this.counters[l+1],budget];plan.outputs[0]=budget;
+    graph.add_pass(`rtgi_world_halo_budget_${l}`,RenderPassFlags.Compute,plan,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(1,1,1));
+    add(this.world_parent_publish_passes[l],"halo_publish");
+    const clear=this.clear_new_passes[l+1];clear.inputs=[this.stages[l+1],this.counters[l+1],this.cascades[l+1],frame.native_counters[l+1]];clear.outputs[0]=this.cascades[l+1];
+    graph.add_pass(`rtgi_world_clear_new_${l+1}`,RenderPassFlags.Compute,clear,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(this.counters[l+1]),PROBE_DISPATCH_OFFSET));
+    this.add_world_anchor_dispatch(graph,frame,l+1);
   }
 
   add_deposit_merge_and_shade(graph, frame) {
@@ -546,6 +548,7 @@ export class RTGI {
       inputs[5] = this.probes;
       inputs[6] = this.cascades[this.debug_level];
       inputs[7] = this.debug_pass.outputs[0] = frame.output;
+      inputs[8]=frame.capacity;
       graph.add_pass(
         cascade_debug_names[this.debug_level],
         RenderPassFlags.Compute,
@@ -560,6 +563,7 @@ export class RTGI {
     for(let l=0;l<4;l++) {
       for(let j=0;j<this.world_batches[l].length;j++) this.world_batches[l][j].add_passes(graph,this.radiance_cache,frame,this.probes,this.counters[l],frame.world_anchors,this.cascades[l],this.stages[l],frame.world_requests,frame.world_dispatches[l],j);
       if(l<3) {
+        this.add_world_parents(graph,frame,l);
         const req=this.world_request_passes[l];
         req.inputs=[this.stages[l],this.counters[l],this.probes,this.hashmaps,this.cascades[l],frame.world_requests];
         req.outputs[0]=frame.world_requests;
@@ -626,6 +630,11 @@ export class RTGI {
     );
     this.radiance_cache.add_seed_pass(graph, frame, screen ? frame.output : frame.history);
     if (screen) this.add_resolve_passes(graph, frame);
+    // Do not mutate the current receiver policy until every consumer has used it.
+    const pressure=this.capacity_upper_pressure;
+    pressure.inputs=[frame.capacity,this.counters[1],this.counters[2],this.counters[3]];
+    pressure.outputs[0]=frame.capacity;
+    graph.add_pass("rtgi_src_capacity_upper_pressure",RenderPassFlags.Compute,pressure,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(1,1,1));
   }
 
   /** Legacy screen-space control for comparison against world-space replay. */
@@ -749,6 +758,7 @@ export class RTGI {
   }
 
   reset() {
+    this.capacity_needs_reset=true;
     this.stats_request = null;
     if (this.final_gi_texture_indirect_diffuse != null) {
       this.radiance_cache.invalidate();

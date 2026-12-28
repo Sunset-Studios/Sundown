@@ -10,40 +10,10 @@
 @group(1) @binding(5) var<storage, read_write> ranges: SrcRayRanges;
 @group(1) @binding(6) var<storage, read_write> tickets: array<atomic<u32>>;
 
-fn src_insert_parent(level: u32, grid: vec3<i32>, lod: u32) -> u32 {
-    let kh = src_probe_key_hash(grid, lod);
-    let offset = src_hash_offset(level);
-    let mask = src_hash_size(level) - 1u;
-    let max_probes = src_max_probes(level);
-    let probe_base = src_probe_offset(level);
-    for (var probe = 0u; probe < SRC_HASH_PROBES; probe++) {
-        let slot = offset + ((kh.x + probe) & mask);
-        // Lookup stops at the first empty slot; never skip one on a
-        // spurious weak-CAS failure.
-        var observed = 0u;
-        for (var retry = 0u; retry < 4u; retry++) {
-            let res = atomicCompareExchangeWeak(&hashmaps[slot].tag, 0u, kh.y);
-            if res.exchanged {
-                let idx = atomicAdd(&dst_counter.probe_count, 1u);
-                if idx < max_probes {
-                    probes[probe_base + idx] = SrcProbe(grid, lod);
-                    ranges.slot[probe_base + idx] = slot;
-                    atomicStore(&hashmaps[slot].probe_index, idx + 1u);
-                    atomicMax(&dst_counter.thread_dispatch_x, (idx >> 6u) + 1u);
-                    atomicMax(&dst_counter.probe_dispatch_x, idx + 1u);
-                }
-                return slot;
-            }
-            observed = res.old_value;
-            if observed != 0u {
-                break;
-            }
-        }
-        if observed == kh.y { return slot; }
-        if observed == 0u { break; }
-    }
-    return INVALID_IDX;
-}
+@group(1) @binding(7) var<storage, read> world_anchors: array<vec4<f32>>;
+@group(1) @binding(8) var<uniform> capacity: SrcCapacityControl;
+
+#include "gi/src_insert_parent.wgsl"
 
 // Anchor the sampling lattice to the unjittered projected world cell. Planar
 // descendants share physical phases across LOD 0..2 and LOD 3..5. Other leaves
@@ -80,20 +50,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let count_rays = atomicLoad(&ranges.cursor[slot]);
     let min_rays = 4u << (2u * level);
     let plane = (p.lod >> 4u) & 3u;
-    if plane != 0u || p.lod <= SRC_MAX_LOD || count_rays >= min_rays {
+    // A world-owned child will allocate its parents only after it observes
+    // actual transmission. Native rays still need their containing chain
+    // before screen-space deposition; preserve coarse-shell overlap rays.
+    var native = count_rays > 0u;
+    if level == 0u && plane != 0u && world_anchors[index].w > 0.0 {
+        native = atomicLoad(&tickets[SRC_HASH_SIZE_0 + slot]) > 0u;
+    }
+    if ((native || capacity.mode>=2u) && (p.lod <= SRC_MAX_LOD || count_rays >= min_rays || (plane != 0u && capacity.mode<2u))) {
         let parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
         if parent != INVALID_IDX { atomicAdd(&ranges.cursor[parent], count_rays); }
-        if plane != 0u {
-            let x=plane%3u;
-            let y=(plane+1u)%3u;
-            let side=(p.grid & vec3<i32>(1))*2-vec3<i32>(1);
-            for(var k=1u;k<4u;k++) {
-                var offset=vec3<i32>(0);
-                offset[x]=side[x]*i32(k&1u);
-                offset[y]=side[y]*i32(k>>1u);
-                let unused=src_insert_parent(level+1u,(p.grid >> vec3<u32>(1u))+offset,p.lod);
-            }
-        }
     }
     if level == 0u {
         atomicStore(&ranges.cursor[slot], src_lattice_origin(p));

@@ -23,6 +23,7 @@
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    src_world_mode=baseline_counter._pad0;
     let size = textureDimensions(ray_radiance);
     if any(gid.xy >= size) { return; }
     let pixel = vec2<i32>(gid.xy);
@@ -67,7 +68,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let leaf = src_deposit_lod(grid, direction_bin, q_rgb, terminal, key, guided, false);
     var path = leaf | (direction_bin << 16u) | (terminal << 27u);
-    let collect_other = src_plane_axis(address_normal) == 3u && (lod.blend > 0.0 || src_allow_broad_shells(baseline_counter.probe_count));
+    let collect_other = lod.blend > 0.0 || ((src_world_mode!=0u || src_plane_axis(address_normal) == 3u) && src_allow_broad_shells(baseline_counter.probe_count));
     if collect_other && lod.base < SRC_MAX_LOD {
         let next_terminal = src_rank_terminal(ray.w, lod.base + 1u);
         let next = src_deposit_lod(grid >> vec3<u32>(1u), direction_bin, q_rgb, next_terminal, key + 1u, guided, false);

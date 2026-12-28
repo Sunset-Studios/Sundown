@@ -28,6 +28,7 @@ fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec3<u32> {
         return vec3<u32>(vec2<u32>(hash(pixel_index)), u32(stratified));
     }
     let slot = packed_slot & ~(SRC_ANGULAR_TICKET_FLAG | SRC_STRATIFIED_TICKET_FLAG);
+    if world_hashmaps[slot].probe_index==0u {return vec3<u32>(vec2<u32>(hash(pixel_index)),u32(stratified));}
     let legacy = atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
     let use_ticket = (packed_slot & SRC_ANGULAR_TICKET_FLAG) != 0u;
     if use_ticket && baseline_counter.probe_count <= SRC_MAX_PROBES_0 {
@@ -43,11 +44,13 @@ var<workgroup> counts: array<atomic<u32>, SORT_BINS>;
 var<workgroup> offsets: array<u32, SORT_BINS>;
 
 fn prepare_ray(local_index: u32) -> u32 {
+    src_world_mode=params.world_mode;
     if local_index >= batch.size {
         return INACTIVE_BIN;
     }
     var cell_level = 0u;
     var world_deferred=false;
+    var world_overlap=false;
     var source_index = batch.start + local_index;
     var emitter_sequence: u32;
     var position: vec3<f32>;
@@ -100,6 +103,8 @@ fn prepare_ray(local_index: u32) -> u32 {
             motion_texture
         );
         position = src_probe_position(pixel, params.resolution, position, receiver);
+        let address_normal=src_address_normal(normal_data.xyz,receiver.normal,receiver.planar);
+        world_overlap=params.world_mode!=0u && src_select_lod(position,address_normal,params.resolution.y,true).blend>0.0;
     }
 
     let normal = receiver.normal;
@@ -107,7 +112,7 @@ fn prepare_ray(local_index: u32) -> u32 {
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
         let packed_slot=ray_indices[source_index];
-        if packed_slot != INVALID_IDX && packed_slot != SRC_STRATIFIED_NO_SLOT {
+        if !world_overlap && packed_slot != INVALID_IDX && packed_slot != SRC_STRATIFIED_NO_SLOT {
             let slot=packed_slot & ~(SRC_ANGULAR_TICKET_FLAG|SRC_STRATIFIED_TICKET_FLAG);
             let dense=world_hashmaps[slot].probe_index;
             if dense>0u && dense<=SRC_MAX_PROBES_0 {world_deferred=world_anchors[dense-1u].w>0.0;}

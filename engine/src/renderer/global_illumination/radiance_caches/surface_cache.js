@@ -245,7 +245,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
 /** Persistent world-space hash cells, with cold-first scheduling and an RC bootstrap. */
 export class SurfaceRadianceCache {
   constructor() {
-    this.params_data = new Uint32Array(8);
+    this.params_data = new Uint32Array(12);
     this.params_floats = new Float32Array(this.params_data.buffer);
     this.params_data[3] = CELL_COUNT;
     this.params_floats[4] = 0.09375; // Finest world-space cell edge length.

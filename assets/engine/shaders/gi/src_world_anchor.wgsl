@@ -16,12 +16,14 @@
 @group(1) @binding(8) var<storage, read> index_buffer: array<u32>;
 @group(1) @binding(9) var<storage, read> entity_index_lookup: array<u32>;
 @group(1) @binding(10) var<uniform> stage: SrcStageParams;
+@group(1) @binding(11) var<uniform> capacity: SrcCapacityControl;
 @compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE)
 fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     if id.x >= min(counter.probe_count, src_max_probes(stage.level)) { return; }
     let index = src_probe_offset(stage.level)+id.x;
     anchors[index] = vec4<f32>(0.0);
     let probe = probes[index];
+    if capacity.mode>=2u || (capacity.mode==1u && src_parent_lod(probe.lod)!=1u) {return;}
     let normal = src_world_normal(probe.lod);
     if dot(normal,normal) < 0.5 { return; }
     bvh_stack_lane = lane;

@@ -20,6 +20,8 @@ struct SurfaceCacheParams {
     max_ray_length: f32,
     lifetime: u32,
     history_limit: f32,
+    world_mode:u32,
+    _pad0:u32, _pad1:u32, _pad2:u32,
 };
 
 struct RTGIBatch {
@@ -115,8 +117,11 @@ fn surface_cache_lod(radius: f32) -> f32 {
     return f32(level) + select(smoothstep(0.75 * boundary, boundary, radius), 0.0, level == SURFACE_CACHE_MAX_LOD);
 }
 
-fn surface_cache_receiver_lod(position: vec3<f32>) -> f32 {
-    return 1.0;
+fn surface_cache_receiver_lod(position: vec3<f32>,mode:u32) -> f32 {
+    if mode==0u {return 1.0;}
+    let delta=abs(position-view_buffer[u32(frame_info.view_index)].view_position.xyz);
+    let lod=surface_cache_lod(max(delta.x,max(delta.y,delta.z)));
+    return min(f32(SURFACE_CACHE_MAX_LOD),select(lod,max(1.0,lod),mode==1u)+f32(max(mode,2u)-2u));
 }
 
 fn surface_cache_width(base: f32, level: u32) -> f32 {

@@ -83,7 +83,7 @@ fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: 
 }
 
 fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
-    let lod = surface_cache_receiver_lod(position);
+    let lod = surface_cache_receiver_lod(position,params.world_mode);
     surface_cache_allocate_level(position, packed_normal, lease, u32(lod));
     if fract(lod) > 0.0 {
         surface_cache_allocate_level(position, packed_normal, lease, u32(lod) + 1u);
@@ -113,6 +113,7 @@ fn surface_cache_observe_receiver(index: u32) {
 
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    src_world_mode=params.world_mode;
     if gid.x>=batch.size {return;}
     var local_index=gid.x;
     if batch.cache_mode>=2u {local_index=ray_work[2u*batch.size+gid.x].b.z;}

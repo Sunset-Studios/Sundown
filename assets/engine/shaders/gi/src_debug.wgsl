@@ -11,6 +11,7 @@
 @group(1) @binding(6) var<storage, read> slots: array<vec4<u32>>;
 @group(1) @binding(7) var result: texture_storage_2d<rgba16float, write>;
 
+@group(1) @binding(8) var<uniform> capacity: SrcCapacityControl;
 #include "gi/src_lookup.wgsl"
 
 // Fraction of the merge stencil allocated, independent of directional occupancy.
@@ -67,6 +68,7 @@ fn src_debug_probe(p: SrcProbe) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    src_world_mode=capacity.mode;
     let size = textureDimensions(result);
     if any(gid.xy >= size) { return; }
     let pixel = vec2<i32>(gid.xy);

@@ -45,6 +45,7 @@ fn surface_cache_seed_sample(cell: SurfaceCacheCell, pixel: vec2<i32>) -> vec4<f
 // count distinguishes an unseeded cell from a previously initialized one.
 @compute @workgroup_size(128)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    src_world_mode=params.world_mode;
     let index = gid.x;
     if SRC_LIGHTING_VIEW != 0u || SRC_UNIT_RADIANCE || index >= params.cell_count { return; }
     let cell = cells[index];

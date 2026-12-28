@@ -13,10 +13,13 @@
 @group(1) @binding(7) var<storage, read_write> ray_indices: array<u32>;
 @group(1) @binding(8) var<storage, read_write> extra_counts: array<atomic<u32>>;
 
+@group(1) @binding(9) var<uniform> capacity: SrcCapacityControl;
 #include "gi/src_insert_c0.wgsl"
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if capacity.enabled==0u {return;}
+    src_world_mode=capacity.mode;
     let size = textureDimensions(depth_texture);
     let pixel = vec2<i32>(gid.xy);
     if any(vec2<u32>(pixel) >= size) {
@@ -36,6 +39,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     let receiver = src_receiver(pixel, size, safe_normalize(normal_data.xyz), depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(normal_data.xyz, receiver.normal, receiver.planar);
+    if ((gid.x&3u)==0u && (gid.y&3u)==0u) {
+        atomicAdd(&counter_0._pad2,1u);
+        if src_plane_axis(address_normal)<3u {atomicAdd(&counter_0._pad1,1u);}
+    }
     let position = src_probe_position(pixel, size, raster_position, receiver);
     let lod = src_select_lod(position, address_normal, size.y, true);
     let key = src_leaf_key(lod.base, address_normal, position);

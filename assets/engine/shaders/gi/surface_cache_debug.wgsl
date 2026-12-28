@@ -15,6 +15,7 @@
 
 @compute @workgroup_size(8, 8, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    src_world_mode=params.world_mode;
     if any(gid.xy >= params.resolution) {
         return;
     }
