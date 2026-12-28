@@ -7,6 +7,8 @@ const SURFACE_CACHE_FRAME_MASK: u32 = 0x7fffffffu;
 const SURFACE_CACHE_UPDATE_SLICES: u32 = 4u;
 const RTGI_INACTIVE: u32 = INVALID_IDX - 1u;
 const RTGI_BACKFACE: u32 = INVALID_IDX - 2u;
+const RTGI_WORLD_DEFERRED: u32 = INVALID_IDX - 3u;
+const RTGI_WORLD_INTERVAL_SKIP: u32 = INVALID_IDX - 4u;
 const RTGI_HIT_FLAG: u32 = 0x80000000u;
 const RTGI_RAY_BIAS: f32 = 0.001;
 
@@ -114,8 +116,7 @@ fn surface_cache_lod(radius: f32) -> f32 {
 }
 
 fn surface_cache_receiver_lod(position: vec3<f32>) -> f32 {
-    let delta = abs(position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
-    return surface_cache_lod(max(delta.x, max(delta.y, delta.z)));
+    return 1.0;
 }
 
 fn surface_cache_width(base: f32, level: u32) -> f32 {

@@ -79,9 +79,21 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = ranges.slot[index];
     let count_rays = atomicLoad(&ranges.cursor[slot]);
     let min_rays = 4u << (2u * level);
-    if p.lod <= SRC_MAX_LOD || count_rays >= min_rays {
+    let plane = (p.lod >> 4u) & 3u;
+    if plane != 0u || p.lod <= SRC_MAX_LOD || count_rays >= min_rays {
         let parent = src_insert_parent(level + 1u, p.grid >> vec3<u32>(1u), p.lod);
         if parent != INVALID_IDX { atomicAdd(&ranges.cursor[parent], count_rays); }
+        if plane != 0u {
+            let x=plane%3u;
+            let y=(plane+1u)%3u;
+            let side=(p.grid & vec3<i32>(1))*2-vec3<i32>(1);
+            for(var k=1u;k<4u;k++) {
+                var offset=vec3<i32>(0);
+                offset[x]=side[x]*i32(k&1u);
+                offset[y]=side[y]*i32(k>>1u);
+                let unused=src_insert_parent(level+1u,(p.grid >> vec3<u32>(1u))+offset,p.lod);
+            }
+        }
     }
     if level == 0u {
         atomicStore(&ranges.cursor[slot], src_lattice_origin(p));

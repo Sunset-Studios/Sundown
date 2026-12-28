@@ -14,8 +14,16 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let light = emitters.lights[index];
+    let membership=arrayLength(&reservoirs)-(RTGI_EMITTER_RECORDS+RTGI_EMITTER_GRIDS+RTGI_EMITTER_MEMBERSHIP_RECORDS)*RTGI_EMITTER_RECORD_WORDS;
+    let h=rtgi_emitter_triangle_hash(light.triangle);
+    let b0=h&RTGI_EMITTER_MEMBERSHIP_MASK;
+    let b1=hash(h^0x9e3779b9u)&RTGI_EMITTER_MEMBERSHIP_MASK;
+    atomicOr(&reservoirs[membership+(b0>>5u)],1u<<(b0&31u));
+    atomicOr(&reservoirs[membership+(b1>>5u)],1u<<(b1&31u));
     let width = rtgi_emitter_width(light.normal_area.w);
     let cell = vec3<i32>(floor(light.position_radius.xyz / width));
+    let row_base=arrayLength(&reservoirs)-(RTGI_EMITTER_RECORDS+RTGI_EMITTER_GRIDS+RTGI_EMITTER_ROW_RECORDS+RTGI_EMITTER_MEMBERSHIP_RECORDS)*RTGI_EMITTER_RECORD_WORDS;
+    atomicOr(&reservoirs[row_base+rtgi_emitter_row_index(cell,width)],1u << (bitcast<u32>(cell.x) & 31u));
     let grid = u32(width == RTGI_LARGE_EMITTER_CELL_SIZE);
     let bounds = arrayLength(&reservoirs) - (RTGI_EMITTER_RECORDS + RTGI_EMITTER_GRIDS - grid) * RTGI_EMITTER_RECORD_WORDS;
     let ordered = bitcast<vec3<u32>>(cell) ^ vec3<u32>(RTGI_CELL_SIGN);

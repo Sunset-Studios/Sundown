@@ -107,12 +107,19 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
 
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let local_index = gid.x;
+    if gid.x>=batch.size {return;}
+    var local_index=gid.x;
+    if batch.cache_mode>=2u {local_index=ray_work[2u*batch.size+gid.x].b.z;}
     if local_index >= batch.size {
         return;
     }
 
     let traced = ray_work[local_index];
+    if batch.cache_mode >= 2u && traced.a.x == RTGI_WORLD_INTERVAL_SKIP {
+        ray_work[batch.size+local_index].a=vec4<u32>(0u,0u,0u,traced.b.w);
+        ray_work[local_index]=RTGIRayWork(vec4<u32>(0u),vec4<u32>(0u,0u,0u,params.frame));
+        return;
+    }
     if batch.reflection_mode != 0u {
         if traced.a.x == RTGI_INACTIVE || traced.a.x == RTGI_BACKFACE {
             return;
@@ -142,7 +149,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     var local_proxy = vec3<f32>(0.0);
     if traced.a.x != RTGI_INACTIVE {
         let guide = ray_work[batch.size + local_index];
-        let has_local = batch.cache_mode == 0u && ((guide.b.z & 0x80000000u) != 0u);
+        let has_local = batch.cache_mode != 1u && ((guide.b.z & 0x80000000u) != 0u);
         if has_local {
             let cv = ray_work[2u * batch.size + local_index];
             local_guide = bitcast<vec3<f32>>(cv.a.xyz);
@@ -181,13 +188,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         shaded.b = vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(radiance)), 0u);
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
-    } else if traced.a.x != RTGI_INACTIVE {
+    } else if traced.a.x != RTGI_INACTIVE && traced.a.x != RTGI_WORLD_DEFERRED {
         shaded = rtgi_shade_hit(traced, primary_weight, false, light_weight);
     }
 
     if traced.a.x != RTGI_INACTIVE {
         var lease = params.frame;
-        if batch.cache_mode != 0u {
+        if batch.cache_mode == 1u {
             shaded.b = vec4<u32>(bitcast<vec3<u32>>(bitcast<vec3<f32>>(shaded.b.xyz) + guided), shaded.b.w);
             let offset = surface_cache_queue_offset(local_index, update_queue[0], update_queue[1], params.cell_count);
             lease = cells[update_queue[offset]].lease & SURFACE_CACHE_FRAME_MASK;
@@ -201,10 +208,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
-            textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), src_distance_rank(hit_distance)));
+            textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x==RTGI_WORLD_DEFERRED)));
             textureStore(guided_output, pixel, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
         }
     }
     if batch.cache_mode == 0u { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(local_guide),0u); }
+    if batch.cache_mode >= 2u { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(guided),bitcast<u32>(hit_distance)); }
     ray_work[local_index] = shaded;
 }

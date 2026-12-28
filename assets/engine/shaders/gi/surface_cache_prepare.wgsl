@@ -15,6 +15,8 @@
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
 @group(1) @binding(10) var<storage, read_write> tickets: array<atomic<u32>>;
 @group(1) @binding(11) var<uniform> baseline_counter: SrcCounter;
+@group(1) @binding(12) var<storage,read> world_hashmaps: array<SrcHashEntry>;
+@group(1) @binding(13) var<storage,read> world_anchors: array<vec4<f32>>;
 
 // Generic and very distant probes collect contiguous directions from a world-key seed.
 // Near/mid planar probes and both light samplers retain their projected lattice.
@@ -45,6 +47,7 @@ fn prepare_ray(local_index: u32) -> u32 {
         return INACTIVE_BIN;
     }
     var cell_level = 0u;
+    var world_deferred=false;
     var source_index = batch.start + local_index;
     var emitter_sequence: u32;
     var position: vec3<f32>;
@@ -103,6 +106,12 @@ fn prepare_ray(local_index: u32) -> u32 {
     var light_sample: f32;
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
+        let packed_slot=ray_indices[source_index];
+        if packed_slot != INVALID_IDX && packed_slot != SRC_STRATIFIED_NO_SLOT {
+            let slot=packed_slot & ~(SRC_ANGULAR_TICKET_FLAG|SRC_STRATIFIED_TICKET_FLAG);
+            let dense=world_hashmaps[slot].probe_index;
+            if dense>0u && dense<=SRC_MAX_PROBES_0 {world_deferred=world_anchors[dense-1u].w>0.0;}
+        }
         let indices = src_ray_sequence(source_index, pixel);
         let primary_index = indices.x;
         ray_indices[source_index] = primary_index;
@@ -130,7 +139,7 @@ fn prepare_ray(local_index: u32) -> u32 {
     ray_work[source].light_scale = 0u;
     ray_work[source].sequence = emitter_sequence;
     ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(direction), bitcast<u32>(light_sample));
-    ray_work[local_index].direction_or_level = cell_level;
+    ray_work[local_index].direction_or_level = select(cell_level,RTGI_WORLD_DEFERRED,world_deferred);
     let cell = min(vec2<u32>(encode_octahedral_normalized(direction) * 8.0), vec2<u32>(7u));
     return src_morton_expand(cell.x) | (src_morton_expand(cell.y) << 1u);
 }

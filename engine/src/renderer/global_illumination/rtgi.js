@@ -4,6 +4,7 @@ import { DebugDrawType, RenderPassFlags } from "../renderer_types.js";
 import {
   RTGI_PIXEL_BATCH_SIZE,
   SurfaceCacheTraceBatch,
+  WorldProbeTraceBatch,
   SurfaceRadianceCache,
 } from "./radiance_caches/surface_cache.js";
 
@@ -42,6 +43,13 @@ export class RTGI {
   constructor() {
     this.radiance_cache = new SurfaceRadianceCache();
     this.batches = [];
+    this.world_batches = PROBE_LIMITS.map((n,l)=>Array.from({length:Math.ceil(n*(16*4**l)/RTGI_PIXEL_BATCH_SIZE)},(_,i)=>new WorldProbeTraceBatch(`rtgi_world_${l}_${i}`, i*RTGI_PIXEL_BATCH_SIZE,RTGI_PIXEL_BATCH_SIZE,l)));
+    this.world_dispatch_configs=this.world_batches.map((batches,l)=>({name:`rtgi_world_dispatch_${l}`,size:batches.length*9,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT}));
+    this.world_dispatch_passes=this.world_batches.map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_dispatch.wgsl"}}},inputs:Array(3),outputs:Array(1)}));
+    this.world_request_config={name:"rtgi_world_requests",size:65536,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST};
+    this.world_request_passes=Array.from({length:3},()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_request.wgsl"}}},inputs:Array(6),outputs:Array(1)}));
+    this.world_anchor_config = {name:"rtgi_world_anchors",size:PROBE_WORDS,usage:GPUBufferUsage.STORAGE};
+    this.world_anchor_passes = PROBE_LIMITS.map(()=>({shader_setup:{pipeline_shaders:{compute:{path:"gi/src_world_anchor.wgsl"}}},inputs:Array(11),outputs:Array(1)}));
     this.frame = {};
     this.output_config = {
       name: "rtgi_indirect_diffuse",
@@ -106,7 +114,7 @@ export class RTGI {
       name: `rtgi_src_counter_${level}`,
       size: COUNTER_WORDS,
       usage:
-        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM |
         GPUBufferUsage.INDIRECT |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
@@ -156,6 +164,10 @@ export class RTGI {
       },
       inputs: this.expand_c0_pass.inputs,
       outputs: this.expand_c0_pass.outputs,
+    };
+    this.world_halo_pass = {
+      shader_setup:{pipeline_shaders:{compute:{path:"gi/src_expand_c0.wgsl",entry_point:"cs_world_halo"}}},
+      inputs:this.expand_c0_pass.inputs, outputs:this.expand_c0_pass.outputs,
     };
     this.copy_baseline_c0_counter = (graph, _frame_data, encoder) => {
       encoder.copyBufferToBuffer(
@@ -358,6 +370,23 @@ export class RTGI {
     this.bind_interval_history(graph, pixel_count);
     this.add_probe_init(graph, frame);
     this.radiance_cache.begin_frame(graph, width, height, pixel_count, emissive_lights);
+    frame.world_hashmaps = this.hashmaps;
+    frame.world_anchors = graph.create_buffer(this.world_anchor_config);
+    frame.world_dispatches=this.world_dispatch_configs.map(config=>graph.create_buffer(config));
+    for(let l=0;l<4;l++) {
+      const pass = this.world_anchor_passes[l];
+      const a = pass.inputs;
+      a[0]=this.probes; a[1]=this.counters[l]; a[2]=pass.outputs[0]=frame.world_anchors;
+      a[3]=frame.tlas_bounds; a[4]=frame.tlas_info; a[5]=frame.blas_nodes; a[6]=frame.blas_directory;
+      a[7]=frame.compact_transforms; a[8]=frame.index_buffer; a[9]=this.radiance_cache.entity_index_lookup; a[10]=this.stages[l];
+      graph.add_pass(`rtgi_world_anchors_${l}`,RenderPassFlags.Compute,pass,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(this.counters[l]),THREAD_DISPATCH_OFFSET));
+      const dispatch=this.world_dispatch_passes[l];
+      dispatch.inputs=[this.counters[l],this.stages[l],frame.world_dispatches[l]];
+      dispatch.outputs[0]=frame.world_dispatches[l];
+      graph.add_pass(`rtgi_world_dispatch_${l}`,RenderPassFlags.Compute,dispatch,(g,f)=>g.get_physical_pass(f.current_pass).dispatch(Math.ceil(this.world_batches[l].length/8),1,1));
+
+    }
+
     const batch_count = Math.ceil(pixel_count / RTGI_PIXEL_BATCH_SIZE);
     for (let index = 0; index < batch_count; ++index) {
       const start = index * RTGI_PIXEL_BATCH_SIZE;
@@ -442,6 +471,7 @@ export class RTGI {
       this.dispatch_expand_c0
     );
 
+    graph.add_pass("rtgi_src_world_halo",RenderPassFlags.Compute,this.world_halo_pass,this.dispatch_expand_c0);
     for (let level = 0; level < 3; ++level) {
       const pass = this.init_parent_passes[level];
       pass.inputs[0] = this.stages[level];
@@ -525,6 +555,18 @@ export class RTGI {
       return;
     }
 
+    frame.world_requests=graph.create_buffer(this.world_request_config);
+    graph.add_pass("rtgi_world_clear_requests",RenderPassFlags.GraphLocal,{},(g,f,e)=>e.clearBuffer(g.get_physical_buffer(frame.world_requests).buffer));
+    for(let l=0;l<4;l++) {
+      for(let j=0;j<this.world_batches[l].length;j++) this.world_batches[l][j].add_passes(graph,this.radiance_cache,frame,this.probes,this.counters[l],frame.world_anchors,this.cascades[l],this.stages[l],frame.world_requests,frame.world_dispatches[l],j);
+      if(l<3) {
+        const req=this.world_request_passes[l];
+        req.inputs=[this.stages[l],this.counters[l],this.probes,this.hashmaps,this.cascades[l],frame.world_requests];
+        req.outputs[0]=frame.world_requests;
+        graph.add_pass(`rtgi_world_requests_${l}`,RenderPassFlags.Compute,req,(g,f)=>g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(this.counters[l]),PROBE_DISPATCH_OFFSET));
+      }
+    }
+    graph.add_pass("rtgi_world_publish_cache",RenderPassFlags.Compute,this.radiance_cache.publish_pass,this.radiance_cache.publish);
     for (let i = 0; i < this.merge_passes.length; ++i) {
       const pass = this.merge_passes[i];
       const level = pass.level;

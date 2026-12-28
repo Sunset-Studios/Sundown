@@ -4,6 +4,7 @@
 #include "gi/surface_cache_common.wgsl"
 #include "acceleration/bvh_ray_traversal.wgsl"
 #include "gi/rtgi_ray.wgsl"
+#include "gi/src_common.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
@@ -72,7 +73,8 @@ fn cs(
         return;
     }
     bvh_stack_lane = lane;
-    let local_index = ray_work[batch.size + gid.x].trace_index;
+    var local_index = ray_work[batch.size+gid.x].trace_index;
+    if batch.cache_mode>=2u { local_index=ray_work[2u*batch.size+gid.x].trace_index; }
     if local_index == INVALID_IDX {
         return;
     }
@@ -82,9 +84,38 @@ fn cs(
     let source = ray_work[batch.size + local_index];
     let origin = bitcast<vec3<f32>>(source.a.xyz);
     let emitter_sequence = source.sequence;
-    var ray = rtgi_ray(origin, direction, params.max_ray_length);
+    if batch.cache_mode == 0u && ray_work[local_index].direction_or_level == RTGI_WORLD_DEFERRED {
+        store_hit(local_index,vec4<u32>(RTGI_WORLD_DEFERRED,0u,0u,0u),vec4<u32>(bitcast<vec3<u32>>(direction),bitcast<u32>(MAX_HIT_DISTANCE)));
+        return;
+    }
+    var ray_limit=params.max_ray_length;
+    if batch.cache_mode>2u {
+        let packed=ray_work[local_index].direction_or_level;
+        let level=packed&3u;
+        if level<3u {
+            let far=min(src_interval_limit(packed>>4u)*exp2(f32(2u*level)),params.max_ray_length);
+            // The interval never uses hits beyond far. Include the exact
+            // boundary despite closest-hit's strict maximum comparison.
+            ray_limit=min(params.max_ray_length,far+max(far*1e-6,1e-6));
+        }
+    }
+    var ray = rtgi_ray(origin, direction, ray_limit);
     let hit = trace_ray_closest(&ray);
     let distance_bits = bitcast<u32>(select(hit.t_hit, MAX_HIT_DISTANCE, hit.has_hit == 0u));
+    if batch.cache_mode >= 2u {
+        let packed=ray_work[local_index].direction_or_level;
+        let level=packed&3u;
+        let t0=src_interval_limit(packed>>4u);
+        let near=t0*exp2(f32(2u*(max(level,1u)-1u)));
+        let far=min(t0*exp2(f32(2u*level)),params.max_ray_length);
+        let distance=bitcast<f32>(distance_bits);
+        // No terminal shading or guide MIS is needed for an interval
+        // this ray never reached, or fully traversed.
+        if level>0u && (distance<=near || (level<3u && far<params.max_ray_length && distance>far)) {
+            store_hit(local_index,vec4<u32>(RTGI_WORLD_INTERVAL_SKIP,0u,0u,0u),vec4<u32>(0u,0u,0u,distance_bits));
+            return;
+        }
+    }
     if hit.has_hit == 0u {
         store_hit(
             local_index,
@@ -95,7 +126,7 @@ fn cs(
     }
 
     let backface = hit.tri_indices.w == 0u;
-    if backface && (batch.cache_mode == 0u || hit.t_hit > surface_cache_width(params.cell_size, ray_work[local_index].direction_or_level)) {
+    if backface && (batch.cache_mode != 1u || hit.t_hit > surface_cache_width(params.cell_size, ray_work[local_index].direction_or_level)) {
         store_hit(local_index, vec4<u32>(RTGI_BACKFACE, 0u, 0u, 0u), vec4<u32>(0u, 0u, 0u, distance_bits));
         return;
     }

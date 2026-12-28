@@ -113,7 +113,9 @@ fn surface_cache_observe_receiver(index: u32) {
 
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let local_index = gid.x;
+    if gid.x>=batch.size {return;}
+    var local_index=gid.x;
+    if batch.cache_mode>=2u {local_index=ray_work[2u*batch.size+gid.x].b.z;}
     if local_index >= batch.size {
         return;
     }
@@ -128,7 +130,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let has_hit = (work.b.w & RTGI_HIT_FLAG) != 0u;
-    if batch.cache_mode != 0u {
+    if batch.cache_mode == 1u {
         // Only this lane writes this source's history. The allocator can only
         // replace expired cells, and the trace pass only queued live sources.
         let offset = surface_cache_queue_offset(local_index, update_queue[0], update_queue[1], params.cell_count);

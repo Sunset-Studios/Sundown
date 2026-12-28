@@ -34,6 +34,7 @@ const SRC_T0_RATIO: f32 = 1.6;
 const SRC_MAX_LOD: u32 = 15u;
 // Negative values select normal camera shells; use 0..15 for single-shell captures.
 const SRC_FORCE_LOD = -1;
+const SRC_WORLD_PLANAR_LOD = 1u;
 const SRC_UNIT_RADIANCE = false;
 // Benchmark only: 1 = primary only, 2 = guided MIS term, 3 = single bounce
 // with MIS, 4 = single bounce without emission, 5 = unfiltered primary reference.
@@ -235,6 +236,7 @@ fn src_select_lod(position: vec3<f32>, normal: vec3<f32>, height: u32, collectin
     let ratio = max(delta.x, max(delta.y, delta.z)) / shell_end;
     let cell_ratio = SRC_BASE_SPACING / shell_end;
     let axis = src_plane_axis(normal);
+    if axis < 3u { return SrcLod(SRC_WORLD_PLANAR_LOD,0.0); }
     if axis < 3u && abs(view.projection_matrix[3].w) < 0.5 {
         let footprint = src_pixel_footprint(relative, normal);
         let adjusted = src_plane_radius(ratio, footprint);

@@ -31,7 +31,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ray = textureLoad(ray_radiance, pixel, 0);
     if ray.w < 0.0 {
         indices_and_samples[index] = 0u;
-        indices_and_samples[index + size.x * size.y] = 0u;
+        if ray.w != -2.0 { indices_and_samples[index + size.x * size.y] = 0u; }
         return;
     }
 
@@ -67,7 +67,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let grid = vec3<i32>(floor(src_probe_coords(position, 0u, key)));
     let leaf = src_deposit_lod(grid, direction_bin, q_rgb, terminal, key, guided, false);
     var path = leaf | (direction_bin << 16u) | (terminal << 27u);
-    let collect_other = lod.blend > 0.0 || src_allow_broad_shells(baseline_counter.probe_count);
+    let collect_other = src_plane_axis(address_normal) == 3u && (lod.blend > 0.0 || src_allow_broad_shells(baseline_counter.probe_count));
     if collect_other && lod.base < SRC_MAX_LOD {
         let next_terminal = src_rank_terminal(ray.w, lod.base + 1u);
         let next = src_deposit_lod(grid >> vec3<u32>(1u), direction_bin, q_rgb, next_terminal, key + 1u, guided, false);
