@@ -786,7 +786,7 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
     const INVALID_IDX = 0xffffffffu;
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
-    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#include.*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
     @group(0) @binding(0) var<storage, read_write> result: array<vec2<u32>>;
     @compute @workgroup_size(1) fn check(){
       let pixel = vec2<i32>(7, 4);
@@ -838,7 +838,7 @@ test("RTGI distant direction mode agrees in prepare and deposit even on overflow
     const INVALID_IDX = 0xffffffffu;
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
-    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN"))}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#include.*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
     @group(0) @binding(0) var<storage,read_write> result: array<vec4<u32>>;
     @compute @workgroup_size(1) fn check() {
       result[0]=vec4<u32>(src_ray_sequence(0u, vec2<i32>(0)),u32(src_use_stratified(8u,baseline_counter.probe_count)));

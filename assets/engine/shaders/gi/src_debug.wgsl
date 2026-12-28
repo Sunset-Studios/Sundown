@@ -12,6 +12,8 @@
 @group(1) @binding(7) var result: texture_storage_2d<rgba16float, write>;
 
 @group(1) @binding(8) var<uniform> capacity: SrcCapacityControl;
+@group(1) @binding(9) var emitter_influence: texture_2d<u32>;
+#include "gi/src_emitter_refinement.wgsl"
 #include "gi/src_lookup.wgsl"
 
 // Fraction of the merge stencil allocated, independent of directional occupancy.
@@ -68,7 +70,8 @@ fn src_debug_probe(p: SrcProbe) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    src_world_mode=capacity.mode;
+    src_world_mode = capacity.mode;
+    src_refinement_disabled = capacity._pad1 != 0u;
     let size = textureDimensions(result);
     if any(gid.xy >= size) { return; }
     let pixel = vec2<i32>(gid.xy);
@@ -82,7 +85,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let receiver = src_receiver(pixel, size, safe_normalize(data.xyz), depth, raster_position, depth_texture, motion_texture);
     let address_normal = src_address_normal(data.xyz, receiver.normal, receiver.planar);
     let position = src_probe_position(pixel, size, raster_position, receiver);
-    let shell = src_select_lod(position, address_normal, size.y, false);
+    let shell = src_refined_lod(src_select_lod(position, address_normal, size.y, false),position,address_normal);
     if stage.debug_next != 0u && shell.blend == 0.0 {
         textureStore(result, pixel, vec4<f32>(0.0));
         return;
