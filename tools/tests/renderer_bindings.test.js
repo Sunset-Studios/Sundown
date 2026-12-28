@@ -2903,3 +2903,108 @@ test("Emissive scan proves absence only for nonpositive scalars", () => {
     assert.deepEqual([...header], [0, 0, 0, expected], String(emissions));
   }
 });
+
+test("monotone HZB depth maximum preserves the existing occlusion threshold", () => {
+  const f = Math.fround;
+  function linearize(raw, near, far, ortho) {
+    const depth = f(f(raw * 0.5) + 0.5);
+    const span = f(far - near);
+    return ortho ? f(near + f(depth * span)) : f(f(near * far) / f(far - f(depth * span)));
+  }
+  let seed = 31;
+  const rand = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) | 0) >>> 0) / 4294967296;
+  for (const near of [0.01, 0.1, 1, 10]) {
+    for (const far of [100, 1000, 100000, 1e8]) {
+      for (const ortho of [false, true]) {
+        for (let i = 0; i < 200; i++) {
+          const taps = Array.from({ length: 9 }, () => f(rand()));
+          if (i % 5 === 0) taps[i % 9] = 1;
+          const before = Math.max(0, ...taps.map((d) => linearize(d, near, far, ortho)));
+          const after = Math.max(0, linearize(Math.max(0, ...taps), near, far, ortho));
+          assert.equal(after, before);
+        }
+      }
+    }
+  }
+});
+
+test("indirect compute tasks retain argument-buffer graph dependencies in either stage", () => {
+  const source = readFileSync(
+    new URL("../../engine/src/renderer/task_queues/compute_task_queue.js", import.meta.url),
+    "utf8"
+  );
+  class Buffer {
+    constructor(name) {
+      this.config = { name };
+    }
+  }
+  class RandomAccessAllocator {
+    storage = [{}];
+    cursor = 0;
+    allocate() {
+      return ((this.storage[this.cursor] ??= {}), this.storage[this.cursor++]);
+    }
+    reset() {
+      this.cursor = 0;
+    }
+  }
+  const Queue = runInNewContext(
+    source.slice(source.indexOf("class ComputeTask")).replace("export class", "class") +
+      "\nComputeTaskQueue;",
+    {
+      Buffer,
+      Texture: class {},
+      RandomAccessAllocator,
+      profile_scope: (_, run) => run(),
+      RenderPassFlags: { Compute: 1 },
+    }
+  );
+  const calls = [];
+  const pass = {
+    dispatch: (...args) => calls.push(["direct", ...args]),
+    dispatch_indirect: (...args) => calls.push(["indirect", ...args]),
+  };
+  const graph = {
+    register_buffer: (name) => name,
+    add_pass(name, _flags, params, execute) {
+      calls.push([name, Array.from(params.inputs)]);
+      execute(this, { current_pass: 1 });
+    },
+    get_physical_pass: () => pass,
+    get_physical_buffer: (name) => "physical:" + name,
+  };
+
+  for (const [stage, compile] of [
+    ["pre", "compile_pre_rg_passes"],
+    ["post", "compile_post_rg_passes"],
+  ]) {
+    const task = Queue.new_task(
+      "indirect",
+      "example.wgsl",
+      [new Buffer("data")],
+      [],
+      1,
+      1,
+      1,
+      "cs",
+      stage
+    );
+    task.indirect = { buffer: new Buffer("args"), offset: 12 };
+    Queue[compile](graph);
+    Queue.reset();
+    const direct = Queue.new_task("direct", "example.wgsl", [], [], 2, 3, 4, "cs", stage);
+    assert.equal(direct.indirect, null);
+    Queue[compile](graph);
+    Queue.reset();
+  }
+  assert.deepEqual(calls, [
+    ["indirect", ["data", "args"]],
+    ["indirect", "physical:args", 12],
+    ["direct", []],
+    ["direct", 2, 3, 4],
+    ["indirect", ["data", "args"]],
+    ["indirect", "physical:args", 12],
+    ["direct", []],
+    ["direct", 2, 3, 4],
+  ]);
+});

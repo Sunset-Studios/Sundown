@@ -107,3 +107,19 @@ fn rtgi_emitter_row_index(cell:vec3<i32>,width:f32)->u32 {
     let row=vec3<i32>(cell.x >> 5u, cell.y, cell.z);
     return hash(rtgi_emitter_key(row,width))&(RTGI_EMITTER_ROW_WORDS-1u);
 }
+
+// Three independent eight-slice occupancy masks bound actual centroids in
+// each ranked bucket. Include every candidate, even displaced triangles.
+fn rtgi_centroid_slices(position: vec3<f32>, width: f32) -> u32 {
+    let slice = min(vec3<u32>(fract(position / width) * 8.0),vec3<u32>(7u));
+    return (1u << slice.x) | (1u << (8u + slice.y)) | (1u << (16u + slice.z));
+}
+fn rtgi_centroid_bounds(cell: vec3<i32>, width: f32, slices: u32) -> mat2x3<f32> {
+    let masks = vec3<u32>(slices & 255u,(slices >> 8u) & 255u,(slices >> 16u) & 255u);
+    let center = vec3<f32>(cell) * width;
+    let epsilon = abs(center) * 0.000001 + 0.001;
+    if any(masks == vec3<u32>(0u)) {return mat2x3<f32>(center - epsilon,center + width + epsilon);}
+    let lo = vec3<f32>(firstTrailingBit(masks)) * (width * 0.125);
+    let hi = vec3<f32>(firstLeadingBit(masks) + 1u) * (width * 0.125);
+    return mat2x3<f32>(center + lo - epsilon,center + hi + epsilon);
+}

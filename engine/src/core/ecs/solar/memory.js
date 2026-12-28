@@ -267,6 +267,7 @@ export class FragmentGpuBuffer {
   ) {
     this.name = name;
     this.max_rows = max_rows;
+    this.upload_revision = 0;
     this.byte_stride = byte_stride;
     this.usage = usage;
     this.dispatch = dispatch;
@@ -332,6 +333,8 @@ export class FragmentGpuBuffer {
       byte_offset, // Destination offset in GPU buffer (bytes)
       write_elements
     );
+
+    this.upload_revision++;
 
     // record exactly which rows need CPU readback
     if (this.cpu_readback && chunk_for_sync && row_count > 0) {

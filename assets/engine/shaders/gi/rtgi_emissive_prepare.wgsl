@@ -298,14 +298,15 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                         }
                         if bucket == INVALID_IDX { continue; }
                         let max_radius = bitcast<f32>(ray_work[buckets + bucket + 1u].b.y);
-                        let lo = vec3<f32>(cell) * width;
-                        let hi = lo + vec3<f32>(width);
+                        let cell_bounds = rtgi_centroid_bounds(cell,width,ray_work[buckets + bucket + 1u].b.z);
+                        let lo = cell_bounds[0];
+                        let hi = cell_bounds[1];
                         let closest = clamp(position,lo,hi) - position;
                     // Reject the whole bucket only if no centroid can be
                     // supported, or no triangle can face the receiver.
                         if max(max(abs(closest.x),abs(closest.y)),abs(closest.z)) > support_width + 0.0001 {continue;}
                         let far_corner = select(lo,hi,normal >= vec3<f32>(0.0));
-                        if dot(normal,far_corner - position) + max_radius < -0.0001 {continue;}
+                        if dot(normal,far_corner - position) + select(0.0, max_radius, exact_geometry) < -0.0001 {continue;}
                         if local_only && dot(closest,closest) > 16.0 * max_radius * max_radius + 0.0001 {continue;}
                         var keys = ray_work[buckets + bucket].a;
                         if keys.x == 0u {

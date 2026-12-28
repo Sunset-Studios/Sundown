@@ -55,6 +55,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Bound every triangle, including ones later displaced from ranked slots.
     // Positive float bit order is monotone, so the atomic maximum is safe.
     atomicMax(&reservoirs[start + RTGI_EMITTER_TAG_WORD + 1u],bitcast<u32>(max(light.position_radius.w,0.0)));
+    atomicOr(&reservoirs[start + RTGI_EMITTER_TAG_WORD + 2u],rtgi_centroid_slices(light.position_radius.xyz,width));
     let seed = hash(light.triangle.x ^ hash(light.triangle.y ^ hash(light.triangle.z ^ hash(light.triangle.w))));
     let power = clamp(128.0 + 8.0 * log2(light.radiance_weight.w), 1.0, 255.0);
     var candidate = (u32(power) << 24u) | (seed & 0xff0000u) | index;
