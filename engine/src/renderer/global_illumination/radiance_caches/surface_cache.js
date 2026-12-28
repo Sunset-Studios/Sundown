@@ -20,11 +20,29 @@ export const RTGI_PIXEL_BATCH_SIZE = 262144;
 // Each twelve-slot bucket spans two ray records in the reserved tail.
 const EMITTER_BUCKET_RECORDS = 8192;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
-// Conservative hashed X-row occupancy, matching RTGI_EMITTER_ROW_RECORDS.
-const EMITTER_ROW_RECORDS = 4096;
-const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + EMITTER_ROW_RECORDS;
+const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096;
 
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
+const world_trace_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_trace.wgsl", defines: { RTGI_WORLD_PACKET: true } },
+  },
+};
+const world_shade_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_shade.wgsl", defines: { RTGI_WORLD_PACKET: true } },
+  },
+};
+const world_emissive_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { RTGI_WORLD_PACKET: true } },
+  },
+};
+const world_feedback_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/surface_cache_feedback.wgsl", defines: { RTGI_WORLD_PACKET: true } },
+  },
+};
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl" } } };
 const prepare_shader = { pipeline_shaders: { compute: { path: "gi/surface_cache_prepare.wgsl" } } };
 const feedback_shader = {
@@ -111,6 +129,140 @@ export class RayTraceBatch {
   }
 }
 
+// Experimental deterministic world-probe packet. Full transport is used as
+// a diagnostic oracle before splitting the world-owned rays into intervals.
+export class WorldProbeTraceBatch extends RayTraceBatch {
+  constructor(name, start, size, level) {
+    super(name, start, 2 + level);
+    this.level = level;
+    this.trace_pass.shader_setup = world_trace_shader;
+    this.shade_pass.shader_setup = world_shade_shader;
+    this.set_size(size);
+    this.prepare_name = `${name}_prepare`;
+    this.emissive_name = `${name}_emissive`;
+    this.deposit_name = `${name}_deposit`;
+    const pass = (path, n, out) => ({
+      shader_setup: { pipeline_shaders: { compute: { path } } },
+      inputs: Array(n),
+      outputs: Array(out),
+    });
+    this.prepare = pass("gi/src_world_prepare.wgsl", 8, 2);
+    this.compact_config = {
+      name: `${name}_compact`,
+      size: 7,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT,
+    };
+    this.compact_finalize = pass("gi/src_world_compact_finalize.wgsl", 3, 2);
+    this.emissive = pass("gi/rtgi_emissive_prepare.wgsl", 14, 1);
+    this.emissive.shader_setup = world_emissive_shader;
+    this.deposit = pass("gi/src_world_deposit.wgsl", 8, 1);
+    this.feedback = {
+      shader_setup: world_feedback_shader,
+      inputs: Array(9),
+      outputs: Array(2),
+      b_force_keep_pass: true,
+    };
+  }
+  add_passes(
+    graph,
+    cache,
+    frame,
+    probes,
+    counter,
+    anchors,
+    cascade,
+    stage,
+    requests,
+    dispatch_args,
+    batch_index
+  ) {
+    const launch = (g, f, i) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(dispatch_args), (batch_index * 12 + i) * 4);
+    const compact_args = graph.create_buffer(this.compact_config);
+    this.execute = (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(compact_args), 16);
+    this.execute_trace = (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(compact_args), 4);
+    this.begin(graph);
+    this.prepare.inputs = [
+      this.uniform,
+      probes,
+      counter,
+      anchors,
+      cache.ray_work,
+      stage,
+      requests,
+      compact_args,
+      dispatch_args,
+    ];
+    this.prepare.outputs = [cache.ray_work, compact_args];
+    graph.add_pass(
+      this.prepare_name + "_clear_compact",
+      RenderPassFlags.GraphLocal,
+      { outputs: [compact_args] },
+      (g, f, e) => e.clearBuffer(g.get_physical_buffer(compact_args).buffer)
+    );
+    graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare, (g, f) =>
+      launch(g, f, 0)
+    );
+    this.compact_finalize.inputs = [this.uniform, compact_args, cache.ray_work];
+    this.compact_finalize.outputs = [compact_args, cache.ray_work];
+    graph.add_pass(
+      this.prepare_name + "_finalize_compact",
+      RenderPassFlags.Compute,
+      this.compact_finalize,
+      (g, f) => launch(g, f, 9)
+    );
+    this.add_trace(graph, cache, frame);
+    for (let i = 0; i < 10; i++) this.emissive.inputs[i] = this.trace_pass.inputs[i];
+    this.emissive.inputs[10] = frame.emissive_lights;
+    this.emissive.inputs[11] = frame.motion;
+    this.emissive.inputs[12] = frame.prev_normal;
+    this.emissive.inputs[13] = frame.history;
+    this.emissive.outputs[0] = cache.ray_work;
+    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive, this.execute_trace);
+    this.add_shade(graph, cache, frame, frame.output);
+    this.feedback.inputs = [
+      cache.params,
+      this.uniform,
+      cache.cells,
+      cache.ray_work,
+      frame.depth,
+      frame.normal,
+      frame.motion,
+      frame.ray_indices,
+      frame.extra_c0_counts,
+    ];
+    this.feedback.outputs = [cache.cells, frame.ray_indices];
+    graph.add_pass(
+      this.deposit_name + "_feedback",
+      RenderPassFlags.Compute,
+      this.feedback,
+      this.execute
+    );
+    this.deposit.inputs = [
+      this.uniform,
+      probes,
+      counter,
+      anchors,
+      cache.ray_work,
+      cascade,
+      stage,
+      cache.params,
+      dispatch_args,
+      compact_args,
+    ];
+    this.deposit.outputs[0] = cascade;
+    graph.add_pass(this.deposit_name, RenderPassFlags.Compute, this.deposit, (g, f) =>
+      launch(g, f, 6)
+    );
+  }
+}
+
 export class SurfaceCacheTraceBatch extends RayTraceBatch {
   constructor(name, start, cache_mode) {
     super(name, start, cache_mode);
@@ -124,7 +276,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
       b_force_keep_pass: true,
     };
     this.prepare_name = cache_mode ? "surface_cache_prepare" : `${name}_prepare`;
-    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(12), outputs: Array(4) };
+    this.prepare_pass = { shader_setup: prepare_shader, inputs: Array(14), outputs: Array(4) };
     this.execute_prepare = (graph, frame_data) =>
       graph
         .get_physical_pass(frame_data.current_pass)
@@ -153,6 +305,8 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     prepare[9] = this.prepare_pass.outputs[2] = frame.ray_indices;
     prepare[10] = this.prepare_pass.outputs[3] = frame.extra_c0_counts;
     prepare[11] = frame.baseline_c0_counter;
+    prepare[12] = frame.world_hashmaps;
+    prepare[13] = frame.world_anchors;
     graph.add_pass(
       this.prepare_name,
       RenderPassFlags.Compute,
@@ -196,7 +350,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
 /** Persistent world-space hash cells, with cold-first scheduling and an RC bootstrap. */
 export class SurfaceRadianceCache {
   constructor() {
-    this.params_data = new Uint32Array(8);
+    this.params_data = new Uint32Array(12);
     this.params_floats = new Float32Array(this.params_data.buffer);
     this.params_data[3] = CELL_COUNT;
     this.params_floats[4] = 0.09375; // Finest world-space cell edge length.
@@ -281,10 +435,7 @@ export class SurfaceRadianceCache {
     this.cells_config.force = false;
 
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
-    const ray_capacity = Math.max(
-      2 * this.update_batch.data[1],
-      3 * Math.min(pixel_count, RTGI_PIXEL_BATCH_SIZE)
-    );
+    const ray_capacity = Math.max(2 * this.update_batch.data[1], 3 * RTGI_PIXEL_BATCH_SIZE);
     // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
     const work_size =
       Math.max(ray_capacity + EMITTER_RECORDS, Math.ceil(pixel_count / RAY_WORDS)) * RAY_WORDS;

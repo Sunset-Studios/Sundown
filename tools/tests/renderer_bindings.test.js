@@ -189,7 +189,7 @@ test("RTGI schedules cold and seeded-but-untraced cells ahead of the mature slic
     ${surface_cache_source}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
     @compute @workgroup_size(1) fn cs() {
-        var params = SurfaceCacheParams(vec2<u32>(1), 80u, 16u, 0.5, 128.0, 48u, 16.0);
+        var params = SurfaceCacheParams(vec2<u32>(1), 80u, 16u, 0.5, 128.0, 48u, 16.0, 0u, 0u, 0u, 0u);
         for (var index = 0u; index < 4u; index++) {
             result[index] = surface_cache_queue_class(index, 80u, 0u, params);
             result[4u+index] = surface_cache_queue_class(index, 80u, surface_cache_state(4u,0u,80u), params);
@@ -706,7 +706,8 @@ test("RTGI allocates primary probes before either kind of secondary shell suppor
   assert.equal((init.match(/src_insert_c0\(/g) || []).length, 1);
   assert.match(init, /extra_counts\[slot\], 1u/);
   assert.match(init, /extra_counts\[SRC_HASH_SIZE_0 \+ slot\], 1u/);
-  assert.match(expand, /src_overlap_observations\(count, extra_counts\[slot\], extra_counts\[SRC_HASH_SIZE_0 \+ slot\], low_support\)/);
+  assert.match(expand, /let guarded = extra_counts\[SRC_HASH_SIZE_0 \+ slot\]/);
+  assert.match(expand, /src_overlap_observations\(count, extra_counts\[slot\], guarded, low_support\)/);
   const source = `
     ${src_common}
     @group(0) @binding(0) var<storage, read_write> result: array<u32>;
@@ -808,7 +809,7 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
   ranges.set([113, 217, 42]);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
     0: { 0: result },
-    1: { 8: ranges, 9: pixels, 10: tickets, 11: counter },
+    1: { 8: ranges, 9: pixels, 10: tickets, 11: counter, 12: new Uint32Array([1,1,2,2,3,3]), 13: new Float32Array(12) },
   });
   const first = result[0];
   assert.deepEqual(
@@ -821,7 +822,7 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
   counter[0] = 65537;
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, {
     0: { 0: result },
-    1: { 8: ranges, 9: pixels, 10: tickets, 11: counter },
+    1: { 8: ranges, 9: pixels, 10: tickets, 11: counter, 12: new Uint32Array([1,1,2,2,3,3]), 13: new Float32Array(12) },
   });
   assert.deepEqual(
     [...result.slice(12)],
@@ -850,7 +851,7 @@ test("RTGI distant direction mode agrees in prepare and deposit even on overflow
   const tickets=new Uint32Array([0,0,777]);
   const counter=new Uint32Array(12);
   const result=new Uint32Array(12);
-  const run=()=>new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check",1,{0:{0:result},1:{8:ranges,9:pixels,10:tickets,11:counter}});
+  const run=()=>new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check",1,{0:{0:result},1:{8:ranges,9:pixels,10:tickets,11:counter,12:new Uint32Array([1,1,2,2,3,3]),13:new Float32Array(12)}});
   run();
   assert.deepEqual([...result],[777,42,1,1,1,1,1,1,778,42,0,0]);
   counter[0]=65537;
@@ -989,13 +990,13 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       let hit = RTGIRayWork(vec4<u32>(1u), vec4<u32>(bitcast<u32>(2.0)));
       emitters.lights[1] = Light(hit.a, vec4<f32>(up * 2.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(1.0));
       emitters.lights[2] = Light(vec4<u32>(2u), vec4<f32>(up * 3.0, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(3.0));
-      let choice = rtgi_select_emitter(vec3<f32>(0.0), up, 0u, hit, up, true);
+      let choice = rtgi_select_emitter(vec3<f32>(0.0), up, 0u, hit, up, true, false, false, false);
       result[0] = f32(choice.index);
       result[1] = choice.weight / choice.total;
       result[2] = choice.hit_density / choice.total;
       emitters.lights[1] = Light(hit.a, vec4<f32>(up * 14.0, 0.0), vec4<f32>(-up, 19.2), vec4<f32>(1.0));
-      let before = rtgi_select_emitter(vec3<f32>(-0.001, 0.0, 0.0), up, 0u, hit, up, true);
-      let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up, true);
+      let before = rtgi_select_emitter(vec3<f32>(-0.001, 0.0, 0.0), up, 0u, hit, up, true, false, false, false);
+      let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up, true, false, false, false);
       result[3] = before.hit_support;
       result[4] = after.hit_support;
       result[5] = rtgi_emitter_support(vec3<f32>(-30.0, 0.0, 0.0), rtgi_emitter_width(19.2));
@@ -1004,9 +1005,10 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     }
   `;
   const row_words = 4096 * words;
-  const work = new Uint32Array(row_words + (records + 2) * words);
+  const membership_words = 2048 * words;
+  const work = new Uint32Array(row_words + membership_words + (records + 2) * words);
   work[0] = 1; // Hashed row (stub hash 0), occupied X=0.
-  const tail = work.subarray(row_words);
+  const tail = work.subarray(row_words + membership_words);
   // Both grids contain only cell (0, 0, 0), with inverted sign-biased minima.
   tail.fill(0x7fffffff, 0, 3);
   tail.fill(0x80000000, 4, 7);
@@ -1056,8 +1058,8 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
       let up = vec3<f32>(0.0, 1.0, 0.0);
       let hit = RTGIRayWork(vec4<u32>(1u), vec4<u32>(bitcast<u32>(14.5)));
       emitters.lights[1] = Light(hit.a, vec4<f32>(up * 5.5, 0.0), vec4<f32>(-up, 2.0), vec4<f32>(1.0));
-      let cache = rtgi_select_emitter(vec3<f32>(0.0,-9.0,0.0), up, 0u, hit, up, false);
-      let pixel = rtgi_select_emitter(vec3<f32>(0.0,-9.0,0.0), up, 0u, hit, up, true);
+      let cache = rtgi_select_emitter(vec3<f32>(0.0,-9.0,0.0), up, 0u, hit, up, false, false, false, false);
+      let pixel = rtgi_select_emitter(vec3<f32>(0.0,-9.0,0.0), up, 0u, hit, up, true, false, false, false);
       result[0] = f32(cache.index);
       result[1] = cache.hit_density / cache.total;
       result[2] = cache.hit_support;
@@ -1077,9 +1079,10 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
   const records = 8192,
     words = 8;
   const row_words = 4096 * words;
-  const work = new Uint32Array(row_words + (records + 2) * words);
+  const membership_words = 2048 * words;
+  const work = new Uint32Array(row_words + membership_words + (records + 2) * words);
   work[0] = 1;
-  const tail = work.subarray(row_words);
+  const tail = work.subarray(row_words + membership_words);
   // The small grid contains only cell (0,0,0); the large grid is empty.
   tail[0] = tail[2] = 0x7fffffff;
   tail[1] = 0x7fffffff;
@@ -1419,7 +1422,10 @@ function create_rtgi() {
       "\nRTGI;",
     {
       queueMicrotask,
+      RTGI_PIXEL_BATCH_SIZE: 262144,
+      WorldProbeTraceBatch: class { add_passes() {} },
       SurfaceRadianceCache: class {
+        publish_pass = {};
         add_seed_pass(graph) {
           graph.add_pass("surface_cache_seed", 1, {});
         }
@@ -1584,7 +1590,7 @@ test("RTGI rotates three independent world-space streams and discards expired ob
     replayed.length = 0;
     order.length = 0;
     gi.bind_interval_history(graph, 13 * 11);
-    gi.add_deposit_merge_and_shade(graph, {});
+    gi.add_deposit_merge_and_shade(graph, {world_parent_budgets:[0,1,2],world_dispatches:[0,1,2,3],world_packets:[0,1,2,3],native_counters:[0,1,2,3]});
     assert.ok(order.indexOf("surface_cache_seed") > order.indexOf("rtgi_src_shade"));
     const start = Math.max(frame >= 8 ? 8 : 0, frame - 3);
     assert.deepEqual(
@@ -1977,7 +1983,7 @@ test("RTGI receiver curvature is zero on a sloped plane at the viewport edge", (
 // Run the production WGSL control flow under a deliberately weak CAS. Native
 // drivers needn't expose a deterministic spurious failure on demand.
 function probe_cas_writer(shader) {
-  const start = shader.indexOf("    for (var probe =");
+  const start = shader.search(/    for\s*\(var probe\s*=/);
   assert.ok(start >= 0, "probe insertion loop must exist");
   const end = shader.indexOf("\n}\n", start);
   assert.ok(end > start, "probe insertion loop must terminate");
@@ -1995,8 +2001,9 @@ function probe_cas_writer(shader) {
   body = body.slice(0, a) + "if res.exchanged { publish(slot); return; }" + body.slice(cursor);
   body = body
     .replace("return INVALID_IDX;", "return;")
-    .replace(/let slot = .*?;/, "let slot = probe;")
-    .replace(/atomicCompareExchangeWeak\(&hashmaps\[slot\]\.tag, 0u, kh.y\)/g, "cas(slot,kh.y)")
+    .replace(/return SrcParentReservation\([^;]+\);/g, "return;")
+    .replace(/let slot\s*=.*?;/, "let slot = probe;")
+    .replace(/atomicCompareExchangeWeak\(&hashmaps\[slot\]\.tag,\s*0u,\s*kh.y\)/g, "cas(slot,kh.y)")
     .replace(/(\d)u\b/g, "$1")
     .replace(/if ([^\n{]+) \{/g, "if ($1) {");
   return runInNewContext(`(function (cas, publish, kh, SRC_HASH_PROBES) {
@@ -2027,7 +2034,7 @@ function probe_cas_fixture(source, spurious) {
 }
 for (const n of ["src_init_c0", "src_init_parent"]) {
   const shader = readFileSync(
-    new URL(`../../assets/engine/shaders/gi/${n === "src_init_c0" ? "src_insert_c0" : n}.wgsl`, import.meta.url),
+    new URL(`../../assets/engine/shaders/gi/${n === "src_init_c0" ? "src_insert_c0" : "src_insert_parent"}.wgsl`, import.meta.url),
     "utf8"
   );
   test(n + " retries a weak failure before publishing", () => {
@@ -2606,7 +2613,7 @@ test("RTGI emissive bucket collision and weak CAS keep distinct cell reservation
   // bucket and a spurious CAS failure to test the early-empty lookup invariant.
   const s = source.slice(
     source.indexOf("    var start = INVALID_IDX;"),
-    source.indexOf("    let seed = hash(light.triangle")
+    source.indexOf("    // Bound every triangle")
   );
   assert.ok(s.includes("atomicCompareExchangeWeak"));
   const body = s

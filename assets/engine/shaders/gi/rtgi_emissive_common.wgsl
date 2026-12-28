@@ -91,6 +91,14 @@ fn rtgi_triangle_stratum(bary: vec2<f32>, index: u32) -> vec2<f32> {
     return 0.5 * (offset + select(bary, -bary, index == 3u));
 }
 
+// Conservative triangle membership filter. Exact proposal selection remains
+// unchanged for positives; only provably absent triangles can skip MIS work.
+const RTGI_EMITTER_MEMBERSHIP_RECORDS=2048u;
+const RTGI_EMITTER_MEMBERSHIP_MASK=RTGI_EMITTER_MEMBERSHIP_RECORDS*256u-1u;
+fn rtgi_emitter_triangle_hash(tri:vec4<u32>)->u32 {
+    return hash(tri.x ^ hash(tri.y ^ hash(tri.z ^ hash(tri.w))));
+}
+
 // Conservative hashed occupancy rows. Colliding rows OR their bits;
 // this can only cause extra empty-bucket checks, never miss an emitter.
 const RTGI_EMITTER_ROW_RECORDS=4096u;

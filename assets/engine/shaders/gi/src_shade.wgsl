@@ -167,6 +167,7 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    src_world_mode=params.world_mode;
     let size = textureDimensions(depth_texture);
     if all(gid.xy < size) {
         let pixel = vec2<i32>(gid.xy);

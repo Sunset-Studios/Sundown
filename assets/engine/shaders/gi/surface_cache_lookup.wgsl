@@ -71,7 +71,7 @@ fn surface_cache_lookup_level(position: vec3<f32>, packed_normal: u32, hit_dista
 // A missing shell is not black. Use a supported neighboring shell until
 // the intended one is initialized, but keep feedback enabled until both exist.
 fn surface_cache_sample(position: vec3<f32>, packed_normal: u32, hit_distance: f32, sample_frame: u32, filtered: bool) -> vec4<f32> {
-    let lod = surface_cache_receiver_lod(position);
+    let lod = surface_cache_receiver_lod(position,params.world_mode);
     let level = u32(lod);
     let lo = surface_cache_lookup_level(position, packed_normal, hit_distance, sample_frame, level, filtered);
     let blend = fract(lod);

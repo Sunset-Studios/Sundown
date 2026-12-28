@@ -15,6 +15,8 @@
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
 @group(1) @binding(10) var<storage, read_write> tickets: array<atomic<u32>>;
 @group(1) @binding(11) var<uniform> baseline_counter: SrcCounter;
+@group(1) @binding(12) var<storage,read> world_hashmaps: array<SrcHashEntry>;
+@group(1) @binding(13) var<storage,read> world_anchors: array<vec4<f32>>;
 
 // Generic and very distant probes collect contiguous directions from a world-key seed.
 // Near/mid planar probes and both light samplers retain their projected lattice.
@@ -26,6 +28,7 @@ fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec3<u32> {
         return vec3<u32>(vec2<u32>(hash(pixel_index)), u32(stratified));
     }
     let slot = packed_slot & ~(SRC_ANGULAR_TICKET_FLAG | SRC_STRATIFIED_TICKET_FLAG);
+    if world_hashmaps[slot].probe_index == 0u {return vec3<u32>(vec2<u32>(hash(pixel_index)),u32(stratified));}
     let legacy = atomicLoad(&ranges.cursor[slot]) + src_lattice_index(pixel);
     let use_ticket = (packed_slot & SRC_ANGULAR_TICKET_FLAG) != 0u;
     if use_ticket && baseline_counter.probe_count <= SRC_MAX_PROBES_0 {
@@ -41,10 +44,13 @@ var<workgroup> counts: array<atomic<u32>, SORT_BINS>;
 var<workgroup> offsets: array<u32, SORT_BINS>;
 
 fn prepare_ray(local_index: u32) -> u32 {
+    src_world_mode = params.world_mode;
     if local_index >= batch.size {
         return INACTIVE_BIN;
     }
     var cell_level = 0u;
+    var world_deferred = false;
+    var world_overlap = false;
     var source_index = batch.start + local_index;
     var emitter_sequence: u32;
     var position: vec3<f32>;
@@ -97,12 +103,34 @@ fn prepare_ray(local_index: u32) -> u32 {
             motion_texture
         );
         position = src_probe_position(pixel, params.resolution, position, receiver);
+        let address_normal = src_address_normal(normal_data.xyz,receiver.normal,receiver.planar);
+        world_overlap = params.world_mode != 0u && src_select_lod(position,address_normal,params.resolution.y,true).blend > 0.0;
     }
 
     let normal = receiver.normal;
     var light_sample: f32;
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
+        let packed_slot = ray_indices[source_index];
+        if !world_overlap && packed_slot != INVALID_IDX && packed_slot != SRC_STRATIFIED_NO_SLOT {
+            let slot = packed_slot & ~(SRC_ANGULAR_TICKET_FLAG | SRC_STRATIFIED_TICKET_FLAG);
+            let dense = world_hashmaps[slot].probe_index;
+            if dense > 0u && dense <= SRC_MAX_PROBES_0 {world_deferred = world_anchors[dense - 1u].w > 0.0;}
+        }
+        // Owned planar receivers have no native angular observation. The
+        // projected near-light quadrature is deterministic and needs only
+        // its receiver position and normal, never a primary direction.
+        if world_deferred {
+            let origin = rtgi_origin(position,normal,correction) + normal * lod_error;
+            let source = batch.size + local_index;
+            ray_work[source].a = vec4<u32>(bitcast<vec3<u32>>(origin),surface_cache_pack_normal(normal));
+            ray_work[source].direction_or_level = surface_cache_pack_normal(normal);
+            ray_work[source].light_scale = 0u;
+            ray_work[source].sequence = 0u;
+            ray_work[local_index] = RTGITraceWork(vec4<u32>(RTGI_WORLD_DEFERRED,0u,0u,0u),0u,0u,0u,bitcast<u32>(MAX_HIT_DISTANCE));
+            ray_indices[source_index] = 0u;
+            return INACTIVE_BIN;
+        }
         let indices = src_ray_sequence(source_index, pixel);
         let primary_index = indices.x;
         ray_indices[source_index] = primary_index;
@@ -130,7 +158,7 @@ fn prepare_ray(local_index: u32) -> u32 {
     ray_work[source].light_scale = 0u;
     ray_work[source].sequence = emitter_sequence;
     ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(direction), bitcast<u32>(light_sample));
-    ray_work[local_index].direction_or_level = cell_level;
+    ray_work[local_index].direction_or_level = select(cell_level,RTGI_WORLD_DEFERRED,world_deferred);
     let cell = min(vec2<u32>(encode_octahedral_normalized(direction) * 8.0), vec2<u32>(7u));
     return src_morton_expand(cell.x) | (src_morton_expand(cell.y) << 1u);
 }

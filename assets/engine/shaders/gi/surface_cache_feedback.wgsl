@@ -3,6 +3,11 @@
 #include "gi/src_common.wgsl"
 #include "gi/src_receiver.wgsl"
 
+#if RTGI_WORLD_PACKET
+const WORLD_PACKET = true;
+#else
+const WORLD_PACKET = false;
+#endif
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
 @group(1) @binding(2) var<storage, read_write> cells: array<SurfaceCacheWritableCell>;
@@ -83,7 +88,7 @@ fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: 
 }
 
 fn surface_cache_allocate(position: vec3<f32>, packed_normal: u32, lease: u32) {
-    let lod = surface_cache_receiver_lod(position);
+    let lod = surface_cache_receiver_lod(position,params.world_mode);
     surface_cache_allocate_level(position, packed_normal, lease, u32(lod));
     if fract(lod) > 0.0 {
         surface_cache_allocate_level(position, packed_normal, lease, u32(lod) + 1u);
@@ -113,7 +118,10 @@ fn surface_cache_observe_receiver(index: u32) {
 
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let local_index = gid.x;
+    src_world_mode = params.world_mode;
+    if gid.x >= batch.size {return;}
+    var local_index = gid.x;
+    if WORLD_PACKET {local_index = ray_work[2u * batch.size + gid.x].b.z;}
     if local_index >= batch.size {
         return;
     }
@@ -128,7 +136,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let has_hit = (work.b.w & RTGI_HIT_FLAG) != 0u;
-    if batch.cache_mode != 0u {
+    if batch.cache_mode == 1u {
         // Only this lane writes this source's history. The allocator can only
         // replace expired cells, and the trace pass only queued live sources.
         let offset = surface_cache_queue_offset(local_index, update_queue[0], update_queue[1], params.cell_count);
