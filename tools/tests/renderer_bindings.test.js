@@ -643,6 +643,108 @@ test("RTGI plane coordinates stay centered across depth roundoff and negative pa
   assert.deepEqual([...result], [-3.5, -3.5, -1.5, -1.5, -4]);
 });
 
+test("RTGI distant direct transport partitions near support and fades at the exact trace limit", () => {
+  const common = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    fn hash(x: u32) -> u32 { return x; }
+    ${common}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let delta = vec3<f32>(30.0,0.0,0.0);
+      result[0] = rtgi_far_support(vec3<f32>(20.0,0.0,0.0),128.0);
+      result[1] = rtgi_far_support(delta,128.0) + rtgi_emitter_support(delta,32.0);
+      result[2] = rtgi_far_support(vec3<f32>(50.0,0.0,0.0),128.0);
+      result[3] = rtgi_far_reach(vec3<f32>(127.0,0.0,0.0),vec3<f32>(50.0,0.0,0.0),vec3<f32>(60.0,0.0,0.0),128.0);
+      result[4] = rtgi_far_reach(vec3<f32>(130.0,0.0,0.0),vec3<f32>(50.0,0.0,0.0),vec3<f32>(60.0,0.0,0.0),128.0);
+      result[5] = f32(rtgi_far_vertex_base(200000u)-rtgi_far_pair_base(200000u));
+      result[6] = f32(rtgi_far_list_base(200000u)-rtgi_far_vertex_base(200000u));
+    }`;
+  const result = new Float32Array(7);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [0, 1, 1, 0.5, 0, 128, 256]);
+});
+
+test("RTGI far source quadrature has positive symmetric weights and exact quadratic moments", () => {
+  const shader = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_far_receiver.wgsl", import.meta.url),
+    "utf8"
+  );
+  const rule = shader.slice(shader.indexOf("const FAR_BARY"), shader.indexOf("const FAR_POLY_CAP"));
+  const source = `
+    ${rule}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      for(var i=0u;i<7u;i++) {
+        let p = FAR_BARY[i];
+        let w = FAR_WEIGHT[i];
+        result[0] += w;
+        result[1] += w*p.x;
+        result[2] += w*p.y;
+        result[3] += w*p.x*p.x;
+        result[4] += w*p.y*p.y;
+        result[5] += w*p.x*p.y;
+        result[6] += f32(w > 0.0 && p.x > 0.0 && p.y > 0.0 && p.x+p.y < 1.0);
+      }
+    }`;
+  const result = new Float32Array(7);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  [1, 1/3, 1/3, 1/6, 1/6, 1/12, 7].forEach((expected, i) => {
+    assert.ok(Math.abs(result[i]-expected) < 1e-6, `moment ${i}: ${result[i]}`);
+  });
+});
+
+test("RTGI far batch dispatch selects exactly one shader and preserves overflow fallback", () => {
+  const shader_dir = new URL("../../assets/engine/shaders/gi/", import.meta.url);
+  const common = readFileSync(new URL("rtgi_emissive_common.wgsl", shader_dir), "utf8");
+  const dispatch = readFileSync(new URL("rtgi_far_batch_dispatch.wgsl", shader_dir), "utf8");
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    fn hash(x: u32) -> u32 { return x; }
+    struct RTGIBatch { start: u32, size: u32, cache_mode: u32, reflection_mode: u32 }
+    struct RTGIRayWork { a: vec4<u32>, b: vec4<u32> }
+    ${common}
+    ${dispatch.replace(/^#include.*$/gm, "")}`;
+  const records = 200000;
+  const work = new Uint32Array(records*8);
+  const list = records-8192-2-4096-2048-17;
+  const executor = new WgslExec(new WgslParser().parse(source));
+  for (const count of [0, 1, 128, 129]) {
+    work[list*8] = count;
+    const args = new Uint32Array(12);
+    executor.dispatchWorkgroups("cs", 1, { 1: { 0: new Uint32Array([0,1030,0,0]), 1: work, 2: args } });
+    const far = count > 0 && count <= 128;
+    assert.deepEqual([...args], [far?0:2,1,1,far?2:0,1,1,far?0:17,1,1,far?17:0,1,1]);
+  }
+});
+
+test("RTGI visibility dispatch is zero for empty and overflowing source lists", () => {
+  const dir=new URL("../../assets/engine/shaders/gi/",import.meta.url);
+  const common=readFileSync(new URL("rtgi_emissive_common.wgsl",dir),"utf8");
+  const shader=readFileSync(new URL("rtgi_far_visibility_dispatch.wgsl",dir),"utf8");
+  const source=`
+    const INVALID_IDX=0xffffffffu;
+    fn hash(x:u32)->u32{return x;}
+    struct SurfaceCacheParams { resolution:vec2<u32> };
+    struct RTGIRayWork { a:vec4<u32>,b:vec4<u32> };
+    ${common}
+    ${shader.replace(/^#include.*$/gm,"")}
+  `;
+  const records=20000,work=new Uint32Array(records*8);
+  const list=records-8192-2-4096-2048-17;
+  const executor=new WgslExec(new WgslParser().parse(source));
+  for(const count of [0,1,128,129]) {
+    work[list*8]=count;
+    const args=new Uint32Array(6);
+    executor.dispatchWorkgroups("cs",1,{1:{0:new Uint32Array([855,460]),1:work,2:args}});
+    const active=count>0&&count<=128;
+    assert.deepEqual([...args],[active?27:0,15,1,active?107:0,58,1]);
+  }
+});
+
 test("RTGI planar shells respond to foreshortening and bound horizon coarsening", () => {
   const source = `
     ${src_common}
@@ -1017,10 +1119,12 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
-    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")}
+    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
@@ -1070,12 +1174,16 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   // the reservoir draw. Also force overflow and require the exact fallback.
   const nativeStructs = prepare
     .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
-    .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "");
+    .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "");
   const nativeSelector = prepare
     .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
     .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)");
-  const enabled = (wgsl) => wgsl.replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
+  const enabled = (wgsl) => wgsl
+    .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+    .replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
   const sharedSource = source
     .replace(
       "const INVALID_IDX = 0xffffffffu;",
@@ -1201,10 +1309,12 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
-    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")}
+    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
@@ -1773,6 +1883,7 @@ test("RTGI rotates three independent world-space streams and discards expired ob
   let frame = 0;
   const graph = {
     create_buffer: (config) => config.name,
+    create_image: (config) => config.name,
     add_pass(name, flags, pass) {
       order.push(name);
       if (name.endsWith("_replay")) replayed.push(ages.get(pass.inputs[7]));

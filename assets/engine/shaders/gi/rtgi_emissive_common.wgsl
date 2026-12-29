@@ -4,6 +4,25 @@ const RTGI_CACHE_FINE_EMITTER_RADIUS = 3;
 const RTGI_EMITTER_SLOTS = 12u;
 const RTGI_EMITTER_RECORD_WORDS = 8u;
 const RTGI_EMITTER_RECORDS = 8192u;
+const RTGI_FAR_LIST_CAP = 128u;
+const RTGI_FAR_LIST_RECORDS = 17u;
+const RTGI_FAR_VERTEX_RECORDS = 256u;
+const RTGI_FAR_PAIR_RECORDS = 128u;
+fn rtgi_far_list_base(records: u32) -> u32 {
+    return records - RTGI_EMITTER_RECORDS - RTGI_EMITTER_GRIDS - RTGI_EMITTER_ROW_RECORDS - RTGI_EMITTER_MEMBERSHIP_RECORDS - RTGI_FAR_LIST_RECORDS;
+}
+fn rtgi_far_vertex_base(records: u32) -> u32 {
+    return rtgi_far_list_base(records) - RTGI_FAR_VERTEX_RECORDS;
+}
+fn rtgi_far_pair_base(records: u32) -> u32 {return rtgi_far_vertex_base(records) - RTGI_FAR_PAIR_RECORDS;}
+fn rtgi_far_support(delta: vec3<f32>, max_distance: f32) -> f32 {
+    return (1.0 - rtgi_emitter_support(delta,RTGI_LARGE_EMITTER_CELL_SIZE)) * rtgi_emitter_support(delta,max_distance);
+}
+fn rtgi_far_reach(v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>, max_distance: f32) -> f32 {
+    let farthest = sqrt(max(dot(v0,v0),max(dot(v1,v1),dot(v2,v2))));
+    return 1.0 - smoothstep(max_distance - 2.0,max_distance,farthest);
+}
+
 const RTGI_EMITTER_BUCKETS = RTGI_EMITTER_RECORDS / 2u;
 // The four words after the 12 ranked triangles are unused by the sampler.
 // One stores a nonzero cell key so unrelated cells cannot evict each other.
@@ -93,19 +112,19 @@ fn rtgi_triangle_stratum(bary: vec2<f32>, index: u32) -> vec2<f32> {
 
 // Conservative triangle membership filter. Exact proposal selection remains
 // unchanged for positives; only provably absent triangles can skip MIS work.
-const RTGI_EMITTER_MEMBERSHIP_RECORDS=2048u;
-const RTGI_EMITTER_MEMBERSHIP_MASK=RTGI_EMITTER_MEMBERSHIP_RECORDS*256u-1u;
-fn rtgi_emitter_triangle_hash(tri:vec4<u32>)->u32 {
+const RTGI_EMITTER_MEMBERSHIP_RECORDS = 2048u;
+const RTGI_EMITTER_MEMBERSHIP_MASK = RTGI_EMITTER_MEMBERSHIP_RECORDS * 256u - 1u;
+fn rtgi_emitter_triangle_hash(tri: vec4<u32>) -> u32 {
     return hash(tri.x ^ hash(tri.y ^ hash(tri.z ^ hash(tri.w))));
 }
 
 // Conservative hashed occupancy rows. Colliding rows OR their bits;
 // this can only cause extra empty-bucket checks, never miss an emitter.
-const RTGI_EMITTER_ROW_RECORDS=4096u;
-const RTGI_EMITTER_ROW_WORDS=RTGI_EMITTER_ROW_RECORDS*RTGI_EMITTER_RECORD_WORDS;
-fn rtgi_emitter_row_index(cell:vec3<i32>,width:f32)->u32 {
-    let row=vec3<i32>(cell.x >> 5u, cell.y, cell.z);
-    return hash(rtgi_emitter_key(row,width))&(RTGI_EMITTER_ROW_WORDS-1u);
+const RTGI_EMITTER_ROW_RECORDS = 4096u;
+const RTGI_EMITTER_ROW_WORDS = RTGI_EMITTER_ROW_RECORDS * RTGI_EMITTER_RECORD_WORDS;
+fn rtgi_emitter_row_index(cell: vec3<i32>, width: f32) -> u32 {
+    let row = vec3<i32>(cell.x >> 5u, cell.y, cell.z);
+    return hash(rtgi_emitter_key(row,width)) & (RTGI_EMITTER_ROW_WORDS - 1u);
 }
 
 // Three independent eight-slice occupancy masks bound actual centroids in

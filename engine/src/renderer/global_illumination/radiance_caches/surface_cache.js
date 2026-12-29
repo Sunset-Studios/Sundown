@@ -20,7 +20,7 @@ export const RTGI_PIXEL_BATCH_SIZE = 262144;
 // Each twelve-slot bucket spans two ray records in the reserved tail.
 const EMITTER_BUCKET_RECORDS = 8192;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
-const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096;
+const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096 + 17 + 256 + 128;
 
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const world_trace_shader = {
@@ -49,7 +49,28 @@ const world_c0_emissive_shader = {
     },
   },
 };
+const world_far_emissive_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/rtgi_emissive_prepare.wgsl",
+      defines: { RTGI_WORLD_PACKET: true, RTGI_WORLD_UPPER: true, RTGI_FAR_DIRECT: true },
+    },
+  },
+};
+const world_c0_far_emissive_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/rtgi_emissive_prepare.wgsl",
+      defines: { RTGI_WORLD_PACKET: true, RTGI_WORLD_SHARED_EMITTERS: true, RTGI_FAR_DIRECT: true },
+    },
+  },
+};
 const native_emissive_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { RTGI_FAR_DIRECT: true } },
+  },
+};
+const default_emissive_shader = {
   pipeline_shaders: { compute: { path: "gi/rtgi_emissive_prepare.wgsl" } },
 };
 const cache_emissive_shader = {
@@ -184,12 +205,15 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     this.prepare = pass("gi/src_world_prepare.wgsl", 8, 2);
     this.compact_config = {
       name: `${name}_compact`,
-      size: 7,
+      size: 13,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT,
     };
-    this.compact_finalize = pass("gi/src_world_compact_finalize.wgsl", 3, 2);
+    this.compact_finalize = pass("gi/src_world_compact_finalize.wgsl", 4, 2);
     this.emissive = pass("gi/rtgi_emissive_prepare.wgsl", 14, 1);
     this.emissive.shader_setup = level === 0 ? world_c0_emissive_shader : world_emissive_shader;
+    this.far_emissive = pass("gi/rtgi_emissive_prepare.wgsl", 15, 1);
+    this.far_emissive.shader_setup =
+      level === 0 ? world_c0_far_emissive_shader : world_far_emissive_shader;
     this.deposit = pass("gi/src_world_deposit.wgsl", 8, 1);
     this.feedback = {
       shader_setup: world_feedback_shader,
@@ -244,7 +268,7 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare, (g, f) =>
       launch(g, f, 0)
     );
-    this.compact_finalize.inputs = [this.uniform, compact_args, cache.ray_work];
+    this.compact_finalize.inputs = [this.uniform, compact_args, cache.ray_work, dispatch_args];
     this.compact_finalize.outputs = [compact_args, cache.ray_work];
     graph.add_pass(
       this.prepare_name + "_finalize_compact",
@@ -259,11 +283,20 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     this.emissive.inputs[12] = frame.prev_normal;
     this.emissive.inputs[13] = frame.history;
     this.emissive.outputs[0] = cache.ray_work;
+    this.emissive.inputs[14] = compact_args;
+    this.far_emissive.inputs = [...this.emissive.inputs];
+    this.far_emissive.outputs[0] = cache.ray_work;
+    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(compact_args), 28)
+    );
     graph.add_pass(
-      this.emissive_name,
+      this.emissive_name + "_far",
       RenderPassFlags.Compute,
-      this.emissive,
-      this.level === 0 ? (g, f) => launch(g, f, 3) : this.execute_trace
+      this.far_emissive,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(compact_args), 40)
     );
     this.add_shade(graph, cache, frame, frame.output);
     this.feedback.inputs = [
@@ -322,10 +355,29 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
         .get_physical_pass(frame_data.current_pass)
         .dispatch(Math.ceil(this.data[1] / 1024), 1, 1);
     this.emissive_pass = {
-      shader_setup: cache_mode ? cache_emissive_shader : native_emissive_shader,
+      shader_setup: cache_mode ? cache_emissive_shader : default_emissive_shader,
       inputs: Array(14),
       outputs: Array(1),
     };
+    if (!cache_mode) {
+      this.far_emissive_pass = {
+        shader_setup: native_emissive_shader,
+        inputs: Array(15),
+        outputs: Array(1),
+      };
+      this.far_dispatch_config = {
+        name: `${name}_far_dispatch`,
+        size: 12,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+      };
+      this.far_dispatch_pass = {
+        shader_setup: {
+          pipeline_shaders: { compute: { path: "gi/rtgi_far_batch_dispatch.wgsl" } },
+        },
+        inputs: Array(3),
+        outputs: Array(1),
+      };
+    }
   }
 
   add_passes(graph, cache, frame) {
@@ -346,6 +398,22 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     prepare[12] = frame.world_hashmaps;
     prepare[13] = frame.world_anchors;
     prepare[14] = frame.emitter_influence;
+    let far_args = null;
+    const indirect = (offset) => (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(far_args), offset);
+    if (!this.cache_mode) {
+      far_args = graph.create_buffer(this.far_dispatch_config);
+      this.far_dispatch_pass.inputs = [this.uniform, cache.ray_work, far_args];
+      this.far_dispatch_pass.outputs[0] = far_args;
+      graph.add_pass(
+        this.prepare_name + "_select",
+        RenderPassFlags.Compute,
+        this.far_dispatch_pass,
+        (g, f) => g.get_physical_pass(f.current_pass).dispatch(1, 1, 1)
+      );
+    }
     graph.add_pass(
       this.prepare_name,
       RenderPassFlags.Compute,
@@ -362,12 +430,24 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     emissive[12] = frame.prev_normal;
     emissive[13] = frame.history;
     this.emissive_pass.outputs[0] = cache.ray_work;
+    if (!this.cache_mode) {
+      emissive[14] = far_args;
+      this.far_emissive_pass.inputs = [...emissive];
+      this.far_emissive_pass.outputs = [...this.emissive_pass.outputs];
+    }
     graph.add_pass(
       this.emissive_name,
       RenderPassFlags.Compute,
       this.emissive_pass,
-      this.execute_trace
+      this.cache_mode ? this.execute_trace : indirect(24)
     );
+    if (!this.cache_mode)
+      graph.add_pass(
+        this.emissive_name + "_far",
+        RenderPassFlags.Compute,
+        this.far_emissive_pass,
+        indirect(36)
+      );
 
     this.add_shade(graph, cache, frame, frame.output);
 
@@ -415,7 +495,7 @@ export class SurfaceRadianceCache {
     };
     this.bin_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin.wgsl" } } },
-      inputs: Array(2),
+      inputs: Array(6),
       outputs: Array(1),
     };
     this.bin_emitters = (graph, frame_data) =>
@@ -465,7 +545,7 @@ export class SurfaceRadianceCache {
       graph.get_physical_pass(frame_data.current_pass).dispatch(CELL_COUNT / WORKGROUP_SIZE, 1, 1);
   }
 
-  begin_frame(graph, width, height, pixel_count, emissive_lights) {
+  begin_frame(graph, width, height, pixel_count, emissive_lights, compact_transforms) {
     this.params_data[0] = width;
     this.params_data[1] = height;
     this.params_data[2] = (SharedFrameInfoBuffer.get_frame_index() % 0x7fffffff) + 1;
@@ -494,6 +574,10 @@ export class SurfaceRadianceCache {
     this.bin_groups = Math.ceil(capacity / WORKGROUP_SIZE);
     this.bin_pass.inputs[0] = emissive_lights;
     this.bin_pass.inputs[1] = this.bin_pass.outputs[0] = this.ray_work;
+    this.bin_pass.inputs[2] = this.materials.params_gpu_buffer;
+    this.bin_pass.inputs[3] = this.materials.material_offsets_buffer;
+    this.bin_pass.inputs[4] = this.materials.material_palette_buffer;
+    this.bin_pass.inputs[5] = compact_transforms;
     graph.add_pass("surface_cache_upload_params", RenderPassFlags.GraphLocal, {}, this.upload);
     graph.add_pass("rtgi_emissive_bin", RenderPassFlags.Compute, this.bin_pass, this.bin_emitters);
   }

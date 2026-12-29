@@ -313,6 +313,13 @@ fn bvh_trace_closest(
     }
 }
 
+#if BVH_ANY_WITNESS
+// Private to the far projected-light variant. An actual tested triangle
+// is a conservative occlusion witness for subsequent coherent shadow rays.
+var<private> bvh_any_witness_vertices: vec3<u32>;
+var<private> bvh_any_witness_entity: u32;
+#endif
+
 fn bvh_trace_blas_any(
     ray_local: ptr<function, Ray>,
     mesh_asset_id: u32,
@@ -342,6 +349,9 @@ fn bvh_trace_blas_any(
             bvh_traversal_stats.triangle_tests += 1u;
 #endif
             if intersect_triangle_any(ray_local, v0, v1, v2) {
+#if BVH_ANY_WITNESS
+                bvh_any_witness_vertices = vec3<u32>(v0i,v1i,v2i);
+#endif
                 return true;
             }
         } else {
@@ -396,6 +406,9 @@ fn bvh_trace_any(ray: ptr<function, Ray>) -> bool {
                 var ray_local = bvh_build_local_ray(ray, entity_resolved);
 
                 if bvh_trace_blas_any(&ray_local, mesh_id) {
+#if BVH_ANY_WITNESS
+                    bvh_any_witness_entity = entity_resolved;
+#endif
                     return true;
                 }
             }
