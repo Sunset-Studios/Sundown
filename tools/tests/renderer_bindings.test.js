@@ -738,11 +738,32 @@ test("RTGI visibility dispatch is zero for empty and overflowing source lists", 
   const executor=new WgslExec(new WgslParser().parse(source));
   for(const count of [0,1,128,129]) {
     work[list*8]=count;
-    const args=new Uint32Array(6);
-    executor.dispatchWorkgroups("cs",1,{1:{0:new Uint32Array([855,460]),1:work,2:args}});
+    const args=new Uint32Array(12),fallback=new Uint32Array(4).fill(0xffffffff);
+    executor.dispatchWorkgroups("cs",1,{1:{0:new Uint32Array([855,460]),1:work,2:args,3:fallback}});
     const active=count>0&&count<=128;
-    assert.deepEqual([...args],[active?27:0,15,1,active?107:0,58,1]);
+    assert.deepEqual([...args],[active?27:0,29,1,active?107:0,58,1,active?32:0,11,1,active?32:0,64,1]);
+    assert.deepEqual([...fallback],[0,0,1,1]);
   }
+});
+
+test("SRC far witness atlas maps all upper cascade slots without aliasing", () => {
+  const helper=readFileSync("assets/engine/shaders/gi/src_far_probe_common.wgsl","utf8");
+  const source=`${src_common}
+${helper}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    @compute @workgroup_size(1) fn check(){
+      for(var level=1u;level<=3u;level++){
+        let start=src_far_upper_index(level,0u);
+        let end=src_far_upper_index(level,src_max_probes(level)-1u);
+        result[(level-1u)*4u]=start;result[(level-1u)*4u+1u]=end;
+        result[(level-1u)*4u+2u]=src_far_upper_level(start);result[(level-1u)*4u+3u]=src_far_upper_level(end);
+      }
+      let coord=src_far_witness_coord(22527u,SRC_FAR_PROBE_WITNESSES);
+      result[12]=u32(coord.x);result[13]=u32(coord.y);
+    }`;
+  const result=new Uint32Array(14);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check",1,{0:{0:result}});
+  assert.deepEqual([...result],[0,16383,1,1,16384,20479,2,2,20480,22527,3,3,3327,87]);
 });
 
 test("RTGI planar shells respond to foreshortening and bound horizon coarsening", () => {

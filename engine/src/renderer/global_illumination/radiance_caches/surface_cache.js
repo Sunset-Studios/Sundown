@@ -205,7 +205,7 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     this.prepare = pass("gi/src_world_prepare.wgsl", 8, 2);
     this.compact_config = {
       name: `${name}_compact`,
-      size: 13,
+      size: 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT,
     };
     this.compact_finalize = pass("gi/src_world_compact_finalize.wgsl", 4, 2);
@@ -215,6 +215,7 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
     this.far_emissive.shader_setup =
       level === 0 ? world_c0_far_emissive_shader : world_far_emissive_shader;
     this.deposit = pass("gi/src_world_deposit.wgsl", 8, 1);
+    this.witness = pass("gi/src_far_world_witness.wgsl", 11, 1);
     this.feedback = {
       shader_setup: world_feedback_shader,
       inputs: Array(9),
@@ -277,6 +278,27 @@ export class WorldProbeTraceBatch extends RayTraceBatch {
       (g, f) => launch(g, f, 9)
     );
     this.add_trace(graph, cache, frame);
+    if (this.level > 0) {
+      this.witness.inputs = [
+        this.uniform,
+        probes,
+        counter,
+        anchors,
+        cache.ray_work,
+        stage,
+        cache.params,
+        frame.emissive_lights,
+        frame.blas_directory,
+        frame.index_buffer,
+        frame.far_probe_witnesses,
+      ];
+      this.witness.outputs[0] = frame.far_probe_witnesses;
+      graph.add_pass(this.trace_name + "_witness", RenderPassFlags.Compute, this.witness, (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(compact_args), 52)
+      );
+    }
     for (let i = 0; i < 10; i++) this.emissive.inputs[i] = this.trace_pass.inputs[i];
     this.emissive.inputs[10] = frame.emissive_lights;
     this.emissive.inputs[11] = frame.motion;
