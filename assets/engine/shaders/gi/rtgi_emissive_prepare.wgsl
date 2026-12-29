@@ -471,6 +471,30 @@ fn rtgi_maybe_emissive(tri: vec4<u32>) -> bool {
     return rtgi_membership_bit(h & RTGI_EMITTER_MEMBERSHIP_MASK) && rtgi_membership_bit(hash(h ^ 0x9e3779b9u) & RTGI_EMITTER_MEMBERSHIP_MASK);
 }
 
+#if RTGI_FAR_DIRECT
+fn rtgi_far_list_word(word:u32) -> u32 {
+    let base = rtgi_far_list_base(arrayLength(&ray_work));
+    let record=ray_work[base+(word>>3u)];
+    return select(record.a[word&3u],record.b[word&3u],(word&4u)!=0u);
+}
+fn rtgi_far_primary_suppression(traced:RTGIRayWork,origin:vec3<f32>) -> f32 {
+    let count = rtgi_far_list_word(0u);
+    if count == 0u || count>RTGI_FAR_LIST_CAP || !rtgi_maybe_emissive(traced.a) {return 0.0;}
+    for (var j=0u;j<count;j++) {
+        let light = emitters.lights[rtgi_far_list_word(j+1u)];
+        if any(light.triangle!=traced.a) {continue;}
+        let support=rtgi_far_support(light.position_radius.xyz-origin,params.max_ray_length);
+        if support<=0.0 {return 0.0;}
+        let base=rtgi_far_vertex_base(arrayLength(&ray_work))+j*2u;
+        let v0=bitcast<vec3<f32>>(ray_work[base].a.xyz)-origin;
+        let v1=bitcast<vec3<f32>>(ray_work[base].b.xyz)-origin;
+        let v2=bitcast<vec3<f32>>(ray_work[base+1u].a.xyz)-origin;
+        return support*rtgi_far_reach(v0,v1,v2,params.max_ray_length);
+    }
+    return 0.0;
+}
+#endif
+
 @compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
 #if RTGI_WORLD_SHARED_EMITTERS
@@ -518,6 +542,12 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let sequence = receiver.b.w;
     let upper = WORLD_UPPER;
     let deferred = traced.a.x == RTGI_WORLD_DEFERRED;
+    var far_suppression=0.0;
+#if RTGI_FAR_DIRECT
+    if !deferred {
+        far_suppression=rtgi_far_primary_suppression(traced,origin);
+    }
+#endif
     if upper && !rtgi_maybe_emissive(traced.a) {ray_work[output_index] = result;return;}
     if !cache && !world && deferred {
         let choice = rtgi_select_emitter(origin,normal,0u,traced,normal,true,true,true,false);
@@ -535,6 +565,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     choice = rtgi_select_emitter(origin,normal,emitter_seed,traced,primary,!cache,!cache && !world,false,upper);
 #endif
     if choice.index == INVALID_IDX && !upper {
+        result.b.w = bitcast<u32>(1.0-far_suppression);
         ray_work[output_index] = result;
         return;
     }
@@ -547,6 +578,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     if hit_pdf > 0.0 {
         result.b.w = bitcast<u32>(mix(1.0, rtgi_primary_weight(hit_pdf, primary_pdf, samples) * (1.0 - choice.hit_local), choice.hit_support));
     }
+    result.b.w = bitcast<u32>(max(0.0,bitcast<f32>(result.b.w)-far_suppression));
     if upper {ray_work[output_index] = result;return;}
     var total = 0.0;
     var selected_frac = 0.0;

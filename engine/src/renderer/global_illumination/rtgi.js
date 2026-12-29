@@ -36,6 +36,11 @@ const cascade_metrics = [
 const merge_shader = { pipeline_shaders: { compute: { path: "gi/src_merge.wgsl" } } };
 const merge_c0_shader = { pipeline_shaders: { compute: { path: "gi/src_merge_c0.wgsl" } } };
 const resolve_shader = { pipeline_shaders: { compute: { path: "gi/src_resolve.wgsl" } } };
+const far_receiver_resolve_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_far_receiver.wgsl", defines: { RTGI_FAR_RESOLVE: true } },
+  },
+};
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/src_shade.wgsl" } } };
 
 /** Full-rate world-space Split Radiance Cascades with a recurrent multibounce cache. */
@@ -344,12 +349,41 @@ export class RTGI {
     this.debug_level = -1;
     this.debug_pass = { shader_setup: cascade_debug_shader, inputs: Array(10), outputs: Array(1) };
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
+    this.far_visibility_dispatch_config = {
+      name: "rtgi_far_visibility_dispatch",
+      size: 6,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    };
+    this.far_visibility_dispatch_pass = {
+      shader_setup: {
+        pipeline_shaders: { compute: { path: "gi/rtgi_far_visibility_dispatch.wgsl" } },
+      },
+      inputs: Array(3),
+      outputs: Array(1),
+    };
+    this.far_pair_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_far_pair.wgsl" } } },
+      inputs: Array(2),
+      outputs: Array(1),
+    };
+    this.far_coarse_config = { ...this.raw_config, name: "rtgi_far_coarse" };
+    this.far_direct_config = { ...this.raw_config, name: "rtgi_far_direct" };
+    this.far_coarse_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_far_receiver.wgsl" } } },
+      inputs: Array(15),
+      outputs: Array(1),
+    };
+    this.far_resolve_pass = {
+      shader_setup: far_receiver_resolve_shader,
+      inputs: Array(16),
+      outputs: Array(1),
+    };
     this.resolve_c0_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_resolve_c0_atlas.wgsl" } } },
       inputs: Array(5),
       outputs: Array(1),
     };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(11), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(13), outputs: Array(1) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
@@ -536,7 +570,14 @@ export class RTGI {
     this.bind_interval_history(graph, pixel_count);
     this.add_emitter_influence(graph, frame);
     this.add_probe_init(graph, frame);
-    this.radiance_cache.begin_frame(graph, width, height, pixel_count, emissive_lights);
+    this.radiance_cache.begin_frame(
+      graph,
+      width,
+      height,
+      pixel_count,
+      emissive_lights,
+      compact_transforms
+    );
     graph.add_pass("rtgi_src_copy_capacity_mode", RenderPassFlags.GraphLocal, {}, (g, f, e) => {
       e.copyBufferToBuffer(
         g.get_physical_buffer(frame.baseline_c0_counter).buffer,
@@ -1089,6 +1130,70 @@ export class RTGI {
       this.dispatch_merge_c0
     );
 
+    this.far_coarse_config.width = Math.ceil(this.raw_config.width / 4);
+    this.far_coarse_config.height = Math.ceil(this.raw_config.height / 4);
+    this.far_coarse_config.force = this.raw_config.force;
+    this.far_direct_config.width = this.raw_config.width;
+    this.far_direct_config.height = this.raw_config.height;
+    this.far_direct_config.force = this.raw_config.force;
+    this.far_pair_pass.inputs = [this.radiance_cache.ray_work, frame.emissive_lights];
+    this.far_pair_pass.outputs[0] = this.radiance_cache.ray_work;
+    graph.add_pass("rtgi_far_pair", RenderPassFlags.Compute, this.far_pair_pass, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch(2, 1, 1)
+    );
+    const coarse = graph.create_image(this.far_coarse_config);
+    const direct = graph.create_image(this.far_direct_config);
+    const common = [
+      this.radiance_cache.params,
+      this.radiance_cache.ray_work,
+      frame.tlas_bounds,
+      frame.tlas_info,
+      frame.blas_nodes,
+      frame.blas_directory,
+      frame.compact_transforms,
+      frame.index_buffer,
+      this.radiance_cache.entity_index_lookup,
+      frame.emissive_lights,
+      frame.depth,
+      frame.normal,
+      frame.motion,
+      frame.albedo,
+    ];
+    const visibility_args = graph.create_buffer(this.far_visibility_dispatch_config);
+    this.far_visibility_dispatch_pass.inputs = [
+      this.radiance_cache.params,
+      this.radiance_cache.ray_work,
+      visibility_args,
+    ];
+    this.far_visibility_dispatch_pass.outputs[0] = visibility_args;
+    graph.add_pass(
+      "rtgi_far_visibility_dispatch",
+      RenderPassFlags.Compute,
+      this.far_visibility_dispatch_pass,
+      (g, f) => g.get_physical_pass(f.current_pass).dispatch(1, 1, 1)
+    );
+    this.far_coarse_pass.inputs = [...common, coarse, visibility_args];
+    this.far_coarse_pass.outputs[0] = coarse;
+    graph.add_pass(
+      "rtgi_far_coarse_visibility",
+      RenderPassFlags.Compute,
+      this.far_coarse_pass,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(visibility_args), 0)
+    );
+    this.far_resolve_pass.inputs = [...common, coarse, direct, visibility_args];
+    this.far_resolve_pass.outputs[0] = direct;
+    graph.add_pass(
+      "rtgi_far_receiver_resolve",
+      RenderPassFlags.Compute,
+      this.far_resolve_pass,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(visibility_args), 12)
+    );
     const resolve_c0 = this.resolve_c0_pass.inputs;
     resolve_c0[0] = this.hashmaps;
     resolve_c0[1] = this.probes;
@@ -1116,6 +1221,8 @@ export class RTGI {
     shade[8] = this.radiance_cache.params;
     shade[9] = this.radiance_cache.cells;
     shade[10] = frame.emitter_influence;
+    shade[11] = direct;
+    shade[12] = this.radiance_cache.ray_work;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,

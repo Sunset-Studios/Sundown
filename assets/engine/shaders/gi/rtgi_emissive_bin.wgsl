@@ -1,9 +1,14 @@
 #include "common.wgsl"
+#include "acceleration_common.wgsl"
 #include "lighting_common.wgsl"
 #include "gi/rtgi_emissive_common.wgsl"
 
 @group(1) @binding(0) var<storage, read> emitters: EmissiveLightsBuffer;
 @group(1) @binding(1) var<storage, read_write> reservoirs: array<atomic<u32>>;
+@group(1) @binding(2) var<storage,read> material_params: array<StandardMaterialParams>;
+@group(1) @binding(3) var<storage,read> material_table_offset: array<u32>;
+@group(1) @binding(4) var<storage,read> material_palette: array<u32>;
+@group(1) @binding(5) var<storage,read> compact_transforms: array<RayInstanceTransform>;
 
 // Keep the strongest triangles without slot collisions or frame-wide random
 // changes in proposal support. Break power ties by persistent triangle identity.
@@ -14,6 +19,27 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let light = emitters.lights[index];
+    if light.normal_area.w >= 16.0 && light.radiance_weight.w >= 128.0 {
+        let section = u32(vertex_section_index(vertex_buffer[light.triangle.y]));
+        let material = material_params[material_palette[material_table_offset[light.triangle.x] + section]];
+        if material.texture_flags1.x == 0.0 && material.texture_flags2.w == 0.0 {
+            let list_base = rtgi_far_list_base(arrayLength(&reservoirs) / 8u) * 8u;
+            let slot = atomicAdd(&reservoirs[list_base],1u);
+            if slot < RTGI_FAR_LIST_CAP {
+                atomicStore(&reservoirs[list_base + slot + 1u],index);
+                let base = (rtgi_far_vertex_base(arrayLength(&reservoirs) / 8u) + slot * 2u) * 8u;
+                let tr = compact_transforms[light.triangle.x];
+                let v0 = bitcast<vec3<u32>>(transform_local_point_from_instance(tr,vertex_position(vertex_buffer[light.triangle.y])));
+                let v1 = bitcast<vec3<u32>>(transform_local_point_from_instance(tr,vertex_position(vertex_buffer[light.triangle.z])));
+                let v2 = bitcast<vec3<u32>>(transform_local_point_from_instance(tr,vertex_position(vertex_buffer[light.triangle.w])));
+                for (var j = 0u; j < 3u; j++) {
+                    atomicStore(&reservoirs[base + j],v0[j]);
+                    atomicStore(&reservoirs[base + 4u + j],v1[j]);
+                    atomicStore(&reservoirs[base + 8u + j],v2[j]);
+                }
+            }
+        }
+    }
     let membership = arrayLength(&reservoirs) - (RTGI_EMITTER_RECORDS + RTGI_EMITTER_GRIDS + RTGI_EMITTER_MEMBERSHIP_RECORDS) * RTGI_EMITTER_RECORD_WORDS;
     let h = rtgi_emitter_triangle_hash(light.triangle);
     let b0 = h & RTGI_EMITTER_MEMBERSHIP_MASK;

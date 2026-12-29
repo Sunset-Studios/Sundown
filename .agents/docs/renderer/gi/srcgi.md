@@ -216,6 +216,16 @@ Construction experiments in `src_common.wgsl` require rerunning `node tools/shad
 - `SRC_FORCE_LOD = 0..15` isolates one shell. Default `-1` uses distance.
 - `SRC_UNIT_RADIANCE = true` replaces primary deposits with white at real hit distances, suppresses guided deposits and displays half the reconstructed irradiance without history or repair. Expect uniform mid-gray with missing support in magenta. Default `false`.
 
+### Receiver-space distant direct emission
+
+Uniform-material broad emitters are collected into a bounded 128-triangle list (area at least 16, luminance-area power at least 128). The compact records store exact world-space vertices. The same near/far support complement and finite ray reach are used when removing only matched emitted radiance from native and world interval rays; cache rays retain their original full transport. Empty or overflowing lists select the original lean native and world-packet emissive shaders and dispatch no receiver visibility work. Native and world surface types use the same direct transport, independently of probe ownership or camera LOD.
+
+The direct field uses actual receiver positions on a finer screen shading lattice, separate from RC angular and spatial reconstruction. The reconstruction gathers only compatible surfaces with sufficient support; otherwise it evaluates local visibility directly. For ambiguous non-oblique depth edges, a short camera-direction BVH check validates the local geometric normal and position before direct visibility. This is sparse deterministic direct shading, not a spatial or temporal denoiser. The direct result is added to the residual RC irradiance before any fallback that blends with the full surface cache.
+
+Mutually preferred, convex coplanar triangles of the same uniform radiance form a quad only where both original triangles have full far support and trace reach. Other triangles retain independent integration. Source geometry is clipped against the receiver horizon and integrated as a spherical polygon. Positive triangle and tensor-product quad quadrature discover actual opaque blocker witnesses. Up to two witnesses are clipped in receiver-relative emitter-plane coordinates including their depth plane; inclusion-exclusion avoids double-counting overlapping blockers. When more witnesses are encountered, use the deterministic positive quadrature estimate rather than assuming that the selected witnesses cover arbitrary complex geometry. A fully covering blocker can be proven by testing all source vertices, avoiding redundant traversal. This is approximate visibility for arbitrary thin occluders between witness rays, not a guarantee of exact visibility.
+
+The GPU invariant fixture `tools/tests/rtgi_far_polygon_gpu.cjs` executes the actual clipping helpers on the backend, tests both triangulation diagonals, a half-plane split, an occluder depth plane before/behind the emitter and a narrow clipped strip. Run via `node_modules/.bin/electron tools/tests/rtgi_far_polygon_gpu.cjs`. The CPU WGSL interpreter does not accurately evaluate the private polygon arrays, so the native test is intentional.
+
 ### Stage 5: Coarse-to-Fine Cascade Merging (`rtgi_src_merge_3`, `2`, `1`)
 `src_merge.wgsl` runs for `level = 3`, then `2`, then `1`, dispatched indirectly with **1 workgroup of 64 threads per allocated probe** (`PROBE_DISPATCH_OFFSET`):
 
