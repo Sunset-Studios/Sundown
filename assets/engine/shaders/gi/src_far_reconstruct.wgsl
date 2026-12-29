@@ -33,45 +33,76 @@ fn src_far_native(pixel: vec2<i32>, size: vec2<u32>, receiver: FarReceiver) -> v
     let coords = src_probe_coords(position,0u,key);var base = vec3<i32>(floor(coords));base[x] = i32(floor(coords[x] - 0.5));base[y] = i32(floor(coords[y] - 0.5));
     let f = vec2<f32>(fract(coords[x] - 0.5),fract(coords[y] - 0.5));var sum = vec3<f32>(0.0);var support = 0.0;
     for (var k = 0u; k < 4u; k++) {
-        var grid = base;grid[x] += i32(k & 1u);grid[y] += i32(k >> 1u);let slot = src_lookup_local(0u,grid,key);
+        var grid = base;grid[x]   += i32(k & 1u);grid[y]   += i32(k >> 1u);let slot = src_lookup_local(0u,grid,key);
         if slot == INVALID_IDX {continue;}
         let value = textureLoad(c0_direct,vec2<i32>(i32(slot % 256u),i32(slot / 256u)),0);
         if value.w <= 0.0 {continue;}
         let w = vec2<f32>(1.0) - abs(vec2<f32>(f32(k & 1u),f32(k >> 1u)) - f);
-        sum += value.rgb * w.x * w.y;support += w.x * w.y;
+        sum   += value.rgb * w.x * w.y;support   += w.x * w.y;
     }
     if support >= 0.75 {return vec4<f32>(sum / support,2.0);}
     return vec4<f32>(0.0);
 }
+// A sample is accepted only when its reconstructed world point and normal
+// agree with the receiver's surface. No cross-surface interpolation.
+fn compatible_far_sample(index: vec2<i32>, size: vec2<u32>, receiver: FarReceiver, tolerance: f32) -> vec4<f32> {
+    let sample = textureLoad(coarse_texture,index,0);
+    if sample.w <= 0.0 {return vec4<f32>(0.0);}
+    let p = far_sample_pixel(index,size);
+    let n = textureLoad(normal_texture,p,0);
+    if dot(safe_normalize(n.xyz),receiver.normal) < 0.98 {return vec4<f32>(0.0);}
+    let depth = textureLoad(depth_texture,p,0).r;
+    let other = visibility_reconstruct_corrected_position(coord_to_uv(p,size),depth,textureLoad(motion_texture,p,0).z,u32(frame_info.view_index));
+    let delta = other - receiver.position;
+    if abs(dot(delta,receiver.geometric)) > tolerance {return vec4<f32>(0.0);}
+    return sample;
+}
 fn far_reconstruct(pixel: vec2<i32>, size: vec2<u32>, receiver: FarReceiver) -> vec4<f32> {
     let coords = (vec2<f32>(pixel) - f32(FAR_RATE / 2u)) / f32(FAR_RATE);
-    let base = vec2<i32>(floor(coords));
-    let f = fract(coords);
+    let base = vec2<i32>(floor(coords));let f = fract(coords);
     let dimensions = vec2<i32>(textureDimensions(coarse_texture));
-    var energy = vec3<f32>(0.0);
-    var total = 0.0;
+    var energy = vec3<f32>(0.0);var total = 0.0;var count = 0u;
+    var lo = vec3<f32>(1e10);var hi = vec3<f32>(0.0);
     let camera = view_buffer[u32(frame_info.view_index)].view_position.xyz;
     let tolerance = max(0.005,0.002 * length(receiver.position - camera));
     for (var i = 0u; i < 4u; i++) {
         let offset = vec2<i32>(i32(i & 1u),i32(i >> 1u));
         let index = clamp(base + offset,vec2<i32>(0),dimensions - 1);
-        let sample = textureLoad(coarse_texture,index,0);
+        let sample = compatible_far_sample(index,size,receiver,tolerance);
         if sample.w <= 0.0 {continue;}
-        let p = far_sample_pixel(index,size);
-        let n = textureLoad(normal_texture,p,0);
-        if dot(safe_normalize(n.xyz),receiver.normal) < 0.98 {continue;}
-        let depth = textureLoad(depth_texture,p,0).r;
-        let other = visibility_reconstruct_corrected_position(coord_to_uv(p,size),depth,textureLoad(motion_texture,p,0).z,u32(frame_info.view_index));
-        let delta = other - receiver.position;
-        if abs(dot(delta,receiver.geometric)) > tolerance {continue;}
         let w = vec2<f32>(1.0) - abs(vec2<f32>(offset) - f);
-        energy   += sample.rgb * w.x * w.y;
-        total   += w.x * w.y;
+        let weight = w.x * w.y;
+        energy += sample.rgb * weight;total += weight;
+        if weight > 0.0 {count++;lo = min(lo,sample.rgb);hi = max(hi,sample.rgb);}
     }
-    // Low-support reconstruction is not a valid geometric estimate at silhouettes.
     let components = abs(receiver.normal);
     let slope = min(components.x,min(components.y,components.z)) <= 0.0001 && max(components.x,max(components.y,components.z)) < 0.999;
     if total >= 0.5 && (receiver.planar || slope || total >= 0.95) {return vec4<f32>(energy / total,1.0);}
+    // If a partial same-surface stencil independently agrees on irradiance,
+    // use its normalized support instead of issuing identical visibility
+    // queries on nearby curved or thin receivers.
+    let agree = all(hi - lo <= vec3<f32>(0.015) + hi * 0.075);
+    if count >= 2u && total >= 0.25 && agree {return vec4<f32>(energy / total,1.0);}
+    // A neighboring sample can corroborate a sparse initial stencil. Keep
+    // the search one coarse texel wider and reject discontinuous illumination.
+    if count > 0u {
+        for (var y = -1; y <= 2; y++) {
+            for (var x = -1; x <= 2; x++) {
+                if x >= 0 && x <= 1 && y >= 0 && y <= 1 {continue;}
+                let index = base + vec2<i32>(x,y);
+                if any(index < vec2<i32>(0)) || any(index >= dimensions) {continue;}
+                let dist = length(vec2<f32>(index) - coords);
+                if dist > 1.35 {continue;}
+                let value = compatible_far_sample(index,size,receiver,tolerance);
+                if value.w <= 0.0 {continue;}
+                lo = min(lo,value.rgb);hi = max(hi,value.rgb);
+                let w = max(0.0,1.0 - dist / 1.35) * 0.25;
+                if w <= 0.0 {continue;}
+                energy += value.rgb * w;total += w;count++;
+            }
+        }
+        if count >= 2u && total >= 0.25 && all(hi - lo <= vec3<f32>(0.015) + hi * 0.075) {return vec4<f32>(energy / total,1.0);}
+    }
     return vec4<f32>(0.0);
 }
 

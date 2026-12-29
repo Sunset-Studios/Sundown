@@ -668,33 +668,73 @@ test("RTGI distant direct transport partitions near support and fades at the exa
   assert.deepEqual([...result], [0, 1, 1, 0.5, 0, 128, 256]);
 });
 
-test("RTGI far source quadrature has positive symmetric weights and exact quadratic moments", () => {
+test("RTGI far residual angular strata cover 2D cells and all fine-axis intervals", () => {
   const shader = readFileSync(
     new URL("../../assets/engine/shaders/gi/rtgi_far_receiver.wgsl", import.meta.url),
     "utf8"
   );
-  const rule = shader.slice(shader.indexOf("const FAR_BARY"), shader.indexOf("const FAR_POLY_CAP"));
+  const rule = shader.slice(
+    shader.indexOf("const FAR_SOURCE_STRATA"),
+    shader.indexOf("fn far_residual_visibility")
+  );
   const source = `
     ${rule}
-    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
-    @compute @workgroup_size(1) fn check() {
-      for(var i=0u;i<7u;i++) {
-        let p = FAR_BARY[i];
-        let w = FAR_WEIGHT[i];
-        result[0] += w;
-        result[1] += w*p.x;
-        result[2] += w*p.y;
-        result[3] += w*p.x*p.x;
-        result[4] += w*p.y*p.y;
-        result[5] += w*p.x*p.y;
-        result[6] += f32(w > 0.0 && p.x > 0.0 && p.y > 0.0 && p.x+p.y < 1.0);
+    @group(0) @binding(0) var<storage,read_write> result:array<f32>;
+    @compute @workgroup_size(1) fn check(){
+      let weight=1.0/f32(FAR_SOURCE_STRATA*FAR_SOURCE_STRATA);
+      for(var y=0u;y<FAR_SOURCE_STRATA;y++){
+        for(var x=0u;x<FAR_SOURCE_STRATA;x++){
+          let q=far_source_stratum(x,y);
+          let p=far_triangle_stratum(q);
+          result[0]+=weight;
+          result[1]+=weight*q.x;result[2]+=weight*q.y;
+          result[3]+=weight*q.x*q.x;result[4]+=weight*q.y*q.y;
+          result[5]+=weight*q.x*q.y;
+          result[6]+=weight*p.x;result[7]+=weight*p.y;
+          result[8]+=f32(p.x>0.0 && p.y>0.0 && p.x+p.y<1.0);
+          result[9]+=f32(u32(floor(q.x*f32(FAR_SOURCE_STRATA)))==x && u32(floor(q.y*f32(FAR_SOURCE_STRATA)))==y);
+          let i=y*FAR_SOURCE_STRATA+x;
+          result[10u+i*2u]=q.x;result[11u+i*2u]=q.y;
+        }
       }
     }`;
-  const result = new Float32Array(7);
+  const result = new Float32Array(42);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
-  [1, 1/3, 1/3, 1/6, 1/6, 1/12, 7].forEach((expected, i) => {
-    assert.ok(Math.abs(result[i]-expected) < 1e-6, `moment ${i}: ${result[i]}`);
+  [1, 0.5, 0.5, 341 / 1024, 341 / 1024].forEach((expected, i) => {
+    assert.ok(Math.abs(result[i] - expected) < 1e-6, `square moment ${i}: ${result[i]}`);
   });
+  assert.ok(Math.abs(result[6] - 1 / 3) < 0.01);
+  assert.ok(Math.abs(result[7] - 1 / 3) < 0.01);
+  assert.ok(Math.abs(result[5] - 0.25) < 0.005);
+  assert.ok(Math.abs(result[6] - result[7]) < 0.002);
+  assert.equal(result[8], 16);
+  assert.equal(result[9], 16);
+  const points = Array.from({length:16}, (_,i)=>[result[10+i*2],result[11+i*2]]);
+  for(const axis of [0,1]) {
+    assert.equal(new Set(points.map(p=>Math.floor(p[axis]*16))).size,16);
+  }
+  // Compare half-plane (straight shadow edge) integration with the exact
+  // projected square and triangular uniform-area CDFs, independent of scenes.
+  const square = (z,a,b) => {
+    z -= Math.min(a,0)+Math.min(b,0);
+    [a,b]=[Math.abs(a),Math.abs(b)].sort((x,y)=>x-y);
+    if(a<1e-9)return z/b;
+    if(z<=a)return z*z/(2*a*b);
+    if(z<=b)return (z-a*0.5)/b;
+    return 1-(a+b-z)**2/(2*a*b);
+  };
+  const triangle = (z,a,b) => {
+    const [lo,mid,hi]=[0,a,b].sort((x,y)=>x-y);
+    return z<=mid?(z-lo)**2/((hi-lo)*(mid-lo)||1):1-(hi-z)**2/((hi-lo)*(hi-mid)||1);
+  };
+  const bary = points.map(([x,y])=>[Math.sqrt(x)*(1-y),Math.sqrt(x)*y]);
+  for(let i=0;i<48;i++){
+    const angle=Math.PI*i/48,a=Math.cos(angle),b=Math.sin(angle);
+    for(const [samples,cdf] of [[points,square],[bary,triangle]]){
+      const quantiles=samples.map(([x,y])=>cdf(a*x+b*y,a,b)).sort((x,y)=>x-y);
+      quantiles.forEach((q,j)=>assert.ok(Math.abs(q-(j+0.5)/16)<0.09,`angular quantile ${i}/${j}: ${q}`));
+    }
+  }
 });
 
 test("RTGI far batch dispatch selects exactly one shader and preserves overflow fallback", () => {

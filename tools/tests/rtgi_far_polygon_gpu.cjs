@@ -14,10 +14,16 @@ const contour =
   s.slice(s.indexOf("var<private> angular_witnesses"), s.indexOf("fn angular_prepare")) +
   s.slice(s.indexOf("fn angular_prepare_geometry"), s.indexOf("fn angular_union_integral")) +
   s.slice(proof_start, s.indexOf("// Reproject each shared actual triangle", proof_start));
+const residual = s.slice(
+  s.indexOf("fn far_residual_visibility"),
+  s.indexOf("// Integrate the independently reconstructed RC geometry")
+);
 const neighbor = fs.readFileSync(
   path.resolve(__dirname, "../../assets/engine/shaders/gi/src_far_opaque_geometry.wgsl"),
   "utf8"
 );
+const emitterCommon = fs.readFileSync(path.resolve(__dirname,"../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl"),"utf8");
+const identity = emitterCommon.slice(emitterCommon.indexOf("fn rtgi_far_identity_before"));
 const source = `
 const INVALID_IDX=0xffffffffu;
 struct MeshDirectoryEntry{first_vertex:u32,first_index:u32,primitive_count:u32};
@@ -30,6 +36,8 @@ fn safe_normalize(v:vec3<f32>)->vec3<f32>{return v/max(length(v),1e-9);}
 struct EmitterTriangle{v0:vec3<f32>,v1:vec3<f32>,v2:vec3<f32>,v3:vec3<f32>,quad:bool};
 ${helpers}
 ${contour}
+${residual}
+${identity}
 fn add_triangle(a:vec3<f32>,b:vec3<f32>,c:vec3<f32>){
  let i=angular_count*4u;angular_count++;
  let ab=cross(a,b);let bc=cross(b,c);let ca=cross(c,a);let det=dot(ab,c);
@@ -121,6 +129,18 @@ add_triangle(vec3<f32>(2.8723108693,0.6141775194,24.1983079685),vec3<f32>(2.8723
 far_polygon_begin(q27,n);let measure27=far_integral(n);result[27]=angular_union_prepared(q27,n,(1u<<angular_count)-1u)/measure27;
 result[28]=f32(angular_prepare_geometry(vec3<f32>(-1,-1,0.00005),vec3<f32>(1,-1,0.00005),vec3<f32>(0,1,0.00005),0u));
 result[29]=f32(angular_prepare_geometry(vec3<f32>(-1,-1,0.0002),vec3<f32>(1,-1,0.0002),vec3<f32>(0,1,0.0002),0u));
+// Unresolved angular visibility must come from measured residual mass.
+result[30]=far_residual_visibility(0.5,0.0,1.0);
+result[31]=far_residual_visibility(0.5,0.25,1.0);
+result[32]=far_residual_visibility(0.5,1.0,1.0);
+result[33]=far_residual_visibility(0.5,0.0,0.0);
+let idA=vec4<u32>(7u,20u,30u,40u);let idB=vec4<u32>(7u,20u,30u,41u);
+let idC=vec4<u32>(7u,19u,31u,40u);let idD=vec4<u32>(8u,0u,0u,0u);
+result[34]=f32(rtgi_far_identity_before(idA,idB));result[35]=f32(rtgi_far_identity_before(idB,idA));
+result[36]=f32(rtgi_far_identity_before(idC,idA));result[37]=f32(rtgi_far_identity_before(idA,idD));
+result[38]=f32(rtgi_far_identity_before(idA,idA));
+result[39]=f32(select(idB.w,idA.w,rtgi_far_identity_before(idA,idB)));
+result[40]=f32(select(idA.w,idB.w,rtgi_far_identity_before(idB,idA)));
 }`;
 const server = http.createServer((q, r) => r.end("<html>test</html>"));
 app
@@ -130,7 +150,7 @@ app
     const w = new BrowserWindow({ show: false });
     await w.loadURL("http://127.0.0.1:" + server.address().port);
     const result = await w.webContents.executeJavaScript(
-      `(async()=>{const adapter=await navigator.gpu.requestAdapter(),d=await adapter.requestDevice();const m=d.createShaderModule({code:${JSON.stringify(source)}});const p=await d.createComputePipelineAsync({layout:'auto',compute:{module:m,entryPoint:'cs'}});const o=d.createBuffer({size:120,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),r=d.createBuffer({size:120,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});const e=d.createCommandEncoder(),pass=e.beginComputePass();pass.setPipeline(p);pass.setBindGroup(0,d.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:o}}]}));pass.dispatchWorkgroups(1);pass.end();e.copyBufferToBuffer(o,0,r,0,120);d.queue.submit([e.finish()]);await r.mapAsync(GPUMapMode.READ);return Array.from(new Float32Array(r.getMappedRange()))})()`
+      `(async()=>{const adapter=await navigator.gpu.requestAdapter(),d=await adapter.requestDevice();const m=d.createShaderModule({code:${JSON.stringify(source)}});const p=await d.createComputePipelineAsync({layout:'auto',compute:{module:m,entryPoint:'cs'}});const o=d.createBuffer({size:164,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC}),r=d.createBuffer({size:164,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});const e=d.createCommandEncoder(),pass=e.beginComputePass();pass.setPipeline(p);pass.setBindGroup(0,d.createBindGroup({layout:p.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:o}}]}));pass.dispatchWorkgroups(1);pass.end();e.copyBufferToBuffer(o,0,r,0,164);d.queue.submit([e.finish()]);await r.mapAsync(GPUMapMode.READ);return Array.from(new Float32Array(r.getMappedRange()))})()`
     );
     console.log(JSON.stringify(result));
     if (
@@ -152,7 +172,12 @@ app
       Math.abs(result[26] - 0.0291217716215) > 1e-5 ||
       Math.abs(result[27] - 0.0251445888063) > 1e-5 ||
       result[28] !== 0 ||
-      result[29] !== 1
+      result[29] !== 1 ||
+      result[30] !== 0 ||
+      result[31] !== 0.125 ||
+      result[32] !== 0.5 ||
+      result[33] !== 0.5 ||
+      JSON.stringify(result.slice(34)) !== JSON.stringify([1,0,1,1,0,40,40])
     )
       throw Error("polygon invariants");
     app.exit(0);
