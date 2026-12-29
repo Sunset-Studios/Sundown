@@ -3232,6 +3232,8 @@ test("SSR builds a current-depth nearest hierarchy with per-mip view dependencie
     {
       GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2 },
       RenderPassFlags: { Compute: 1 },
+      ssr_emissive_shader: {},
+      ssr_emissive_coarse_shader: {},
     }
   );
   const passes = [];
@@ -3402,4 +3404,50 @@ test("indirect compute tasks retain argument-buffer graph dependencies in either
     ["direct", []],
     ["direct", 2, 3, 4],
   ]);
+});
+
+
+test("specular RC witness tags select only the source, reciprocal partner, or generic observations", () => {
+  const source = readFileSync(
+    "assets/engine/shaders/reflections/rtgi_reflection_emissive.wgsl",
+    "utf8"
+  );
+  const begin = source.indexOf("fn reflection_source_tag_mask");
+  const end = source.indexOf("// Same-frame", begin);
+  const helper = source.slice(begin, end);
+  const tags = [0, 1, 255, 2, 0, 3, 2, 255, 0, 0, 4, 255];
+  const packs = [0, 1, 2].map((i) =>
+    tags.slice(i * 4, i * 4 + 4).reduce((word, tag, j) => (word | (tag << (j * 8))) >>> 0, 0)
+  );
+  const expected = (count, slot, partner) =>
+    tags.reduce(
+      (mask, tag, i) =>
+        i < count && (tag === slot || tag === partner || tag === 255) ? mask | (1 << i) : mask,
+      0
+    );
+  const result = new Uint32Array(5);
+  const code = `
+    const INVALID_IDX=0xffffffffu;
+    const SRC_FAR_PROBE_WITNESSES=12u;
+    ${helper}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    @compute @workgroup_size(1) fn check(){
+      let h=vec4<u32>(12u,${packs.map((v) => v + "u").join(",")});
+      result[0]=reflection_source_tag_mask(h,0u,2u);
+      result[1]=reflection_source_tag_mask(h,0u,INVALID_IDX);
+      result[2]=reflection_source_tag_mask(vec4<u32>(5u,h.yzw),0u,2u);
+      result[3]=reflection_source_tag_mask(h,4u,INVALID_IDX);
+      result[4]=reflection_source_tag_mask(vec4<u32>(0u,h.yzw),0u,2u);
+    }`;
+  new WgslExec(new WgslParser().parse(code)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual(
+    [...result],
+    [
+      expected(12, 0, 2),
+      expected(12, 0, 0xffffffff),
+      expected(5, 0, 2),
+      expected(12, 4, 0xffffffff),
+      0,
+    ]
+  );
 });

@@ -151,3 +151,16 @@ fn rtgi_far_identity_before(a: vec4<u32>, b: vec4<u32>) -> bool {
     let eq = a == b;
     return lt.x || (eq.x && lt.y) || (eq.x && eq.y && lt.z) || (eq.x && eq.y && eq.z && lt.w);
 }
+
+
+// For the small angular edges common to distant sources and projected
+// occluders, asin(s)/s has a well-conditioned power series. The sixth-order
+// expansion is within 1e-6 at s^2 <= 1/4; use the exact arc otherwise.
+fn rtgi_spherical_edge_factor(cosine: f32, sine_sq: f32) -> f32 {
+    if cosine > 0.0 && sine_sq <= 0.25 {
+        let x = sine_sq;
+        return 1.0 + x * (0.1666666667 + x * (0.075 + x * (0.0446428571 + x * (0.0303819444 + x * (0.0223721591 + x * 0.0173527644)))));
+    }
+    let sine = sqrt(max(sine_sq,0.0));
+    return atan2(sine,cosine) / max(sine,1e-8);
+}

@@ -38,7 +38,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var i = 0u; i < 3u; i++) {
             var found = false;
             for (var k = 0u; k < 3u; k++) {
-                if distance(a[i],b[k]) < 0.001 && (used & (1u << k)) == 0u {found = true;used   |= 1u << k;break;}
+                if distance(a[i],b[k]) < 0.001 && (used & (1u << k)) == 0u {found = true;used       |= 1u << k;break;}
             }
             if found {if count_common < 2u {shared_indices[count_common] = i;}count_common++;} else {unique_a = i;}
         }
@@ -54,4 +54,5 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let base = rtgi_far_pair_base(arrayLength(&ray_work)) + id.x;
     ray_work[base].a = vec4<u32>(select(best + 1u,0u,best == INVALID_IDX),mapping,0u,0u);
+    ray_work[base].b = light.triangle;
 }

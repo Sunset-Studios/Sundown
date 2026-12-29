@@ -24,6 +24,18 @@ fn audit(@builtin(global_invocation_id) gid:vec3<u32>) {
     let model=surface.diffuse*(1.0-surface.reflected)+broad*surface.reflected;
     results[gid.x]=vec4<f32>(model,broad);
 }
+@compute @workgroup_size(1)
+fn source_partition_audit() {
+    let tri = mat3x3<f32>(vec3<f32>(-2,-2,60),vec3<f32>(2,-2,60),vec3<f32>(0,2,60));
+    let near = mat3x3<f32>(vec3<f32>(-2,-2,20),vec3<f32>(2,-2,20),vec3<f32>(0,2,20));
+    let edge = mat3x3<f32>(vec3<f32>(3,-1,4),vec3<f32>(3,1,4),vec3<f32>(5,0,4));
+    let vertex = mat3x3<f32>(vec3<f32>(3,2,4),vec3<f32>(4,3,4),vec3<f32>(5,2,4));
+    let outside = mat3x3<f32>(vec3<f32>(-2,-2,130),vec3<f32>(2,-2,130),vec3<f32>(0,2,130));
+    let screen_reach = mix(50.0,16.0,0.5);
+    let seam = mat3x3<f32>(vec3<f32>(-2,-2,screen_reach+1.0),vec3<f32>(2,-2,screen_reach+1.0),vec3<f32>(0,2,screen_reach+1.0));
+    results[0]=vec4<f32>(reflection_triangle_distance(tri),reflection_triangle_distance(edge),reflection_triangle_distance(vertex),reflection_far_weight(tri,0.5,128.0));
+    results[1]=vec4<f32>(reflection_far_weight(near,0.5,128.0),reflection_far_weight(tri,0.1,128.0),reflection_far_weight(outside,0.5,128.0),reflection_far_weight(seam,0.5,128.0));
+}
 @compute @workgroup_size(64)
 fn angular_audit(@builtin(global_invocation_id) gid:vec3<u32>) {
     if gid.x>=256u{return;}
@@ -133,10 +145,48 @@ async function audit(code) {
     }
     if (all.size !== 64) throw Error("Complementary cache strata coverage lost");
   }
+  read.unmap();
+  const sourcePipeline = device.createComputePipeline({
+    layout: "auto",
+    compute: { module, entryPoint: "source_partition_audit" },
+  });
+  const sourceEncoder = device.createCommandEncoder();
+  const sourcePass = sourceEncoder.beginComputePass();
+  sourcePass.setPipeline(sourcePipeline);
+  for (let i = 0; i < 2; i++) {
+    sourcePass.setBindGroup(
+      i,
+      device.createBindGroup({ layout: sourcePipeline.getBindGroupLayout(i), entries: [] })
+    );
+  }
+  sourcePass.setBindGroup(
+    2,
+    device.createBindGroup({
+      layout: sourcePipeline.getBindGroupLayout(2),
+      entries: [{ binding: 0, resource: { buffer: output } }],
+    })
+  );
+  sourcePass.dispatchWorkgroups(1);
+  sourcePass.end();
+  sourceEncoder.copyBufferToBuffer(output, 0, read, 0, 32);
+  device.queue.submit([sourceEncoder.finish()]);
+  await read.mapAsync(GPUMapMode.READ);
+  const partition = Array.from(new Float32Array(read.getMappedRange(0, 32)));
+  const expected = [60, 5, Math.sqrt(29), 1, 0, 0, 0, 0.5];
+  for (let i = 0; i < expected.length; i++) {
+    if (Math.abs(partition[i] - expected[i]) > 1e-5)
+      throw Error("Specular source partition mismatch " + JSON.stringify(partition));
+  }
   read.destroy();
   output.destroy();
   if (errors.length) throw Error(errors.join("\n"));
-  return { validated: count, angular_validated: 256, max_error, errors: errors.length };
+  return {
+    validated: count,
+    angular_validated: 256,
+    source_partition_validated: 8,
+    max_error,
+    errors: errors.length,
+  };
 }
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sundown-reflection-material-audit-")),

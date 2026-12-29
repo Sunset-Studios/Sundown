@@ -30,6 +30,9 @@
 @group(1) @binding(22) var<uniform> reflection_dispatch: vec4<u32>;
 
 #include "gi/surface_cache_lookup.wgsl"
+#include "gi/rtgi_emissive_common.wgsl"
+#include "reflections/ssr_common.wgsl"
+#include "reflections/rtgi_reflection_emissive_common.wgsl"
 
 // Reuse the current RC solution only for the actual world-space hit. Neither
 // lighting history nor screen reflection color enters the secondary cache.
@@ -108,9 +111,13 @@ fn reflection_shade_hit(work: RTGIRayWork, source: RTGIRayWork) -> vec3<f32> {
     let emission = sample_emission_handle(u32(material.emission_handle),uv,material.emission_roughness_metallic_tiling.x,u32(material.texture_flags2.w),texture_pool_emission,0.0);
     let broad = smoothstep(0.5,0.7,roughness);
     let layer_flags = u32(material.ao_height_specular.w);
-    let wide = source.a.w != 0u;
+    let receiver_roughness = bitcast<f32>(source.a.w & 0x7fffffffu);
+    let wide = receiver_roughness <= SSR_MIRROR_ROUGHNESS;
     let hit_distance = bitcast<f32>(work.b.w);
     var radiance = emitted_radiance(albedo,emission);
+    if emission > 0.0 && batch.reflection_mode == 1u && (source.a.w & 0x80000000u) != 0u {
+        radiance     *= 1.0 - reflection_far_hit_weight(work.a, bitcast<vec3<f32>>(source.a.xyz), receiver_roughness, params.max_ray_length);
+    }
     // Unit F0 with GGX energy compensation is exactly unit reflected energy.
     if metallic >= 1.0 && all(albedo >= vec3<f32>(1.0)) && layer_flags == 0u && work.b.z == INVALID_IDX {
         if broad * ao > 0.0 && hit_distance > RTGI_RAY_BIAS {

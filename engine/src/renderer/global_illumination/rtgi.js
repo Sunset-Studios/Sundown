@@ -1347,6 +1347,7 @@ export class RTGI {
           .dispatch_indirect(g.get_physical_buffer(visibility_args), 24)
     );
     const probe_indices = graph.create_image(this.far_probe_index_config);
+    frame.far_probe_indices = probe_indices;
     this.far_c0_indices_config.width = this.far_coarse_config.width * 2;
     this.far_c0_indices_config.height = this.far_coarse_config.height;
     this.far_c0_indices_config.force = this.raw_config.force;

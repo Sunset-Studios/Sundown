@@ -46,6 +46,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_mip = f32(textureNumLevels(lighting_history_texture) - 1u);
     var resolved = vec3<f32>(0.0);
     var total = 0.0;
+    var compatible_sum = vec3<f32>(0.0);
+    var compatible_total = 0.0;
+    var compatible_ratio = 0.0;
     for (var i = 0u; i < select(4u, 1u, mirror); i++) {
         var receiver = coord;
         var weight = 1.0;
@@ -91,10 +94,24 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         hit_ratio = hit_ratio + weight * ratio;
         total = total + weight;
         resolved = resolved + color * weight;
+        if roughness <= 0.2 && !mirror {
+            let tap_smra = textureLoad(gbuffer_smra,receiver,0);
+            let alpha_ratio = abs(log2(max(tap_smra.g * tap_smra.g,0.0004) / max(roughness * roughness,0.0004)));
+            let material = (1.0 - smoothstep(0.35,1.2,alpha_ratio)) * (1.0 - smoothstep(0.03,0.2,abs(tap_smra.b - smra.b)));
+            let w = weight * material;
+            compatible_sum   += color * w;
+            compatible_total   += w;
+            compatible_ratio   += ratio * w;
+        }
     }
     if total < 1e-4 {
         textureStore(out_resolve, coord, vec4<f32>(0.0));
         return;
+    }
+    if compatible_total > 0.0 {
+        let use_compatible = smoothstep(0.1,0.35,compatible_total / total);
+        resolved = mix(resolved,compatible_sum * (total / compatible_total),use_compatible);
+        hit_ratio = mix(hit_ratio,compatible_ratio * (total / compatible_total),use_compatible);
     }
     let albedo = textureLoad(gbuffer_albedo, coord, 0).rgb;
     let surface = prepare_surface(albedo, smra, dot(normal, view_dir), layer_bits(normal_data.w));

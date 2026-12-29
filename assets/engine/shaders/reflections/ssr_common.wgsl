@@ -1,4 +1,10 @@
 const SSR_MIRROR_ROUGHNESS = 0.05;
+const REFLECTION_SOURCE_CAP = 32u;
+const REFLECTION_SOURCE_MIN_ROUGHNESS = 0.08;
+
+fn ssr_far_receiver_supported(normal: vec3<f32>, planar: bool) -> bool {
+    return planar || normal.y >= 0.9;
+}
 
 // Only glossy receivers share a ray across a 2x2 block. Clamp partial edge blocks.
 fn ssr_glossy_phase() -> vec2<u32> {
