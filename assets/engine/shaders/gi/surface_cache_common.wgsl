@@ -20,8 +20,10 @@ struct SurfaceCacheParams {
     max_ray_length: f32,
     lifetime: u32,
     history_limit: f32,
-    world_mode:u32,
-    _pad0:u32, _pad1:u32, _pad2:u32,
+    world_mode: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct RTGIBatch {
@@ -117,11 +119,11 @@ fn surface_cache_lod(radius: f32) -> f32 {
     return f32(level) + select(smoothstep(0.75 * boundary, boundary, radius), 0.0, level == SURFACE_CACHE_MAX_LOD);
 }
 
-fn surface_cache_receiver_lod(position: vec3<f32>,mode:u32) -> f32 {
-    if mode==0u {return 1.0;}
-    let delta=abs(position-view_buffer[u32(frame_info.view_index)].view_position.xyz);
-    let lod=surface_cache_lod(max(delta.x,max(delta.y,delta.z)));
-    return min(f32(SURFACE_CACHE_MAX_LOD),select(lod,max(1.0,lod),mode==1u)+f32(max(mode,2u)-2u));
+fn surface_cache_receiver_lod(position: vec3<f32>, mode: u32) -> f32 {
+    if mode == 0u {return 1.0;}
+    let delta = abs(position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
+    let lod = surface_cache_lod(max(delta.x,max(delta.y,delta.z)));
+    return min(f32(SURFACE_CACHE_MAX_LOD),select(lod,max(1.0,lod),mode == 1u) + f32(max(mode,2u) - 2u));
 }
 
 fn surface_cache_width(base: f32, level: u32) -> f32 {
@@ -320,4 +322,27 @@ fn surface_cache_direction_bits(seed: u32, visit: u32) -> vec2<u32> {
     let first = reverseBits(visit) ^ hash(window_seed ^ 0x8da6b343u);
     let second = (y << 28u) ^ hash(window_seed ^ 0xd8163841u);
     return vec2<u32>(first, second);
+}
+
+// Stable binary-index Sobol net: the Pascal XOR transform generates the
+// second dimension. Every 16 visits covers the 4x4 coarse strata.
+fn surface_cache_progressive_direction_bits(seed: u32, visit: u32) -> vec2<u32> {
+    var y = visit;
+    y = y ^ ((y >> 1u) & 0x55555555u);
+    y = y ^ ((y >> 2u) & 0x33333333u);
+    y = y ^ ((y >> 4u) & 0x0f0f0f0fu);
+    y = y ^ ((y >> 8u) & 0x00ff00ffu);
+    y = y ^ ((y >> 16u) & 0x0000ffffu);
+    return vec2<u32>(reverseBits(visit) ^ hash(seed ^ 0x8da6b343u), reverseBits(y) ^ hash(seed ^ 0xd8163841u));
+}
+
+// The four world-owned tangential parity classes occupy complementary 8x8
+// sub-strata across 16 actual visits. Different planes and LODs stay independent.
+fn surface_cache_interleaved_direction_bits(key: vec4<i32>, visit: u32) -> vec2<u32> {
+    let axis = (u32(key.w) & 7u) >> 1u;
+    let seed = hash(bitcast<u32>(key[axis]) ^ hash(u32(key.w) ^ 0x91e10da5u));
+    let u = (axis + 1u) % 3u;
+    let v = (axis + 2u) % 3u;
+    let parity = vec2<u32>((bitcast<u32>(key[u]) & 1u) << 29u, (bitcast<u32>(key[v]) & 1u) << 29u);
+    return surface_cache_progressive_direction_bits(seed, visit) ^ parity;
 }

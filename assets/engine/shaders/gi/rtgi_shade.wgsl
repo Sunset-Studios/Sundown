@@ -24,7 +24,6 @@ const WORLD_PACKET = false;
 @group(1) @binding(11) var texture_pool_metallic: texture_2d_array<f32>;
 @group(1) @binding(12) var texture_pool_emission: texture_2d_array<f32>;
 @group(1) @binding(13) var skybox_texture: texture_cube<f32>;
-// Reflection batches write BVH hits and sky misses with (radiance, -strength); positive alpha belongs to SSR.
 @group(1) @binding(14) var ray_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var texture_pool_roughness: texture_2d_array<f32>;
 @group(1) @binding(16) var guided_output: texture_storage_2d<rgba16float, write>;
@@ -71,7 +70,7 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
         u32(material.texture_flags2.w), texture_pool_emission, 0.0
     );
     let emitted = emitted_radiance(albedo, emission) * emission_weight;
-    if emission_only || (SRC_LIGHTING_VIEW >= 6u && batch.cache_mode == 0u && batch.reflection_mode == 0u) {
+    if emission_only || (SRC_LIGHTING_VIEW >= 6u && batch.cache_mode == 0u) {
         return RTGIRayWork(vec4<u32>(0u), vec4<u32>(bitcast<vec3<u32>>(safe_clamp_vec3(emitted)), 0u));
     }
     let metallic = sample_texture_or_float_param_handle(
@@ -90,8 +89,8 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
 
     var cached = vec4<f32>(0.0);
     let hit_distance = bitcast<f32>(work.b.w);
-    if hit_distance > RTGI_RAY_BIAS && weight > 0.0 && (SRC_LIGHTING_VIEW == 0u || batch.cache_mode != 0u || batch.reflection_mode != 0u) {
-        cached = surface_cache_sample(position, packed_normal, hit_distance, params.frame + u32(batch.reflection_mode != 0u), batch.reflection_mode != 0u);
+    if hit_distance > RTGI_RAY_BIAS && weight > 0.0 && (SRC_LIGHTING_VIEW == 0u || batch.cache_mode != 0u) {
+        cached = surface_cache_lookup(position, packed_normal, hit_distance, params.frame);
     }
     var incident = cached.rgb;
     if work.b.z != INVALID_IDX {
@@ -125,26 +124,6 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         ray_work[local_index] = RTGIRayWork(vec4<u32>(0u),vec4<u32>(0u,0u,0u,params.frame));
         return;
     }
-    if batch.reflection_mode != 0u {
-        if traced.a.x == RTGI_INACTIVE || traced.a.x == RTGI_BACKFACE {
-            return;
-        }
-        let source = ray_work[batch.size + local_index];
-        var radiance: vec3<f32>;
-        if traced.a.x == INVALID_IDX {
-            radiance = safe_clamp_vec3(rtgi_sky_radiance(bitcast<vec3<f32>>(traced.b.xyz)));
-        } else {
-            let shaded = rtgi_shade_hit(traced, 1.0, false, bitcast<f32>(source.b.y));
-            radiance = bitcast<vec3<f32>>(shaded.b.xyz);
-        }
-        radiance = min(radiance, vec3<f32>(65504.0));
-        let index = batch.start + local_index;
-        let width = textureDimensions(ray_output).x;
-        let pixel = vec2<u32>(index % width, index / width);
-        let travel = select(clamp(bitcast<f32>(traced.b.w), 0.0001, 65504.0), 65504.0, traced.a.x == INVALID_IDX);
-        textureStore(ray_output, pixel, vec4<f32>(radiance, -travel));
-        return;
-    }
     var hit_distance = -1.0;
     var primary_weight = 1.0;
     var light_weight = 0.0;
@@ -167,8 +146,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let weight = bitcast<f32>(guide.b.z & 0x7fffffffu);
             let sample = rtgi_shade_hit(guide, weight, true, 0.0);
             guided = bitcast<vec3<f32>>(sample.b.xyz);
-            local_guide         += rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
-            guided         *= 1.0 - guided_local_ratio;
+            local_guide = local_guide + rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
+            guided = guided * (1.0 - guided_local_ratio);
         }
         hit_distance = bitcast<f32>(traced.b.w);
     }

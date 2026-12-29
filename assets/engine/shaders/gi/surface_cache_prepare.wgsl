@@ -149,7 +149,14 @@ fn prepare_ray(local_index: u32) -> u32 {
         let sequence_key = source_index ^ cells[source_index].checksum;
         let seed = hash(sequence_key);
         emitter_sequence = seed + visit;
-        let bits = surface_cache_direction_bits(seed, visit);
+        let key = cells[source_index].key;
+        let axis = (u32(key.w) & 7u) >> 1u;
+        var bits: vec2<u32>;
+        if abs(normal[axis]) >= 0.995 {
+            bits = surface_cache_interleaved_direction_bits(key, visit);
+        } else {
+            bits = surface_cache_direction_bits(seed, visit);
+        }
         let sample_uv = vec2<f32>(uint_to_normalized_float(bits.x), uint_to_normalized_float(bits.y));
         light_sample = uint_to_normalized_float(surface_cache_light_bits(sequence_key, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);

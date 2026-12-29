@@ -140,11 +140,27 @@ export class RayTraceBatch {
     shade[13] = cache.lighting.skybox_image;
     shade[14] = output;
     shade[15] = cache.textures.roughness;
-    shade[16] = this.shade_pass.outputs[2] = frame.history;
-    shade[17] = frame.extra_c0_counts;
-    this.shade_pass.outputs[0] = cache.ray_work;
-    this.shade_pass.outputs[1] = output;
-    graph.add_pass(this.shade_name, RenderPassFlags.Compute, this.shade_pass, this.execute);
+    if (this.data[3]) {
+      shade[16] = cache.textures.specular;
+      shade[17] = cache.textures.ao;
+      shade[18] = this.reflection_irradiance;
+      shade[19] = frame.normal;
+      shade[20] = frame.depth;
+      shade[21] = frame.motion;
+      shade[22] = this.dispatch_args;
+      this.shade_pass.outputs[0] = output;
+    } else {
+      shade[16] = this.shade_pass.outputs[2] = frame.history;
+      shade[17] = frame.extra_c0_counts;
+      this.shade_pass.outputs[0] = cache.ray_work;
+      this.shade_pass.outputs[1] = output;
+    }
+    graph.add_pass(
+      this.shade_name,
+      RenderPassFlags.Compute,
+      this.shade_pass,
+      this.data[3] ? this.execute_trace : this.execute
+    );
   }
 }
 
