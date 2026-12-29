@@ -371,6 +371,42 @@ test("RTGI cache directions and lights cover all pairwise 4x4 strata in each 16-
   }
 });
 
+test("Planar cache parity tiles cover complementary 8x8 angular strata every 16 visits", () => {
+  const source = `
+    const INVALID_IDX = 0xffffffffu;
+    fn hash(x: u32) -> u32 { return x; }
+    ${surface_cache_source}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id:vec3<u32>) {
+      let parity=id.x&3u;
+      let visit=id.x>>2u;
+      let key=vec4<i32>(-2+i32(parity&1u),-2+i32(parity>>1u),-7,13);
+      let uv=surface_cache_interleaved_direction_bits(key,visit);
+      let light=surface_cache_light_bits(37u,visit);
+      result[id.x]=((uv.x>>29u)&7u)|(((uv.y>>29u)&7u)<<3u)|(((light>>30u)&3u)<<6u);
+    }
+  `;
+  const result = new Uint32Array(64 * 4);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", result.length, {
+    0: { 0: result },
+  });
+  for (let block = 0; block < 4; block++) {
+    const all = result.slice(block * 64, (block + 1) * 64);
+    assert.equal(new Set(all.map((v) => v & 63)).size, 64);
+    for (let parity = 0; parity < 4; parity++) {
+      const cell = Array.from({ length: 16 }, (_, i) => all[i * 4 + parity]);
+      const coarse = cell.map((v) => ((v & 7) >> 1) | ((((v >> 3) & 7) >> 1) << 2));
+      assert.equal(new Set(coarse).size, 16);
+      for (const shift of [0, 3]) {
+        assert.equal(
+          new Set(cell.map((v) => (((v >> shift) & 7) >> 1) | ((v >> 6) << 2))).size,
+          16
+        );
+      }
+    }
+  }
+});
+
 const src_common = readFileSync(
   new URL("../../assets/engine/shaders/gi/src_common.wgsl", import.meta.url),
   "utf8"
@@ -2842,6 +2878,7 @@ test("Hybrid reflection prepare and trace share the exact indirect dispatch buff
       RayTraceBatch,
       hybrid_shader: {},
       compact_reflection_trace_shader: {},
+      reflection_shade_shader: {},
       empty_reflection_dispatch: new Uint32Array([0, 0, 1, 1]),
       GPUBufferUsage: { STORAGE: 1, UNIFORM: 2, INDIRECT: 4, COPY_DST: 8 },
       RenderPassFlags: { Compute: 1 },
@@ -2868,7 +2905,9 @@ test("Hybrid reflection prepare and trace share the exact indirect dispatch buff
   batch.add_passes(graph, {
     radiance_cache: { ray_work: "wavefront" },
     frame: { normal: "normal", depth: "depth", motion: "motion", albedo: "albedo" },
-  }, "smra", "hzb", "output");
+  }, "smra", "nearest_depth", "output");
+  assert.equal(batch.prepare_pass.inputs[2], "nearest_depth");
+  assert.equal(batch.prepare_pass.inputs[6], "depth");
   assert.equal(batch.prepare_pass.inputs[9], "reflection_args");
   assert.equal(batch.prepare_pass.outputs[2], "reflection_args");
   batch.execute_trace(graph, { current_pass: 2 });
@@ -2876,6 +2915,190 @@ test("Hybrid reflection prepare and trace share the exact indirect dispatch buff
     ["reset", [0, 0, 1, 1]], ["prepare", 1, 1, 1],
     ["trace", "reflection_args"], ["indirect", dispatch, 4],
   ]);
+});
+
+test("Reflection shade consumes compact misses and current irradiance without writing GI state", () => {
+  const source = readFileSync(
+    new URL(
+      "../../engine/src/renderer/global_illumination/radiance_caches/surface_cache.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  const begin = source.indexOf("export class RayTraceBatch");
+  const end = source.indexOf("export class WorldProbeTraceBatch", begin);
+  const RayTraceBatch = runInNewContext(
+    source.slice(begin, end).replace("export class", "class") + "\nRayTraceBatch;",
+    {
+      trace_shader: {},
+      shade_shader: {},
+      GPUBufferUsage: { UNIFORM: 1, COPY_DST: 2 },
+      RenderPassFlags: { Compute: 1 },
+      WORKGROUP_SIZE: 128,
+      TRACE_WORKGROUP_SIZE: 64,
+    }
+  );
+  const batch = new RayTraceBatch("reflection", 0, false, true);
+  batch.shade_pass = { shader_setup: {}, inputs: Array(23), outputs: Array(1) };
+  batch.uniform = "batch";
+  batch.reflection_irradiance = "current-irradiance";
+  batch.dispatch_args = "compact";
+  const indirect = () => {};
+  batch.execute_trace = indirect;
+  let pass;
+  const graph = { add_pass: (_name, _flags, desc, execute) => (pass = { desc, execute }) };
+  const cache = {
+    params: "params",
+    cells: "cells",
+    ray_work: "work",
+    lighting: { scene_lighting_buffer: "lighting", skybox_image: "sky" },
+    materials: {
+      params_gpu_buffer: "materials",
+      material_offsets_buffer: "offsets",
+      material_palette_buffer: "palette",
+    },
+    textures: {
+      albedo: "albedo",
+      metallic: "metallic",
+      emission: "emission",
+      roughness: "roughness",
+      specular: "specular",
+      ao: "ao",
+    },
+  };
+  const frame = {
+    dense_lights: "lights",
+    compact_transforms: "transforms",
+    history: "gi-history",
+    extra_c0_counts: "cache-queue",
+    normal: "normal",
+    depth: "depth",
+    motion: "motion",
+  };
+  batch.add_shade(graph, cache, frame, "reflections");
+  assert.deepEqual(Array.from(pass.desc.inputs).slice(14), [
+    "reflections",
+    "roughness",
+    "specular",
+    "ao",
+    "current-irradiance",
+    "normal",
+    "depth",
+    "motion",
+    "compact",
+  ]);
+  assert.deepEqual(Array.from(pass.desc.outputs), ["reflections"]);
+  assert.equal(pass.execute, indirect);
+  const diffuse = new RayTraceBatch("diffuse", 0, true);
+  diffuse.uniform = "batch";
+  diffuse.add_shade(graph, cache, frame, "diffuse");
+  assert.deepEqual(Array.from(pass.desc.inputs).slice(14), [
+    "diffuse",
+    "roughness",
+    "gi-history",
+    "cache-queue",
+  ]);
+  assert.deepEqual(Array.from(pass.desc.outputs), ["work", "diffuse", "gi-history"]);
+  assert.equal(pass.execute, diffuse.execute);
+});
+
+test("Reflection cache's redistributed plane footprint preserves affine fields and continuity", () => {
+  const lookup = readFileSync(
+    new URL("../../assets/engine/shaders/gi/surface_cache_lookup.wgsl", import.meta.url),
+    "utf8"
+  );
+  const helper = lookup.slice(
+    lookup.indexOf("fn surface_cache_wide_weights"),
+    lookup.indexOf("// Filtered footprint")
+  );
+  const testShader =
+    helper +
+    `
+    @group(0) @binding(0) var<storage,read_write> result:array<vec4<f32>>;
+    @compute @workgroup_size(1) fn cs(@builtin(global_invocation_id) id:vec3<u32>){
+      let f=f32(id.x)/128.0;
+      let w=surface_cache_wide_weights(f);
+      result[id.x]=vec4<f32>(w,dot(w,vec3<f32>(-0.5,0.5,1.5)));
+    }
+  `;
+  const values = new Float32Array(129 * 4);
+  new WgslExec(new WgslParser().parse(testShader)).dispatchWorkgroups("cs", 129, {
+    0: { 0: values },
+  });
+  for (let i = 0; i <= 128; i++) {
+    const w = values.slice(i * 4, i * 4 + 3);
+    assert.ok(w.every((v) => v >= 0));
+    assert.ok(Math.abs(w.reduce((s, v) => s + v, 0) - 1) < 1e-6);
+    assert.ok(Math.abs(values[i * 4 + 3] - i / 128) < 1e-6);
+  }
+  for (let i = 0; i < 3; i++) assert.ok(Math.abs(values[64 * 4 + i] - 1 / 3) < 1e-6);
+  assert.deepEqual(Array.from(values.slice(0, 3)), [0.5, 0.5, 0]);
+  assert.deepEqual(Array.from(values.slice(128 * 4, 128 * 4 + 3)), [0, 0.5, 0.5]);
+  const shader = readFileSync(
+    new URL("../../assets/engine/shaders/reflections/rtgi_reflection_shade.wgsl", import.meta.url),
+    "utf8"
+  );
+  assert.match(shader, /prepare_surface\(/);
+  assert.match(shader, /evaluate_surface\(/);
+  assert.doesNotMatch(shader, /src_indirect_weight\(/);
+  assert.match(shader, /reflection_dispatch\.x/);
+});
+
+test("SSR builds a current-depth nearest hierarchy with per-mip view dependencies", () => {
+  const source = readFileSync(
+    new URL("../../engine/src/renderer/reflections/ssr.js", import.meta.url),
+    "utf8"
+  );
+  const shader_begin = source.indexOf("const ssr_depth_base_shader_setup");
+  const shader_end = source.indexOf("const ssr_output_image_config", shader_begin);
+  const class_begin = source.indexOf("export class SSR");
+  const method_end = source.indexOf("\n  add_passes(", class_begin);
+  const SSR = runInNewContext(
+    source.slice(shader_begin, shader_end) +
+      source.slice(class_begin, method_end).replace("export class", "class") +
+      "\n}\nSSR;",
+    {
+      GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2 },
+      RenderPassFlags: { Compute: 1 },
+    }
+  );
+  const passes = [];
+  let config;
+  const graph = {
+    create_image: (image) => {
+      config = { ...image };
+      return "nearest";
+    },
+    get_physical_image: (handle) => {
+      assert.equal(handle, "nearest");
+      return { config };
+    },
+    get_physical_pass: () => ({
+      dispatch: (x, y, z) => (passes.at(-1).dispatch = [x, y, z]),
+    }),
+    add_pass: (name, type, pass, execute) => {
+      passes.push({ name, type, ...pass });
+      execute(graph, { current_pass: passes.length });
+    },
+  };
+  assert.equal(new SSR().add_depth_pyramid(graph, 853, 480, "current_depth", true), "nearest");
+  assert.equal(config.width, 426);
+  assert.equal(config.height, 240);
+  assert.equal(config.mip_levels, 6);
+  assert.equal(config.format, "r32float");
+  assert.equal(config.force, true);
+  for (let mip = 0; mip < passes.length; mip++) {
+    const pass = passes[mip];
+    assert.deepEqual(Array.from(pass.inputs), [mip === 0 ? "current_depth" : "nearest", "nearest"]);
+    assert.deepEqual(Array.from(pass.outputs), ["nearest"]);
+    assert.deepEqual(Array.from(pass.input_views), [mip === 0 ? 0 : mip, mip + 1]);
+    assert.deepEqual(pass.dispatch, [
+      Math.ceil(Math.max(1, 426 >> mip) / 8),
+      Math.ceil(Math.max(1, 240 >> mip) / 8),
+      1,
+    ]);
+    assert.equal(!!pass.shader_setup.pipeline_shaders.compute.defines?.SSR_DEPTH_BASE, mip === 0);
+  }
 });
 
 test("Emissive scan proves absence only for nonpositive scalars", () => {

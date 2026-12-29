@@ -23,6 +23,27 @@ const ssr_temporal_shader_setup = {
   },
 };
 
+const ssr_depth_base_shader_setup = {
+  pipeline_shaders: {
+    compute: { path: "reflections/ssr_depth_mip.wgsl", defines: { SSR_DEPTH_BASE: true } },
+  },
+};
+const ssr_depth_mip_shader_setup = {
+  pipeline_shaders: {
+    compute: { path: "reflections/ssr_depth_mip.wgsl" },
+  },
+};
+const ssr_nearest_depth_config = {
+  name: "ssr_nearest_depth",
+  format: "r32float",
+  width: 0,
+  height: 0,
+  mip_levels: 1,
+  b_one_view_per_mip: true,
+  usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+  force: false,
+};
+
 const ssr_output_image_config = {
   name: "ssr_output",
   format: "rgba16float",
@@ -66,7 +87,12 @@ const hybrid_shader = {
 };
 
 const compact_reflection_trace_shader = {
-  pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl", defines: { RTGI_REFLECTION_COMPACT: true } } },
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_trace.wgsl", defines: { RTGI_REFLECTION_COMPACT: true } },
+  },
+};
+const reflection_shade_shader = {
+  pipeline_shaders: { compute: { path: "reflections/rtgi_reflection_shade.wgsl" } },
 };
 const empty_reflection_dispatch = new Uint32Array([0, 0, 1, 1]);
 
@@ -79,19 +105,30 @@ class ReflectionBatch extends RayTraceBatch {
     this.dispatch_config = {
       name: `reflection_${index}_dispatch`,
       size: 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.UNIFORM |
+        GPUBufferUsage.INDIRECT |
+        GPUBufferUsage.COPY_DST,
     };
     this.trace_pass.shader_setup = compact_reflection_trace_shader;
+    this.shade_pass = {
+      shader_setup: reflection_shade_shader,
+      inputs: Array(23),
+      outputs: Array(1),
+    };
     this.trace_pass.inputs = Array(12);
     this.execute_prepare = (graph, frame_data) => {
       graph.get_physical_buffer(this.dispatch_args).write_raw(empty_reflection_dispatch);
       this.execute(graph, frame_data);
     };
     this.execute_trace = (graph, frame_data) =>
-      graph.get_physical_pass(frame_data.current_pass).dispatch_indirect(graph.get_physical_buffer(this.dispatch_args), 4);
+      graph
+        .get_physical_pass(frame_data.current_pass)
+        .dispatch_indirect(graph.get_physical_buffer(this.dispatch_args), 4);
   }
 
-  add_passes(graph, rtgi, smra, hzb, output) {
+  add_passes(graph, rtgi, smra, nearest_depth, output) {
     this.begin(graph);
     const cache = rtgi.radiance_cache;
     const frame = rtgi.frame;
@@ -99,7 +136,7 @@ class ReflectionBatch extends RayTraceBatch {
     const inputs = this.prepare_pass.inputs;
     inputs[0] = frame.normal;
     inputs[1] = smra;
-    inputs[2] = hzb;
+    inputs[2] = nearest_depth;
     inputs[3] = this.prepare_pass.outputs[0] = output;
     inputs[4] = this.uniform;
     inputs[5] = this.prepare_pass.outputs[1] = cache.ray_work;
@@ -107,7 +144,12 @@ class ReflectionBatch extends RayTraceBatch {
     inputs[7] = frame.motion;
     inputs[8] = frame.albedo;
     inputs[9] = this.prepare_pass.outputs[2] = this.dispatch_args;
-    graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare_pass, this.execute_prepare);
+    graph.add_pass(
+      this.prepare_name,
+      RenderPassFlags.Compute,
+      this.prepare_pass,
+      this.execute_prepare
+    );
     this.trace_pass.inputs[11] = this.dispatch_args;
     this.add_trace(graph, cache, frame);
     this.add_shade(graph, cache, frame, output);
@@ -117,6 +159,41 @@ class ReflectionBatch extends RayTraceBatch {
 export class SSR {
   batches = [];
   reflection_texture = null;
+
+  add_depth_pyramid(render_graph, width, height, depth_texture, force_recreate) {
+    ssr_nearest_depth_config.width = Math.max(1, width >> 1);
+    ssr_nearest_depth_config.height = Math.max(1, height >> 1);
+    ssr_nearest_depth_config.mip_levels = Math.min(
+      6,
+      Math.floor(
+        Math.log2(Math.max(ssr_nearest_depth_config.width, ssr_nearest_depth_config.height))
+      ) + 1
+    );
+    ssr_nearest_depth_config.force = force_recreate;
+    const nearest_depth = render_graph.create_image(ssr_nearest_depth_config);
+    for (let mip = 0; mip < ssr_nearest_depth_config.mip_levels; ++mip) {
+      render_graph.add_pass(
+        `ssr_depth_mip_${mip}`,
+        RenderPassFlags.Compute,
+        {
+          inputs: [mip === 0 ? depth_texture : nearest_depth, nearest_depth],
+          outputs: [nearest_depth],
+          input_views: [mip === 0 ? 0 : mip, mip + 1],
+          shader_setup: mip === 0 ? ssr_depth_base_shader_setup : ssr_depth_mip_shader_setup,
+        },
+        (graph, frame_data) => {
+          const pass = graph.get_physical_pass(frame_data.current_pass);
+          const image = graph.get_physical_image(nearest_depth);
+          pass.dispatch(
+            Math.ceil(Math.max(1, image.config.width >> mip) / 8),
+            Math.ceil(Math.max(1, image.config.height >> mip) / 8),
+            1
+          );
+        }
+      );
+    }
+    return nearest_depth;
+  }
 
   add_passes(
     render_graph,
@@ -130,7 +207,7 @@ export class SSR {
     gbuffer_smra,
     gbuffer_albedo,
     lighting_history_texture,
-    hzb_texture,
+    _hzb_texture,
     force_recreate = false,
     rtgi = null
   ) {
@@ -159,19 +236,28 @@ export class SSR {
     this.reflection_texture = ping_pong_frame === 0 ? output : temporal;
     const history = ping_pong_frame === 0 ? temporal : output;
 
+    const nearest_depth = this.add_depth_pyramid(
+      render_graph,
+      width,
+      height,
+      depth_texture,
+      force_recreate
+    );
     if (rtgi) {
       const count = width * height;
       for (let index = 0, start = 0; start < count; index++, start += RTGI_PIXEL_BATCH_SIZE) {
         const batch = (this.batches[index] ??= new ReflectionBatch(index, start));
+        batch.reflection_irradiance = rtgi.final_gi_texture_indirect_diffuse;
+        batch.data[3] = rtgi.debug_level >= 0 ? 2 : 1;
         batch.set_size(Math.min(count - start, RTGI_PIXEL_BATCH_SIZE));
-        batch.add_passes(render_graph, rtgi, gbuffer_smra, hzb_texture, ssr_raycast_texture);
+        batch.add_passes(render_graph, rtgi, gbuffer_smra, nearest_depth, ssr_raycast_texture);
       }
     } else {
       render_graph.add_pass(
         `ssr_raycast_${ping_pong_frame}`,
         RenderPassFlags.Compute,
         {
-          inputs: [gbuffer_normal, gbuffer_smra, hzb_texture, ssr_raycast_texture],
+          inputs: [gbuffer_normal, gbuffer_smra, nearest_depth, ssr_raycast_texture, depth_texture],
           outputs: [ssr_raycast_texture],
           shader_setup: ssr_raycast_shader_setup,
         },

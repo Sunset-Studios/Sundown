@@ -9,7 +9,7 @@
 
 @group(1) @binding(0) var gbuffer_normal: texture_2d<f32>;
 @group(1) @binding(1) var gbuffer_smra: texture_2d<f32>;
-@group(1) @binding(2) var hzb_texture: texture_2d<f32>;
+@group(1) @binding(2) var nearest_depth: texture_2d<f32>;
 @group(1) @binding(3) var out_raycast_hit: texture_storage_2d<rgba16float, write>;
 
 #if BVH_REFLECTIONS
@@ -21,6 +21,8 @@
 @group(1) @binding(9) var<storage, read_write> reflection_dispatch: array<atomic<u32>>;
 var<workgroup> active_rays: atomic<u32>;
 var<workgroup> active_base: u32;
+#else
+@group(1) @binding(4) var depth_texture: texture_2d<f32>;
 #endif
 
 // R2 steps decorrelate GGX directions from the four receiver phases without Halton loops.
@@ -28,7 +30,7 @@ const SSR_R2_STEP = vec2<f32>(0.754877666, 0.569840296);
 // Retries for ray direction when the sampled direction goes below the surface. Lower = faster, 4 is a good balance.
 const SSR_RAY_DIR_RETRIES = 4u;
 // Maximum number of steps to trace the ray.
-const SSR_MAX_STEPS = 32u;
+const SSR_MAX_STEPS = 96u;
 
 // Stratify azimuth and GGX radius within each 2x2 trace tile. A shared
 // rotation preserves the strata while R2 advances them between frames.
@@ -49,67 +51,115 @@ fn clip_to_projected_sample(clip: vec4<f32>) -> vec3<f32> {
     );
 }
 
+// Device depth and UV both vary affinely along the projected segment. Recover
+// world travel with reciprocal clip W only after locating a mip-zero crossing.
+fn ssr_segment_distance(s: f32, t0: f32, t1: f32, w0: f32, w1: f32) -> f32 {
+    return mix(t0 / w0, t1 / w1, s) / mix(1.0 / w0, 1.0 / w1, s);
+}
+
+fn ssr_depth_slope(coord: vec2<i32>, axis: vec2<i32>, edge: vec2<i32>, depth: f32, tolerance: f32) -> f32 {
+    let forward = textureLoad(depth_texture, min(coord + axis, edge), 0).r - depth;
+    let backward = depth - textureLoad(depth_texture, max(coord - axis, vec2<i32>(0)), 0).r;
+    let slope = select(backward, forward, abs(forward) < abs(backward));
+    return select(0.0, slope, abs(slope) <= tolerance && forward * backward > 0.0);
+}
+
 fn trace_hiz(
     origin: vec3<f32>,
     ray_dir: vec3<f32>,
-    normal: vec3<f32>,
     view_index: u32,
     roughness: f32,
     resolution: vec2<u32>,
-    step_jitter: f32,
 ) -> vec3<f32> {
-    let mip_count = textureNumLevels(hzb_texture);
-    let max_trace_distance = mix(50.0, 16.0, roughness);
+    let miss = vec3<f32>(-1.0, -1.0, 0.0);
     let min_trace_distance = 0.05 + roughness * 0.15;
-    let thickness = mix(0.008, 0.08, roughness * roughness);
+    let max_trace_distance = mix(50.0, 16.0, roughness);
     let view_projection = view_buffer[view_index].view_projection_matrix;
-
     let clip_origin = view_projection * vec4<f32>(origin, 1.0);
-    let clip_step = view_projection * vec4<f32>(ray_dir, 0.0);
+    let clip_direction = view_projection * vec4<f32>(ray_dir, 0.0);
+    let clip_start = clip_origin + clip_direction * min_trace_distance;
+    if clip_start.w <= 1e-5 || clip_start.z < 0.0 { return miss; }
 
-    var hit_uv = vec2<f32>(-1.0, -1.0);
-    var hit_distance = 0.0;
-    var mip_level: i32 = 0;
+    var end_t = max_trace_distance;
+    if clip_direction.w < 0.0 {
+        end_t = min(end_t, (clip_origin.w - 1e-5) / -clip_direction.w);
+    }
+    if clip_direction.z < 0.0 {
+        end_t = min(end_t, clip_origin.z / -clip_direction.z);
+    }
+    if end_t <= min_trace_distance { return miss; }
+    let clip_end = clip_origin + clip_direction * end_t;
+    let start = clip_to_projected_sample(clip_start);
+    let finish = clip_to_projected_sample(clip_end);
+    let velocity = finish - start;
+    if any(start < vec3<f32>(0.0)) || any(start >= vec3<f32>(1.0)) { return miss; }
 
+    let direction = sign(velocity.xy);
+    let inv_velocity = 1.0 / max(abs(velocity.xy), vec2<f32>(1e-12));
+    let pixel_velocity = max(abs(velocity.x) * f32(resolution.x), abs(velocity.y) * f32(resolution.y));
+    let step_epsilon = 0.001 / max(pixel_velocity, 1.0);
+    var limit = 1.0;
+    let bounds = select(vec2<f32>(0.0), vec2<f32>(1.0), direction > vec2<f32>(0.0));
+    let exit_s = abs(bounds - start.xy) * inv_velocity;
+    if direction.x != 0.0 { limit = min(limit, exit_s.x); }
+    if direction.y != 0.0 { limit = min(limit, exit_s.y); }
+    if velocity.z > 0.0 { limit = min(limit, (1.0 - start.z) / velocity.z); }
+
+    let max_level = min(6u, textureNumLevels(nearest_depth));
+    var level = max_level;
+    var s = 0.0;
     for (var i = 0u; i < SSR_MAX_STEPS; i++) {
-        let sample_t = clamp((f32(i) + 1.0 + step_jitter) / f32(SSR_MAX_STEPS), 0.0, 1.0);
-        let step_t = mix(min_trace_distance, max_trace_distance, sample_t);
-        let clip_sample = clip_origin + clip_step * step_t;
-        if clip_sample.w <= 0.0 { break; }
-        let projected = clip_to_projected_sample(clip_sample);
+        if s >= limit { break; }
+        let grid_size = select(vec2<f32>(resolution), vec2<f32>(textureDimensions(nearest_depth, max(1u, level) - 1u)), level > 0u);
+        let probe = start.xy + velocity.xy * min(s + step_epsilon, limit);
+        let cell = clamp(vec2<i32>(floor(probe * grid_size)), vec2<i32>(0), vec2<i32>(grid_size) - 1);
+        let boundary = (vec2<f32>(cell) + select(vec2<f32>(0.0), vec2<f32>(1.0), direction > vec2<f32>(0.0))) / grid_size;
+        let distance_to_edge = (boundary - start.xy) * direction * inv_velocity;
+        var next_s = limit;
+        if direction.x != 0.0 { next_s = min(next_s, distance_to_edge.x); }
+        if direction.y != 0.0 { next_s = min(next_s, distance_to_edge.y); }
+        next_s = min(limit, max(s + step_epsilon, next_s));
+        let ray_depth0 = start.z + velocity.z * s;
+        let ray_depth1 = start.z + velocity.z * next_s;
 
-        if any(projected.xy < vec2<f32>(0.0)) || any(projected.xy > vec2<f32>(1.0)) { break; }
-
-        let hzb_depth = textureSampleLevel(hzb_texture, non_filtering_sampler, projected.xy, f32(mip_level)).r;
-        let depth_delta = hzb_depth - projected.z;
-        let depth_tolerance = thickness * (1.0 + step_t * 0.02);
-
-        mip_level = select(
-            max(mip_level - 1, 0),
-            min(mip_level + 1, i32(mip_count) - 1),
-            depth_delta < -depth_tolerance
-        );
-
-        if mip_level == 0 && abs(depth_delta) <= depth_tolerance {
-            let sample_pos = origin + ray_dir * step_t;
-            let scene_pos = reconstruct_world_position(projected.xy, hzb_depth, view_index);
-            let hit_error = distance(scene_pos, sample_pos);
-            let hit_tolerance = 0.18 + roughness * 0.55 + step_t * 0.035;
-
-            if hit_error <= hit_tolerance {
-#if BVH_REFLECTIONS
-                if textureLoad(depth_texture, uv_to_coord(projected.xy, resolution), 0).r >= 1.0 {
-                    continue;
+        if level > 0u {
+            let closest = textureLoad(nearest_depth, cell, i32(level - 1u)).r;
+            if closest < 1.0 && max(ray_depth0, ray_depth1) >= closest - 1e-6 {
+                level = level - 1u;
+                continue;
+            }
+        } else {
+            let depth = textureLoad(depth_texture, cell, 0).r;
+            let tolerance = ssr_depth_tolerance(depth, view_buffer[view_index].projection_matrix) + 1e-6;
+            if depth < 1.0 && min(ray_depth0, ray_depth1) > depth + tolerance {
+                return miss;
+            }
+            if depth < 1.0 && max(ray_depth0, ray_depth1) >= depth - tolerance {
+                let edge = vec2<i32>(resolution) - 1;
+                let gradient = vec2<f32>(
+                    ssr_depth_slope(cell, vec2<i32>(1, 0), edge, depth, tolerance - 1e-6),
+                    ssr_depth_slope(cell, vec2<i32>(0, 1), edge, depth, tolerance - 1e-6)
+                );
+                let center = vec2<f32>(cell) + 0.5;
+                let local0 = (start.xy + velocity.xy * s) * grid_size - center;
+                let local1 = (start.xy + velocity.xy * next_s) * grid_size - center;
+                let error0 = ray_depth0 - depth - dot(gradient, local0);
+                let error1 = ray_depth1 - depth - dot(gradient, local1);
+                if error0 > 1e-6 && error1 > 1e-6 {
+                    return miss;
                 }
-#endif
-                hit_uv = projected.xy;
-                hit_distance = step_t;
-                break;
+                if error0 <= 0.0 && error1 >= 0.0 && error1 > error0 {
+                    let hit_s = mix(s, next_s, -error0 / (error1 - error0));
+                    let hit_uv = start.xy + velocity.xy * hit_s;
+                    let travel = ssr_segment_distance(hit_s, min_trace_distance, end_t, clip_start.w, clip_end.w);
+                    return vec3<f32>(hit_uv, travel);
+                }
             }
         }
+        s = next_s;
+        level = min(max_level, level + 1u);
     }
-
-    return vec3<f32>(hit_uv, hit_distance);
+    return miss;
 }
 
 fn ssr_prepare(invocation: vec3<u32>) -> bool {
@@ -150,14 +200,13 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
     let correction = textureLoad(motion_texture, full_coord, 0).z;
     let position = visibility_reconstruct_corrected_position(full_uv, depth, correction, view_index);
 #else
-    let depth = textureSampleLevel(hzb_texture, non_filtering_sampler, full_uv, 0.0).r;
+    let depth = textureLoad(depth_texture, full_coord, 0).r;
     let position = reconstruct_world_position(full_uv, depth, view_index);
 #endif
     let normal = safe_normalize(normal_data);
     let view_dir = safe_normalize(view_buffer[view_index].view_position.xyz - position);
 
     var ray_dir = reflect(-view_dir, normal);
-    var step_jitter = 0.0;
     if roughness > 0.02 {
         let sequence = ssr_sequence(cell, (full_resolution.x + 1u) / 2u);
         for (var retry = 0u; retry < SSR_RAY_DIR_RETRIES; retry++) {
@@ -165,7 +214,6 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
             let sampled = sample_ggx(normal, roughness, xi.x, xi.y);
             let h = safe_normalize(mix(normal, sampled, smoothstep(0.02, SSR_MIRROR_ROUGHNESS, roughness)));
             ray_dir = reflect(-view_dir, h);
-            step_jitter = (xi.x - 0.5) * smoothstep(0.02, 0.15, roughness);
             if dot(normal, ray_dir) > 0.0 {
                 break;
             }
@@ -178,11 +226,9 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
     let trace = trace_hiz(
         position + normal * 0.0001,
         ray_dir,
-        normal,
         view_index,
         roughness,
         full_resolution,
-        step_jitter
     );
 
 #if BVH_REFLECTIONS
@@ -194,7 +240,7 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
         let light_sample = uint_to_normalized_float(seed);
         ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(ray_dir), bitcast<u32>(light_sample));
         ray_work[source] = RTGITraceWork(
-            vec4<u32>(bitcast<vec3<u32>>(origin), 0u),
+            vec4<u32>(bitcast<vec3<u32>>(origin), u32(roughness <= SSR_MIRROR_ROUGHNESS)),
             0u, 0u, local_index, seed
         );
     }

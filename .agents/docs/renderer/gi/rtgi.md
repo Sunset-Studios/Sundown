@@ -36,7 +36,7 @@ Allocate probes, trace pixel batches, then schedule cold and mature cache update
 JS relative to `engine/src/renderer/`, WGSL relative to `assets/engine/shaders/`:
 
 - **Emitter input:** `pipelines/light_sampling_pipeline.js` schedules `system_compute/prepare_emissive_light_instances.wgsl` and `system_compute/compact_emissive_lights.wgsl`. Check the compact record stride against the capacity calculation in `begin_frame` before changing the layout.
-- **Reflection reuse after Stage 7:** `reflections/ssr.js` → `ReflectionBatch` uses `reflections/ssr.wgsl` to enqueue screen misses, then shared trace/shade without cache feedback. Follow `reflections/ssr_common.wgsl`, `reflections/ssr_resolve.wgsl` and `reflections/ssr_temporal.wgsl` for hit metadata and history.
+- **Reflection reuse after Stage 7:** `reflections/ssr.js` → `ReflectionBatch` uses current depth and a nearest-depth pyramid (`reflections/ssr_depth_mip.wgsl`) for continuous projected crossings in `reflections/ssr.wgsl`, then enqueues screen misses, then shared trace and dedicated compact `reflections/rtgi_reflection_shade.wgsl` with geometry-validated current RC irradiance, filtered offscreen cache, and compensated secondary material response without cache feedback. Follow `reflections/ssr_common.wgsl`, `reflections/ssr_resolve.wgsl` and `reflections/ssr_temporal.wgsl` for hit metadata and history.
 - **Composition:** RTGI supplies indirect diffuse; its direct and specular outputs are black placeholders. Follow `gi_includes_ao` through `pipelines/deferred_lighting_pipeline.js` to `deferred_lighting.wgsl` and `lighting_common.wgsl`. Positive diffuse alpha means supported, even for black RGB.
 
 ## Diagnostics
