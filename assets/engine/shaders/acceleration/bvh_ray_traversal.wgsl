@@ -1,7 +1,11 @@
+#if BVH_TINY_GROUP
+const BVH_TRAVERSAL_WORKGROUP_SIZE = 32u;
+#else
 #if BVH_SMALL_GROUP
 const BVH_TRAVERSAL_WORKGROUP_SIZE = 64u;
 #else
 const BVH_TRAVERSAL_WORKGROUP_SIZE = 128u;
+#endif
 #endif
 
 const TLAS_NODE_STACK_SIZE = 32;
@@ -318,6 +322,8 @@ fn bvh_trace_closest(
 // is a conservative occlusion witness for subsequent coherent shadow rays.
 var<private> bvh_any_witness_vertices: vec3<u32>;
 var<private> bvh_any_witness_entity: u32;
+var<private> bvh_any_witness_mesh: u32;
+var<private> bvh_any_witness_triangle: u32;
 #endif
 
 fn bvh_trace_blas_any(
@@ -351,6 +357,8 @@ fn bvh_trace_blas_any(
             if intersect_triangle_any(ray_local, v0, v1, v2) {
 #if BVH_ANY_WITNESS
                 bvh_any_witness_vertices = vec3<u32>(v0i,v1i,v2i);
+                bvh_any_witness_mesh = mesh_asset_id;
+                bvh_any_witness_triangle = tri_id;
 #endif
                 return true;
             }

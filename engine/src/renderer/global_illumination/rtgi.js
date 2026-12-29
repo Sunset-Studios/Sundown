@@ -36,9 +36,14 @@ const cascade_metrics = [
 const merge_shader = { pipeline_shaders: { compute: { path: "gi/src_merge.wgsl" } } };
 const merge_c0_shader = { pipeline_shaders: { compute: { path: "gi/src_merge_c0.wgsl" } } };
 const resolve_shader = { pipeline_shaders: { compute: { path: "gi/src_resolve.wgsl" } } };
-const far_receiver_resolve_shader = {
+const far_receiver_anchor_shader = {
   pipeline_shaders: {
-    compute: { path: "gi/rtgi_far_receiver.wgsl", defines: { RTGI_FAR_RESOLVE: true } },
+    compute: { path: "gi/rtgi_far_receiver.wgsl", defines: { RTGI_FAR_ANCHOR: true } },
+  },
+};
+const far_receiver_fallback_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_far_receiver.wgsl", defines: { RTGI_FAR_FALLBACK: true } },
   },
 };
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/src_shade.wgsl" } } };
@@ -351,31 +356,121 @@ export class RTGI {
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
     this.far_visibility_dispatch_config = {
       name: "rtgi_far_visibility_dispatch",
-      size: 6,
+      size: 12,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     };
     this.far_visibility_dispatch_pass = {
       shader_setup: {
         pipeline_shaders: { compute: { path: "gi/rtgi_far_visibility_dispatch.wgsl" } },
       },
-      inputs: Array(3),
-      outputs: Array(1),
+      inputs: Array(4),
+      outputs: Array(2),
     };
     this.far_pair_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_far_pair.wgsl" } } },
       inputs: Array(2),
       outputs: Array(1),
     };
+    this.far_c0_meta_config = {
+      name: "src_far_c0_meta",
+      format: "rgba32uint",
+      width: 256,
+      height: 256,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_c0_parent_config = {
+      name: "src_far_c0_parents",
+      format: "rgba32uint",
+      width: 768,
+      height: 256,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_c0_direct_config = {
+      name: "src_far_c0_direct",
+      format: "rgba16float",
+      width: 256,
+      height: 256,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_c0_indices_config = {
+      name: "src_far_c0_receiver_indices",
+      format: "rgba32uint",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_c0_meta_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_c0_meta.wgsl" } } },
+      inputs: Array(7),
+      outputs: Array(2),
+    };
+    this.far_c0_demand_config = {
+      name: "src_far_c0_demand",
+      size: 2048,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    };
+    this.far_fallback_queue_config = {
+      name: "rtgi_far_fallback_queue",
+      format: "r32uint",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_fallback_args_config = {
+      name: "rtgi_far_fallback_args",
+      size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.INDIRECT,
+    };
+    this.far_c0_direct_pass = {
+      shader_setup: far_receiver_anchor_shader,
+      inputs: Array(15),
+      outputs: Array(1),
+    };
+    this.far_probe_meta_config = {
+      name: "src_far_probe_meta",
+      format: "rgba32uint",
+      width: 256,
+      height: 88,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_probe_meta_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_probe_meta.wgsl" } } },
+      inputs: Array(7),
+      outputs: Array(1),
+    };
+    this.far_probe_complete_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_probe_complete.wgsl" } } },
+      inputs: Array(13),
+      outputs: Array(1),
+    };
+    this.far_probe_witness_config = {
+      name: "src_far_probe_witnesses",
+      format: "rgba32uint",
+      width: 256 * 13,
+      height: 88,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_probe_index_config = {
+      name: "src_far_receiver_indices",
+      format: "rgba32uint",
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_probe_index_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_receiver_indices.wgsl" } } },
+      inputs: Array(11),
+      outputs: Array(3),
+    };
     this.far_coarse_config = { ...this.raw_config, name: "rtgi_far_coarse" };
     this.far_direct_config = { ...this.raw_config, name: "rtgi_far_direct" };
     this.far_coarse_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_far_receiver.wgsl" } } },
-      inputs: Array(15),
+      inputs: Array(19),
       outputs: Array(1),
     };
     this.far_resolve_pass = {
-      shader_setup: far_receiver_resolve_shader,
-      inputs: Array(16),
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_reconstruct.wgsl" } } },
+      inputs: Array(14),
+      outputs: Array(3),
+    };
+    this.far_fallback_pass = {
+      shader_setup: far_receiver_fallback_shader,
+      inputs: Array(20),
       outputs: Array(1),
     };
     this.resolve_c0_pass = {
@@ -1050,6 +1145,17 @@ export class RTGI {
       return;
     }
 
+    frame.far_probe_witnesses = graph.create_image(this.far_probe_witness_config);
+    graph.add_pass(
+      "src_far_clear_witnesses",
+      RenderPassFlags.Compute,
+      {
+        shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_witness_clear.wgsl" } } },
+        inputs: [frame.far_probe_witnesses],
+        outputs: [frame.far_probe_witnesses],
+      },
+      (g, f) => g.get_physical_pass(f.current_pass).dispatch(32, 11, 1)
+    );
     frame.world_requests = graph.create_buffer(this.world_request_config);
     graph.add_pass("rtgi_world_clear_requests", RenderPassFlags.GraphLocal, {}, (g, f, e) =>
       e.clearBuffer(g.get_physical_buffer(frame.world_requests).buffer)
@@ -1160,19 +1266,138 @@ export class RTGI {
       frame.albedo,
     ];
     const visibility_args = graph.create_buffer(this.far_visibility_dispatch_config);
+    this.far_fallback_queue_config.width = this.raw_config.width;
+    this.far_fallback_queue_config.height = this.raw_config.height;
+    this.far_fallback_queue_config.force = this.raw_config.force;
+    const fallback_queue = graph.create_image(this.far_fallback_queue_config);
+    const fallback_args = graph.create_buffer(this.far_fallback_args_config);
+    const c0_demand = graph.create_buffer(this.far_c0_demand_config);
+    graph.add_pass("src_far_clear_demand", RenderPassFlags.GraphLocal, {}, (g, f, e) =>
+      e.clearBuffer(g.get_physical_buffer(c0_demand).buffer)
+    );
     this.far_visibility_dispatch_pass.inputs = [
       this.radiance_cache.params,
       this.radiance_cache.ray_work,
       visibility_args,
+      fallback_args,
     ];
-    this.far_visibility_dispatch_pass.outputs[0] = visibility_args;
+    this.far_visibility_dispatch_pass.outputs = [visibility_args, fallback_args];
     graph.add_pass(
       "rtgi_far_visibility_dispatch",
       RenderPassFlags.Compute,
       this.far_visibility_dispatch_pass,
       (g, f) => g.get_physical_pass(f.current_pass).dispatch(1, 1, 1)
     );
-    this.far_coarse_pass.inputs = [...common, coarse, visibility_args];
+    this.far_probe_index_config.width = this.far_coarse_config.width * 3;
+    this.far_probe_index_config.height = this.far_coarse_config.height;
+    this.far_probe_index_config.force = this.raw_config.force;
+    const probe_witnesses = frame.far_probe_witnesses;
+    const probe_meta = graph.create_image(this.far_probe_meta_config);
+    this.far_probe_meta_pass.inputs = [
+      this.probes,
+      this.counters[1],
+      this.counters[2],
+      this.counters[3],
+      frame.world_anchors,
+      probe_meta,
+      visibility_args,
+    ];
+    this.far_probe_meta_pass.outputs[0] = probe_meta;
+    graph.add_pass(
+      "src_far_probe_meta",
+      RenderPassFlags.Compute,
+      this.far_probe_meta_pass,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(visibility_args), 24)
+    );
+    this.far_probe_complete_pass.inputs = [
+      ...common.slice(0, 10),
+      probe_meta,
+      probe_witnesses,
+      visibility_args,
+    ];
+    this.far_probe_complete_pass.outputs[0] = probe_witnesses;
+    graph.add_pass(
+      "src_far_probe_complete",
+      RenderPassFlags.Compute,
+      this.far_probe_complete_pass,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(visibility_args), 24)
+    );
+    const probe_indices = graph.create_image(this.far_probe_index_config);
+    this.far_c0_indices_config.width = this.far_coarse_config.width * 2;
+    this.far_c0_indices_config.height = this.far_coarse_config.height;
+    this.far_c0_indices_config.force = this.raw_config.force;
+    const c0_meta = graph.create_image(this.far_c0_meta_config);
+    const c0_parents = graph.create_image(this.far_c0_parent_config);
+    const c0_direct = graph.create_image(this.far_c0_direct_config);
+    const c0_indices = graph.create_image(this.far_c0_indices_config);
+    this.far_probe_index_pass.inputs = [
+      frame.depth,
+      frame.normal,
+      frame.motion,
+      this.hashmaps,
+      this.probes,
+      this.radiance_cache.params,
+      frame.emitter_influence,
+      probe_indices,
+      c0_indices,
+      c0_demand,
+      visibility_args,
+    ];
+    this.far_probe_index_pass.outputs = [probe_indices, c0_indices, c0_demand];
+    graph.add_pass(
+      "src_far_receiver_indices",
+      RenderPassFlags.Compute,
+      this.far_probe_index_pass,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(visibility_args), 0)
+    );
+    this.far_c0_meta_pass.inputs = [
+      this.probes,
+      this.hashmaps,
+      this.counters[0],
+      c0_meta,
+      c0_parents,
+      c0_demand,
+      frame.world_anchors,
+      visibility_args,
+    ];
+    this.far_c0_meta_pass.outputs = [c0_meta, c0_parents];
+    graph.add_pass("src_far_c0_meta", RenderPassFlags.Compute, this.far_c0_meta_pass, (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(visibility_args), 36)
+    );
+    this.far_c0_direct_pass.inputs = [
+      ...common.slice(0, 10),
+      c0_meta,
+      c0_parents,
+      probe_witnesses,
+      c0_direct,
+      visibility_args,
+    ];
+    this.far_c0_direct_pass.outputs[0] = c0_direct;
+    graph.add_pass("src_far_c0_direct", RenderPassFlags.Compute, this.far_c0_direct_pass, (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(visibility_args), 36)
+    );
+    this.far_coarse_pass.inputs = [
+      ...common,
+      coarse,
+      probe_indices,
+      probe_witnesses,
+      c0_indices,
+      c0_direct,
+      visibility_args,
+    ];
     this.far_coarse_pass.outputs[0] = coarse;
     graph.add_pass(
       "rtgi_far_coarse_visibility",
@@ -1183,8 +1408,23 @@ export class RTGI {
           .get_physical_pass(f.current_pass)
           .dispatch_indirect(g.get_physical_buffer(visibility_args), 0)
     );
-    this.far_resolve_pass.inputs = [...common, coarse, direct, visibility_args];
-    this.far_resolve_pass.outputs[0] = direct;
+    this.far_resolve_pass.inputs = [
+      this.radiance_cache.params,
+      frame.depth,
+      frame.normal,
+      frame.motion,
+      frame.albedo,
+      coarse,
+      direct,
+      fallback_queue,
+      fallback_args,
+      this.hashmaps,
+      this.probes,
+      c0_direct,
+      frame.emitter_influence,
+      visibility_args,
+    ];
+    this.far_resolve_pass.outputs = [direct, fallback_queue, fallback_args];
     graph.add_pass(
       "rtgi_far_receiver_resolve",
       RenderPassFlags.Compute,
@@ -1193,6 +1433,24 @@ export class RTGI {
         g
           .get_physical_pass(f.current_pass)
           .dispatch_indirect(g.get_physical_buffer(visibility_args), 12)
+    );
+    this.far_fallback_pass.inputs = [
+      ...common,
+      fallback_queue,
+      fallback_args,
+      direct,
+      probe_indices,
+      probe_witnesses,
+    ];
+    this.far_fallback_pass.outputs[0] = direct;
+    graph.add_pass(
+      "rtgi_far_receiver_fallback",
+      RenderPassFlags.Compute,
+      this.far_fallback_pass,
+      (g, f) =>
+        g
+          .get_physical_pass(f.current_pass)
+          .dispatch_indirect(g.get_physical_buffer(fallback_args), 4)
     );
     const resolve_c0 = this.resolve_c0_pass.inputs;
     resolve_c0[0] = this.hashmaps;

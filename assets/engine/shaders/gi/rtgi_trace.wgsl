@@ -50,7 +50,7 @@ fn rtgi_visible_light(position: vec3<f32>, hit_normal: vec3<f32>, light_sample: 
         }
         let cosine = max(dot(hit_normal, get_light_dir(candidate, position)), 0.0);
         let weight = power * get_light_attenuation(candidate, position) * cosine;
-        total                     += weight;
+        total                       += weight;
         if weight > 0.0 && (index == INVALID_IDX || uint_to_normalized_float(hash(seed + i)) * total < weight) {
             index = id;
             selected = weight;
@@ -142,6 +142,9 @@ fn cs(
     }
 
     let backface = hit.tri_indices.w == 0u;
+    if WORLD_PACKET && batch.cache_mode > 2u {
+        ray_work[2u * batch.size + local_index].a = vec4<u32>(entity_index_lookup[hit.prim_store], hit.mesh_id, hit.tri_id_local, 0u);
+    }
     if backface && (batch.cache_mode != 1u || hit.t_hit > surface_cache_width(params.cell_size, ray_work[local_index].direction_or_level)) {
         store_hit(local_index, vec4<u32>(RTGI_BACKFACE, 0u, 0u, 0u), vec4<u32>(0u, 0u, 0u, distance_bits));
         return;
