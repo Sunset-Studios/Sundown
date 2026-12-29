@@ -142,3 +142,12 @@ fn rtgi_centroid_bounds(cell: vec3<i32>, width: f32, slices: u32) -> mat2x3<f32>
     let hi = vec3<f32>(firstLeadingBit(masks) + 1u) * (width * 0.125);
     return mat2x3<f32>(center + lo - epsilon,center + hi + epsilon);
 }
+
+// Compact emissive slots are allocated atomically. Compare the actual
+// triangle identity to keep quad ownership and source parameterization
+// invariant when those slots are permuted between frames.
+fn rtgi_far_identity_before(a: vec4<u32>, b: vec4<u32>) -> bool {
+    let lt = a < b;
+    let eq = a == b;
+    return lt.x || (eq.x && lt.y) || (eq.x && eq.y && lt.z) || (eq.x && eq.y && eq.z && lt.w);
+}

@@ -399,8 +399,24 @@ export class RTGI {
     };
     this.far_c0_meta_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_c0_meta.wgsl" } } },
-      inputs: Array(7),
-      outputs: Array(2),
+      inputs: Array(11),
+      outputs: Array(5),
+    };
+    this.far_c0_queue_config = {
+      name: "src_far_c0_queue",
+      format: "r32uint",
+      width: 256,
+      height: 256,
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+    };
+    this.far_c0_args_config = {
+      name: "src_far_c0_args",
+      size: 4,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.UNIFORM |
+        GPUBufferUsage.INDIRECT |
+        GPUBufferUsage.COPY_DST,
     };
     this.far_c0_demand_config = {
       name: "src_far_c0_demand",
@@ -419,7 +435,7 @@ export class RTGI {
     };
     this.far_c0_direct_pass = {
       shader_setup: far_receiver_anchor_shader,
-      inputs: Array(15),
+      inputs: Array(16),
       outputs: Array(1),
     };
     this.far_probe_meta_config = {
@@ -1272,9 +1288,11 @@ export class RTGI {
     const fallback_queue = graph.create_image(this.far_fallback_queue_config);
     const fallback_args = graph.create_buffer(this.far_fallback_args_config);
     const c0_demand = graph.create_buffer(this.far_c0_demand_config);
-    graph.add_pass("src_far_clear_demand", RenderPassFlags.GraphLocal, {}, (g, f, e) =>
-      e.clearBuffer(g.get_physical_buffer(c0_demand).buffer)
-    );
+    const c0_args = graph.create_buffer(this.far_c0_args_config);
+    graph.add_pass("src_far_clear_demand", RenderPassFlags.GraphLocal, {}, (g, f, e) => {
+      e.clearBuffer(g.get_physical_buffer(c0_demand).buffer);
+      e.clearBuffer(g.get_physical_buffer(c0_args).buffer);
+    });
     this.far_visibility_dispatch_pass.inputs = [
       this.radiance_cache.params,
       this.radiance_cache.ray_work,
@@ -1335,6 +1353,7 @@ export class RTGI {
     const c0_meta = graph.create_image(this.far_c0_meta_config);
     const c0_parents = graph.create_image(this.far_c0_parent_config);
     const c0_direct = graph.create_image(this.far_c0_direct_config);
+    const c0_queue = graph.create_image(this.far_c0_queue_config);
     const c0_indices = graph.create_image(this.far_c0_indices_config);
     this.far_probe_index_pass.inputs = [
       frame.depth,
@@ -1367,9 +1386,12 @@ export class RTGI {
       c0_parents,
       c0_demand,
       frame.world_anchors,
+      c0_direct,
+      c0_queue,
+      c0_args,
       visibility_args,
     ];
-    this.far_c0_meta_pass.outputs = [c0_meta, c0_parents];
+    this.far_c0_meta_pass.outputs = [c0_meta, c0_parents, c0_direct, c0_queue, c0_args];
     graph.add_pass("src_far_c0_meta", RenderPassFlags.Compute, this.far_c0_meta_pass, (g, f) =>
       g
         .get_physical_pass(f.current_pass)
@@ -1381,13 +1403,12 @@ export class RTGI {
       c0_parents,
       probe_witnesses,
       c0_direct,
-      visibility_args,
+      c0_queue,
+      c0_args,
     ];
     this.far_c0_direct_pass.outputs[0] = c0_direct;
     graph.add_pass("src_far_c0_direct", RenderPassFlags.Compute, this.far_c0_direct_pass, (g, f) =>
-      g
-        .get_physical_pass(f.current_pass)
-        .dispatch_indirect(g.get_physical_buffer(visibility_args), 36)
+      g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(c0_args), 4)
     );
     this.far_coarse_pass.inputs = [
       ...common,
