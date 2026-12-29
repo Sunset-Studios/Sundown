@@ -71,6 +71,30 @@ const ssr_resolve_image_config = {
   force: false,
 };
 
+const ssr_emissive_image_config = {
+  name: "ssr_emissive",
+  format: "rgba16float",
+  width: 0,
+  height: 0,
+  usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+  force: false,
+};
+const ssr_emissive_coarse_config = {
+  ...ssr_emissive_image_config,
+  name: "ssr_emissive_coarse",
+  format: "rgba32uint",
+};
+const ssr_emissive_coarse_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "reflections/rtgi_reflection_emissive.wgsl",
+      defines: { REFLECTION_EMISSIVE_COARSE: true },
+    },
+  },
+};
+const ssr_emissive_shader = {
+  pipeline_shaders: { compute: { path: "reflections/rtgi_reflection_emissive.wgsl" } },
+};
 const ssr_temporal_image_config = {
   name: "ssr_temporal",
   format: "rgba16float",
@@ -159,6 +183,12 @@ class ReflectionBatch extends RayTraceBatch {
 export class SSR {
   batches = [];
   reflection_texture = null;
+  emissive_pass = { shader_setup: ssr_emissive_shader, inputs: Array(18), outputs: Array(1) };
+  emissive_coarse_pass = {
+    shader_setup: ssr_emissive_coarse_shader,
+    inputs: Array(18),
+    outputs: Array(1),
+  };
 
   add_depth_pyramid(render_graph, width, height, depth_texture, force_recreate) {
     ssr_nearest_depth_config.width = Math.max(1, width >> 1);
@@ -314,5 +344,59 @@ export class SSR {
         pass.dispatch(Math.ceil(width / 8), Math.ceil(height / 8), 1);
       }
     );
+    if (rtgi && rtgi.debug_level < 0) {
+      ssr_emissive_image_config.width = width;
+      ssr_emissive_image_config.height = height;
+      ssr_emissive_image_config.force = force_recreate;
+      const combined = render_graph.create_image(ssr_emissive_image_config);
+      const cache = rtgi.radiance_cache;
+      const frame = rtgi.frame;
+      const inputs = this.emissive_pass.inputs;
+      inputs[0] = cache.params;
+      inputs[1] = cache.ray_work;
+      inputs[2] = frame.tlas_bounds;
+      inputs[3] = frame.tlas_info;
+      inputs[4] = frame.blas_nodes;
+      inputs[5] = frame.blas_directory;
+      inputs[6] = frame.compact_transforms;
+      inputs[7] = frame.index_buffer;
+      inputs[8] = cache.entity_index_lookup;
+      inputs[9] = frame.emissive_lights;
+      inputs[10] = depth_texture;
+      inputs[11] = gbuffer_normal;
+      inputs[12] = gbuffer_motion_emissive;
+      inputs[13] = gbuffer_albedo;
+      inputs[14] = gbuffer_smra;
+      ssr_emissive_coarse_config.width = Math.ceil(width / 12) * 7;
+      ssr_emissive_coarse_config.height = Math.ceil(height / 12);
+      ssr_emissive_coarse_config.force = force_recreate;
+      const coarse = render_graph.create_image(ssr_emissive_coarse_config);
+      for (let i = 0; i < 15; i++) this.emissive_coarse_pass.inputs[i] = inputs[i];
+      this.emissive_coarse_pass.inputs[15] = this.emissive_coarse_pass.outputs[0] = coarse;
+      this.emissive_coarse_pass.inputs[16] = frame.far_probe_indices;
+      this.emissive_coarse_pass.inputs[17] = frame.far_probe_witnesses;
+      render_graph.add_pass(
+        "ssr_far_emissive_coarse",
+        RenderPassFlags.Compute,
+        this.emissive_coarse_pass,
+        (g, fd) =>
+          g
+            .get_physical_pass(fd.current_pass)
+            .dispatch(Math.ceil(width / 12), Math.ceil(height / 12), 1)
+      );
+      inputs[15] = this.reflection_texture;
+      inputs[16] = coarse;
+      inputs[17] = this.emissive_pass.outputs[0] = combined;
+      render_graph.add_pass(
+        "ssr_far_emissive",
+        RenderPassFlags.Compute,
+        this.emissive_pass,
+        (g, fd) =>
+          g
+            .get_physical_pass(fd.current_pass)
+            .dispatch(Math.ceil(width / 8), Math.ceil(height / 4), 1)
+      );
+      this.reflection_texture = combined;
+    }
   }
 }

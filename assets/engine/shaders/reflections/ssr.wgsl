@@ -2,7 +2,9 @@
 #include "reflections/ssr_common.wgsl"
 #if BVH_REFLECTIONS
 #include "gi/surface_cache_common.wgsl"
-#include "visibility/visibility_position_correction.wgsl"
+#include "gi/src_common.wgsl"
+#include "gi/src_receiver.wgsl"
+#include "gi/rtgi_emissive_common.wgsl"
 #else
 #include "lighting_common.wgsl"
 #endif
@@ -205,16 +207,26 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
 #endif
     let normal = safe_normalize(normal_data);
     let view_dir = safe_normalize(view_buffer[view_index].view_position.xyz - position);
+#if BVH_REFLECTIONS
+    let far_count = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x;
+    let source_eligible = roughness > REFLECTION_SOURCE_MIN_ROUGHNESS && far_count > 0u && far_count <= REFLECTION_SOURCE_CAP && (roughness > 0.2 || layer_bits(textureLoad(gbuffer_normal,full_coord,0).w) == 0u);
+    var receiver = SrcReceiver(normal,false);
+    if source_eligible {receiver=src_receiver(full_coord,full_resolution,normal,depth,position,depth_texture,motion_texture);}
+    let geometric = receiver.normal;
+#else
+    let geometric = normal;
+#endif
+
 
     var ray_dir = reflect(-view_dir, normal);
     if roughness > 0.02 {
         let sequence = ssr_sequence(cell, (full_resolution.x + 1u) / 2u);
         for (var retry = 0u; retry < SSR_RAY_DIR_RETRIES; retry++) {
             let xi = fract(sequence + f32(retry) * SSR_R2_STEP);
-            let sampled = sample_ggx(normal, roughness, xi.x, xi.y);
+            let sampled = sample_ggx(normal,roughness,xi.x,xi.y);
             let h = safe_normalize(mix(normal, sampled, smoothstep(0.02, SSR_MIRROR_ROUGHNESS, roughness)));
             ray_dir = reflect(-view_dir, h);
-            if dot(normal, ray_dir) > 0.0 {
+            if dot(normal, ray_dir) > 0.0 && dot(geometric,ray_dir)>0.0 {
                 break;
             }
         }
@@ -223,8 +235,15 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
         textureStore(out_raycast_hit, full_coord, vec4<f32>(0.0));
         return false;
     }
+    // Shading normals select the microfacet lobe; the actual surface
+    // hemisphere still constrains transport. Do not send a reflected ray
+    // through the receiver or place its origin behind the geometric plane.
+    if dot(geometric,ray_dir)<=0.0 {
+        textureStore(out_raycast_hit,full_coord,vec4<f32>(0.0,0.0,0.0,-0.001));
+        return false;
+    }
     let trace = trace_hiz(
-        position + normal * 0.0001,
+        position + geometric * 0.0001,
         ray_dir,
         view_index,
         roughness,
@@ -235,12 +254,16 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
     if trace.z == 0.0 && depth < 1.0 {
         needs_bvh_ray = true;
         let lod_error = max(-textureLoad(albedo_texture, full_coord, 0).a, 0.0);
-        let origin = rtgi_origin(position, normal, correction) + normal * lod_error;
+        let origin = rtgi_origin(position, geometric, correction) + geometric * lod_error;
         let seed = hash(index ^ hash(u32(frame_info.frame_index)));
         let light_sample = uint_to_normalized_float(seed);
         ray_work[local_index].a = vec4<u32>(bitcast<vec3<u32>>(ray_dir), bitcast<u32>(light_sample));
+        var receiver_class = bitcast<u32>(roughness);
+        if source_eligible {
+            if ssr_far_receiver_supported(normal,receiver.planar) {receiver_class |= 0x80000000u;}
+        }
         ray_work[source] = RTGITraceWork(
-            vec4<u32>(bitcast<vec3<u32>>(origin), u32(roughness <= SSR_MIRROR_ROUGHNESS)),
+            vec4<u32>(bitcast<vec3<u32>>(origin), receiver_class),
             0u, 0u, local_index, seed
         );
     }
