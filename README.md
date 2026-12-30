@@ -154,10 +154,17 @@ and report details.
   ray per visible G-buffer pixel. PTGI
   shares the same BVH, emitter and analytic-light samplers, world-space
   multibounce surface cache, and SSR/BVH reflection fallback. A geometry-aware
-  fresh-sample spatial reconstruction, finite eight-frame temporal window,
+  fresh-sample spatial reconstruction, exact sliding eight-frame temporal window,
   and variance-guided wavelet filtering resolve the diffuse estimate.
   Mature world-space surface-cache cells guide the primary cosine samples
   with a fully supported and PDF-compensated directional proposal.
+  PTGI skips emitter preparation when the current frame has no emitters.
+  A GPU-built flux-guided light hierarchy samples secondary-cache emissives
+  with matched selection and hit PDFs; the exact primary sampler covers the
+  physical ray reach for sparse broad-light sets, retaining bounded traversal
+  in dense-light scenes.
+  Opt in to experimental current-frame spatial path reuse with
+  `renderer.gi.ptgi.spatial_reuse=true` (off by default).
   RTGI remains selectable for comparison.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.

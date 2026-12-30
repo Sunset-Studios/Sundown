@@ -15,6 +15,12 @@
 @group(1) @binding(8) var<storage, read_write> tickets: array<atomic<u32>>;
 @group(1) @binding(9) var<storage, read> cache_guides: array<vec4<f32>>;
 #include "gi/ptgi_guiding.wgsl"
+#include "gi/rtgi_emissive_common.wgsl"
+@group(1) @binding(10) var<storage, read_write> emissive_dispatch: array<u32>;
+#if PTGI_SPATIAL_PRIMARY
+@group(1) @binding(11) var reuse_receivers: texture_storage_2d<rgba32uint, write>;
+@group(1) @binding(12) var reuse_guides: texture_storage_2d<r32uint, write>;
+#endif
 #else
 @group(1) @binding(8) var<storage, read_write> ranges: SrcRayRanges;
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
@@ -114,6 +120,9 @@ fn prepare_ray(local_index: u32) -> u32 {
             ray_work[local_index].a.x = RTGI_INACTIVE;
             return INACTIVE_BIN;
         }
+#if PTGI_SPATIAL_PRIMARY
+        textureStore(reuse_guides, pixel, vec4<u32>(0u));
+#endif
         let pixel_depth = textureLoad(depth_texture, pixel, 0).r;
         let normal_data = textureLoad(normal_texture, pixel, 0);
         if pixel_depth >= 1.0 || normal_data.w <= 0.0 || dot(normal_data.xyz, normal_data.xyz) <= 1e-8 {
@@ -212,6 +221,10 @@ fn prepare_ray(local_index: u32) -> u32 {
 #endif
     }
     let origin = rtgi_origin(position, normal, correction) + normal * lod_error;
+#if PTGI_SPATIAL_PRIMARY
+    textureStore(reuse_receivers, pixel, vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal)));
+    textureStore(reuse_guides, pixel, vec4<u32>(ray_work[2u * batch.size + local_index].a.x, 0u, 0u, 0u));
+#endif
     let source = batch.size + local_index;
     ray_work[source].a = vec4<u32>(bitcast<vec3<u32>>(origin), surface_cache_pack_normal(normal));
     ray_work[source].direction_or_level = surface_cache_pack_normal(direction);
@@ -240,6 +253,14 @@ fn trace_sample_index(index: u32) -> u32 {
 // Inactive samples sort last. Only execution order changes, not wavefront slots.
 @compute @workgroup_size(256)
 fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+#if PTGI_MODE
+    if group.x == 0u && lane == 0u {
+        let has_emitters = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x != 0u;
+        emissive_dispatch[0] = select(0u, (batch.size + 63u) / 64u, has_emitters);
+        emissive_dispatch[1] = 1u;
+        emissive_dispatch[2] = 1u;
+    }
+#endif
     let start = group.x * 1024u;
     var indices: array<u32, 4>;
     var bins: array<u32, 4>;

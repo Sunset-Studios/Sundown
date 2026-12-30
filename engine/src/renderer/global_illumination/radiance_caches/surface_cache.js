@@ -23,6 +23,8 @@ const EMITTER_CELL_RECORDS = 131072;
 const EMITTER_HEAD_RECORDS = 2048;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
 const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096 + 17 + 256 + 128;
+// Two RTGIRayWork records per light-tree node and bounded compact-list links.
+const PTGI_TREE_RECORDS = 2 * 4681 + (4096 + 16384 + 2 * 65536) / 8;
 
 const emitter_bin_finalize_shader = {
   pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin_finalize.wgsl" } },
@@ -32,13 +34,47 @@ const ptgi_prepare_shader = {
     compute: { path: "gi/surface_cache_prepare.wgsl", defines: { PTGI_MODE: true } },
   },
 };
+const ptgi_spatial_prepare_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/surface_cache_prepare.wgsl",
+      defines: { PTGI_MODE: true, PTGI_SPATIAL_PRIMARY: true },
+    },
+  },
+};
 const ptgi_emissive_shader = {
   pipeline_shaders: {
     compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { PTGI_PRIMARY: true } },
   },
 };
+const ptgi_cache_emissive_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/rtgi_emissive_prepare.wgsl",
+      defines: { RTGI_CACHE_RAYS: true, PTGI_LIGHT_TREE: true },
+    },
+  },
+};
+const ptgi_tree_assign_shader = {
+  pipeline_shaders: { compute: { path: "gi/ptgi_light_tree_build.wgsl", defines: { PTGI_TREE_ASSIGN: true } } },
+};
+const ptgi_tree_leaves_shader = {
+  pipeline_shaders: { compute: { path: "gi/ptgi_light_tree_build.wgsl", defines: { PTGI_TREE_LEAVES_PASS: true } } },
+};
+const ptgi_tree_root_shader = {
+  pipeline_shaders: { compute: { path: "gi/ptgi_light_tree_build.wgsl" } },
+};
+const ptgi_tree_shaders = [ptgi_tree_assign_shader,ptgi_tree_leaves_shader,ptgi_tree_root_shader];
 const ptgi_shade_shader = {
   pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl", defines: { PTGI_MODE: true } } },
+};
+const ptgi_spatial_shade_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/rtgi_shade.wgsl",
+      defines: { PTGI_MODE: true, PTGI_SPATIAL_PRIMARY: true },
+    },
+  },
 };
 const ptgi_feedback_shader = {
   pipeline_shaders: {
@@ -198,6 +234,10 @@ export class RayTraceBatch {
       shade[16] = frame.extra_c0_counts;
       this.shade_pass.outputs[0] = cache.ray_work;
       this.shade_pass.outputs[1] = output;
+      if (this.spatial_reuse) {
+        shade[17] = this.shade_pass.outputs[2] = frame.reuse_endpoints;
+        shade[18] = this.shade_pass.outputs[3] = frame.reuse_secondary;
+      }
     } else if (this.data[3]) {
       shade[16] = cache.textures.specular;
       shade[17] = cache.textures.ao;
@@ -527,22 +567,34 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
 
 /** Per-pixel cosine-weighted wavefront and shared-cache update with no RC resources. */
 export class PTGITraceBatch extends RayTraceBatch {
-  constructor(name, start, cache_mode = false) {
+  constructor(name, start, cache_mode = false, spatial_reuse = false) {
     super(name, start, cache_mode);
     this.ptgi = true;
+    this.spatial_reuse = spatial_reuse && !cache_mode;
     this.prepare = {
-      shader_setup: ptgi_prepare_shader,
-      inputs: Array(10),
-      outputs: Array(2),
+      shader_setup: this.spatial_reuse ? ptgi_spatial_prepare_shader : ptgi_prepare_shader,
+      inputs: Array(this.spatial_reuse ? 13 : 11),
+      outputs: Array(this.spatial_reuse ? 5 : 3),
     };
     this.emissive = {
-      shader_setup: cache_mode ? cache_emissive_shader : ptgi_emissive_shader,
-      inputs: Array(14),
+      shader_setup: cache_mode ? ptgi_cache_emissive_shader : ptgi_emissive_shader,
+      inputs: Array(15),
       outputs: Array(1),
     };
-    this.shade_pass.shader_setup = ptgi_shade_shader;
-    this.shade_pass.inputs = Array(17);
-    this.shade_pass.outputs = Array(2);
+    this.emissive_dispatch_config = {
+      name: `${name}_emissive_dispatch`,
+      size: 3,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    };
+    this.execute_emissive = (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(this.emissive_dispatch), 0);
+    this.shade_pass.shader_setup = this.spatial_reuse
+      ? ptgi_spatial_shade_shader
+      : ptgi_shade_shader;
+    this.shade_pass.inputs = Array(this.spatial_reuse ? 19 : 17);
+    this.shade_pass.outputs = Array(this.spatial_reuse ? 4 : 2);
     this.feedback = {
       shader_setup: ptgi_feedback_shader,
       inputs: Array(9),
@@ -572,6 +624,12 @@ export class PTGITraceBatch extends RayTraceBatch {
     prepare[7] = frame.albedo;
     prepare[8] = this.prepare.outputs[1] = frame.extra_c0_counts;
     prepare[9] = cache.guides;
+    this.emissive_dispatch = graph.create_buffer(this.emissive_dispatch_config);
+    prepare[10] = this.prepare.outputs[2] = this.emissive_dispatch;
+    if (this.spatial_reuse) {
+      prepare[11] = this.prepare.outputs[3] = frame.reuse_receivers;
+      prepare[12] = this.prepare.outputs[4] = frame.reuse_guides;
+    }
     graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare, this.execute_prepare);
     this.add_trace(graph, cache, frame);
 
@@ -582,8 +640,14 @@ export class PTGITraceBatch extends RayTraceBatch {
     emissive[11] = frame.motion;
     emissive[12] = frame.prev_normal;
     emissive[13] = frame.history;
+    emissive[14] = this.emissive_dispatch;
     this.emissive.outputs[0] = cache.ray_work;
-    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive, this.execute_trace);
+    graph.add_pass(
+      this.emissive_name,
+      RenderPassFlags.Compute,
+      this.emissive,
+      this.execute_emissive
+    );
     this.add_shade(graph, cache, frame, frame.output);
 
     const feedback = this.feedback.inputs;
@@ -640,6 +704,9 @@ export class SurfaceRadianceCache {
       size: 65537,
       usage: GPUBufferUsage.STORAGE,
     };
+    this.tree_passes = ptgi_tree_shaders.map((shader_setup) => ({
+      shader_setup, inputs: Array(2), outputs: Array(1),
+    }));
     this.bin_finalize = {
       shader_setup: emitter_bin_finalize_shader,
       inputs: Array(3),
@@ -672,10 +739,11 @@ export class SurfaceRadianceCache {
       graph.get_physical_buffer(this.params).write_raw(this.params_data);
       const work = graph.get_physical_buffer(this.ray_work).buffer;
       const recordBytes = RAY_WORDS * 4;
+      const treeRecords = this.ptgi ? PTGI_TREE_RECORDS : 0;
       encoder.clearBuffer(
         work,
-        work.size - EMITTER_RECORDS * recordBytes,
-        (EMITTER_RECORDS - EMITTER_BUCKET_RECORDS) * recordBytes
+        work.size - (EMITTER_RECORDS + treeRecords) * recordBytes,
+        (EMITTER_RECORDS + treeRecords - EMITTER_BUCKET_RECORDS) * recordBytes
       );
       encoder.clearBuffer(
         work,
@@ -729,7 +797,7 @@ export class SurfaceRadianceCache {
     const ray_capacity = Math.max(2 * this.update_batch.data[1], 3 * RTGI_PIXEL_BATCH_SIZE);
     // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
     const work_size =
-      Math.max(ray_capacity + EMITTER_RECORDS, Math.ceil(pixel_count / RAY_WORDS)) * RAY_WORDS;
+      Math.max(ray_capacity + EMITTER_RECORDS + (this.ptgi ? PTGI_TREE_RECORDS : 0), Math.ceil(pixel_count / RAY_WORDS)) * RAY_WORDS;
     this.work_config.force = work_size > this.work_config.size;
     this.work_config.size = Math.max(work_size, this.work_config.size);
     this.ray_work = graph.create_buffer(this.work_config);
@@ -764,6 +832,19 @@ export class SurfaceRadianceCache {
       (g, f) =>
         g.get_physical_pass(f.current_pass).dispatch((EMITTER_HEAD_RECORDS * RAY_WORDS) / 64, 1, 1)
     );
+    if (this.ptgi) {
+      const names = ["ptgi_tree_assign", "ptgi_tree_leaves", "ptgi_tree_root"];
+      for (let i = 0; i < 3; i++) {
+        const pass = this.tree_passes[i];
+        pass.inputs[0] = emissive_lights;
+        pass.inputs[1] = pass.outputs[0] = this.ray_work;
+        const groups = [this.bin_groups, 64, 1][i];
+        graph.add_pass(names[i], RenderPassFlags.Compute, pass, (g, f) =>
+          g.get_physical_pass(f.current_pass).dispatch(groups, 1, 1)
+        );
+      }
+    }
+
   }
 
   add_passes(graph, frame) {

@@ -12,10 +12,38 @@ path tracer and not a radiance-cascade mode. Set the console variable
 2. Launch one cosine-weighted hemisphere path per valid visible pixel through
    the shared BVH. A temporally advancing R2 sequence supplies the directions.
    The existing triangle emitter proposal and analytic-light sampling provide
-   direct-light samples; forward and reverse MIS both use the cosine PDF.
+   direct-light samples; forward and reverse MIS both use the same
+   PDF-compensated cosine/learned-sector mixture. PTGI stores the current
+   compact emitter count in its otherwise unused RC far-list word; the
+   prepare pass writes indirect dispatch dimensions. A zero count skips
+   emissive preparation and shade uses the original primary/light record.
+   Occupied X-row masks are loaded once per block, and projection avoids
+   unnecessary spherical excess and redundant hit-identity work.
    Broad sources are sampled directly, not subtracted through an RC source
    visibility field. The primary emitter proposal covers 18 m fine-grid
-   support and 64–96 m coarse support, tapered consistently in both PDFs.
+   support and bounded coarse support in dense-emitter scenes. For a
+   sparse broad-emitter grid (at most 256 compact triangles), the GPU bin
+   pass records its actual maximum centroid radius and count. The exact
+   primary proposal searches `ceil((ray reach + max radius) / cell width)`
+   cells in each direction and conservatively rejects triangles whose
+   bounding sphere cannot intersect the ray reach. There is no artificial
+   large-emitter support taper inside that physical domain. Both selection
+   and primary-hit MIS use the same untapered support. This prevents rare
+   high-energy hits on distant area lights from dominating eight-frame
+   reconstruction, without changing the path or visibility-sample cap.
+   Dense broad-emitter scenes retain their prior bounded exact proposal to
+   avoid an expensive exhaustive per-pixel scan.
+   For secondary cache rays, a GPU-built Morton light hierarchy replaces
+   exhaustive proposal traversal. Every compact triangle is assigned to one
+   of 4096 leaves, including arbitrarily dense leaves, and flux-weighted
+   node bounds guide selection. Conservative geometric rejection excludes
+   only sources outside the possible receiver hemisphere/ray reach or
+   exactly backfacing axial clusters. Selected-leaf probabilities and
+   primary-hit reverse probabilities use the same descent and conditional
+   distribution; the triangle identity lookup is collision-resolved.
+   Three small GPU build passes use about 0.86 MiB of extra scratch
+   in the existing PTGI ray-work buffer. The exact primary pixel selector remains unchanged because
+   approximate hierarchy proposals increased raw primary path variance.
 3. Shade the secondary hit with emission, a visibility-tested analytic light
    and outgoing diffuse radiance from the shared distance-scaled world-space
    cache. The cosine sampling cancels the visible diffuse cosine/PDF term;
@@ -28,23 +56,60 @@ path tracer and not a radiance-cascade mode. Set the console variable
 5. Reconstruct fresh primary samples over a geometry-compatible 3×3
    neighborhood before temporal accumulation. Reproject the finite history
    using motion, geometric normals, previous depth and position tests.
-   Four RGBE two-frame blocks store chronological estimates and counts;
-   advance the blocks every two rendered frames, dropping the oldest block
-   entirely. The screen history never contains more than eight frames (seven
-   or eight when fully populated), and no filtered-history recursion occurs.
+   Seven chronological RGBE estimates plus the current frame form an exact
+   sliding eight-frame window, expiring one observation per frame rather than
+   two every other frame. The spare word stores the previous raster depth
+   correction, so reprojection compares the actual receiving planes and
+   accounts for larger pixel footprints at grazing angles. No filtered-history
+   recursion occurs. Accumulate the log-luminance deviation with a weighted
+   online variance update in f32; store the variance itself, not a pair of
+   half-float raw moments, so bright low-variance areas retain precision.
    Five geometry/variance-weighted wavelet passes (steps 1, 2, 4, 8, 16)
-   reconstruct the output, with a conservative final pass. Separate
+   reconstruct the output, weighting samples by valid frame support with a
+   conservative final pass. The first two passes share their geometry and
+   color neighborhoods in workgroup tiles, retaining the same filter taps.
+   Separate
    bind-group keys are required for each ping-pong history slot.
 6. Deferred lighting applies the visible material. SSR uses its existing
    ray-traced fallback, with the same world cache and visible diffuse result.
 
 The full-resolution reconstruction storage is seven RGBA16F textures
-and two RGBA32Uint block textures (88 bytes per pixel); the cascade
+and four RGBA32Uint sample textures (120 bytes per pixel); the cascade
 allocations and source field do not exist in this strategy. The cache-guiding
 sidecar is four floats per existing cache cell (4 MiB). The shared surface
 cache keeps its original capacity and separate multibounce history: the
 eight-frame bound is on screen-space reconstruction, not recursive cache
 convergence. PTGI is software ray tracing and does not require hardware RT.
+
+## Experimental spatial path reuse
+
+Set `renderer.gi.ptgi.spatial_reuse=true` to opt in. It remains off by
+default: initial tests lower raw transport variance but the remaining
+correlated final-image noise and GPU cost do not yet justify enabling it
+universally. The feature does not maintain temporal reservoirs.
+
+The primary preparation retains the exact biased world origin, packed
+receiver normal and four-sector proposal. Shading splits primary emissive
+MIS and explicit emitter illumination from diffuse reflected radiance and
+sky radiance. The latter are reusable current-frame candidates. An 8×8
+workgroup permutes screen tiles so 4/8-pixel-spaced reciprocal two/four
+receiver groups share reconnect densities. Receiver compatibility and the
+existing preceding finite history's variance/support determine the number
+of proposals before the current ray samples are considered. Each selected
+neighbor endpoint is visibility-tested by a BVH any-hit query. For a surface
+endpoint, the proposal density is converted from solid angle to area via
+the target cosine divided by squared distance; sky samples retain solid
+angle measure. The outgoing estimate is divided by the sum of all active
+proposal densities (balance MIS), including each proposal's actual
+visibility support. Nearby endpoints whose cache lookup depends on hit
+distance are excluded symmetrically and keep their original estimate; so
+do unsupported groups. No untested neighbor visibility is inherited.
+The emitter MIS and direct estimator remain at the actual shading pixel.
+
+Five additional current-frame images use 52 bytes/pixel in opt-in mode:
+receiver and endpoint RGBA32Uint, guide R32Uint, secondary and resolved
+RGBA16Float. No extra history is allocated. The zero-emitter dispatch
+optimization is independent of this option and runs in default mode too.
 
 ## Source map and validation
 
@@ -55,7 +120,11 @@ convergence. PTGI is software ray tracing and does not require hardware RT.
 - `assets/engine/shaders/gi/surface_cache_prepare.wgsl`,
   `rtgi_emissive_prepare.wgsl`, `rtgi_shade.wgsl`: primary cosine path,
   complementary emitter densities, diffuse integration.
+- `assets/engine/shaders/gi/ptgi_light_tree_{common,build,sample}.wgsl`:
+  secondary emitter hierarchy, geometric support and matching forward/reverse PDFs.
 - `assets/engine/shaders/gi/ptgi_guiding.wgsl`: sector sampling and PDF.
+- `assets/engine/shaders/gi/ptgi_spatial_common.wgsl` and
+  `ptgi_spatial_fused.wgsl`: opt-in reciprocal spatial proposal reuse.
 - `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_atrous.wgsl`:
   receiver-validated temporal and spatial reconstruction.
 - `assets/engine/shaders/gi/surface_cache_seed.wgsl`: compatible new cache

@@ -16,7 +16,12 @@
 @compute @workgroup_size(128, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let index = gid.x;
-    if index == 0u {emitter_next[RTGI_EMITTER_CELL_CAP] = 0u;}
+    if index == 0u {
+        emitter_next[RTGI_EMITTER_CELL_CAP] = 0u;
+#if PTGI_MODE
+        atomicStore(&reservoirs[rtgi_far_list_base(arrayLength(&reservoirs) / RTGI_EMITTER_RECORD_WORDS) * RTGI_EMITTER_RECORD_WORDS], emitters.header.light_count);
+#endif
+    }
     if index >= min(65536u, min(emitters.header.light_count, arrayLength(&emitters.lights))) {
         return;
     }
@@ -57,6 +62,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicOr(&reservoirs[row_base + rtgi_emitter_row_index(cell,width)],1u << (bitcast<u32>(cell.x) & 31u));
     let grid = u32(width == RTGI_LARGE_EMITTER_CELL_SIZE);
     let bounds = arrayLength(&reservoirs) - (RTGI_EMITTER_RECORDS + RTGI_EMITTER_GRIDS - grid) * RTGI_EMITTER_RECORD_WORDS;
+#if PTGI_MODE
+    if grid == 1u {
+        // Positive finite radii preserve ordering as unsigned float bits.
+        atomicMax(&reservoirs[bounds + 3u], bitcast<u32>(light.position_radius.w));
+        atomicAdd(&reservoirs[bounds + 7u], 1u);
+    }
+#endif
     let ordered = bitcast<vec3<u32>>(cell) ^ vec3<u32>(RTGI_CELL_SIGN);
     for (var axis = 0u; axis < 3u; axis++) {
         atomicMax(&reservoirs[bounds + axis], ~ordered[axis]);

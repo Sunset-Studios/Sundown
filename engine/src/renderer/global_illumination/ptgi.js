@@ -1,3 +1,5 @@
+import { EngineCVars } from "../../../config/cvars.js";
+import { CVarSystem } from "../../core/cvar_system.js";
 import { DebugDrawType, RenderPassFlags } from "../renderer_types.js";
 import {
   PTGITraceBatch,
@@ -10,7 +12,13 @@ const ptgi_filter_shader = {
 };
 const ptgi_filter_first_shader = {
   pipeline_shaders: {
-    compute: { path: "gi/ptgi_atrous.wgsl", defines: { PTGI_WIDE_FIRST: true } },
+    compute: { path: "gi/ptgi_atrous_tiled.wgsl", defines: { PTGI_TILED_FIRST: true } },
+  },
+};
+
+const ptgi_filter_second_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/ptgi_atrous_tiled.wgsl", defines: { PTGI_TILED_SECOND: true } },
   },
 };
 
@@ -20,10 +28,11 @@ export class PTGI {
     this.radiance_cache = new SurfaceRadianceCache(true);
     this.frame = {};
     this.batches = [];
+    this.reuse_batches = [];
+    this.spatial_reuse = null;
     this.debug_level = -1;
     this.accumulation = "denoised";
     this.history_index = 0;
-    this.history_phase = 0;
     this.history_valid = false;
     this.bound_accumulation = null;
     this.width = 0;
@@ -32,10 +41,29 @@ export class PTGI {
       GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
     const image = (name) => ({ name, width: 0, height: 0, format: "rgba16float", usage });
     this.raw_config = image("ptgi_raw");
+    this.reuse_receivers_config = image("ptgi_reuse_receivers");
+    this.reuse_receivers_config.format = "rgba32uint";
+    this.reuse_guides_config = image("ptgi_reuse_guides");
+    this.reuse_guides_config.format = "r32uint";
+    this.reuse_endpoints_config = image("ptgi_reuse_endpoints");
+    this.reuse_endpoints_config.format = "rgba32uint";
+    this.reuse_secondary_config = image("ptgi_reuse_secondary");
+    this.reuse_output_config = image("ptgi_reused");
+    this.reuse_reconnect = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_spatial_fused.wgsl" } } },
+      inputs: Array(17),
+      outputs: Array(1),
+    };
+    this.reuse_keys = ["ptgi_reuse_0", "ptgi_reuse_1", "ptgi_reuse_cold"];
+    this.dispatch_reconnect = (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch(Math.ceil(this.width / 16) * 2, Math.ceil(this.height / 16) * 2, 1);
     this.history_configs = [image("ptgi_history_0"), image("ptgi_history_1")];
     this.moment_configs = [image("ptgi_moments_0"), image("ptgi_moments_1")];
     this.block_configs = [image("ptgi_block_0"), image("ptgi_block_1")];
-    for (const block of this.block_configs) block.format = "rgba32uint";
+    this.tail_configs = [image("ptgi_tail_0"), image("ptgi_tail_1")];
+    for (const block of [...this.block_configs, ...this.tail_configs]) block.format = "rgba32uint";
     this.filter_configs = [image("ptgi_filter_0"), image("ptgi_filter_1")];
     this.black_config = {
       name: "ptgi_black",
@@ -59,8 +87,8 @@ export class PTGI {
     this.seed_keys = ["ptgi_seed_0", "ptgi_seed_1", "ptgi_seed_filtered"];
     this.history_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_temporal.wgsl" } } },
-      inputs: Array(13),
-      outputs: Array(3),
+      inputs: Array(15),
+      outputs: Array(4),
     };
     this.filter_passes = [1, 2, 4, 8, 16].map((step, index) => ({
       data: new Uint32Array([step, 0, 0, 0]),
@@ -70,7 +98,12 @@ export class PTGI {
         size: 4,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       },
-      shader_setup: index === 0 ? ptgi_filter_first_shader : ptgi_filter_shader,
+      shader_setup:
+        index === 0
+          ? ptgi_filter_first_shader
+          : index === 1
+            ? ptgi_filter_second_shader
+            : ptgi_filter_shader,
       inputs: Array(7),
       outputs: Array(1),
     }));
@@ -133,6 +166,12 @@ export class PTGI {
     }
     this.width = width;
     this.height = height;
+    const use_spatial = CVarSystem.get(EngineCVars.Renderer.PTGISpatialReuse, false);
+    if (this.spatial_reuse !== use_spatial) {
+      this.spatial_reuse = use_spatial;
+      this.history_valid = false;
+      graph.mark_pass_cache_bind_groups_dirty(true);
+    }
     if (force_recreate) this.history_valid = false;
     const frame = this.frame;
     frame.depth = depth;
@@ -152,9 +191,24 @@ export class PTGI {
     frame.force_recreate = force_recreate;
     this.resize_image(this.raw_config, force_recreate);
     frame.output = graph.create_image(this.raw_config);
+    if (use_spatial) {
+      this.resize_image(this.reuse_receivers_config, force_recreate);
+      this.resize_image(this.reuse_guides_config, force_recreate);
+      this.resize_image(this.reuse_endpoints_config, force_recreate);
+      this.resize_image(this.reuse_secondary_config, force_recreate);
+      this.resize_image(this.reuse_output_config, force_recreate);
+      frame.reuse_receivers = graph.create_image(this.reuse_receivers_config);
+      frame.reuse_guides = graph.create_image(this.reuse_guides_config);
+      frame.reuse_endpoints = graph.create_image(this.reuse_endpoints_config);
+      frame.reuse_secondary = graph.create_image(this.reuse_secondary_config);
+      frame.reuse_output = graph.create_image(this.reuse_output_config);
+    }
     frame.extra_c0_counts = graph.create_buffer(this.queue_config);
     const black = graph.create_image(this.black_config);
     const denoise = this.accumulation !== "off";
+    frame.reuse_prior_moments = black;
+    frame.reuse_prior_history = black;
+    frame.reuse_key = 2;
     if (denoise) {
       const previous = this.history_index;
       const next = previous ^ 1;
@@ -168,9 +222,18 @@ export class PTGI {
       frame.history = graph.create_image(this.history_configs[previous]);
       frame.next_history = graph.create_image(this.history_configs[next]);
       frame.previous_moments = graph.create_image(this.moment_configs[previous]);
+      if (this.history_valid) {
+        frame.reuse_prior_moments = frame.previous_moments;
+        frame.reuse_prior_history = frame.history;
+        frame.reuse_key = previous;
+      }
       frame.next_moments = graph.create_image(this.moment_configs[next]);
       frame.previous_block = graph.create_image(this.block_configs[previous]);
       frame.next_block = graph.create_image(this.block_configs[next]);
+      this.resize_image(this.tail_configs[previous], force_recreate);
+      this.resize_image(this.tail_configs[next], force_recreate);
+      frame.previous_tail = graph.create_image(this.tail_configs[previous]);
+      frame.next_tail = graph.create_image(this.tail_configs[next]);
     } else {
       frame.history_slot = 2;
       frame.history = black;
@@ -185,12 +248,19 @@ export class PTGI {
       emissive_lights,
       compact_transforms
     );
+    const batches = use_spatial ? this.reuse_batches : this.batches;
     for (let i = 0, start = 0; start < count; ++i, start += RTGI_PIXEL_BATCH_SIZE) {
-      const batch = (this.batches[i] ??= new PTGITraceBatch(`ptgi_pixels_${i}`, start));
+      const batch = (batches[i] ??= new PTGITraceBatch(
+        use_spatial ? `ptgi_reuse_pixels_${i}` : `ptgi_pixels_${i}`,
+        start,
+        false,
+        use_spatial
+      ));
       batch.set_size(Math.min(count - start, RTGI_PIXEL_BATCH_SIZE));
       batch.add_passes(graph, this.radiance_cache, frame);
     }
     this.radiance_cache.add_passes(graph, frame);
+    if (use_spatial) this.add_spatial_reuse(graph, frame);
     let diffuse = frame.output;
     if (denoise) {
       diffuse = this.add_denoise(graph, frame);
@@ -205,6 +275,37 @@ export class PTGI {
     this.debug_texture = null;
   }
 
+  /** Reconnect the reciprocal neighbor and combine the two current-frame proposals. */
+  add_spatial_reuse(graph, frame) {
+    const reconnect = this.reuse_reconnect;
+    reconnect.inputs[0] = this.radiance_cache.params;
+    reconnect.inputs[1] = frame.reuse_receivers;
+    reconnect.inputs[2] = frame.reuse_guides;
+    reconnect.inputs[3] = frame.reuse_endpoints;
+    reconnect.inputs[4] = frame.reuse_secondary;
+    reconnect.inputs[5] = frame.tlas_bounds;
+    reconnect.inputs[6] = frame.tlas_info;
+    reconnect.inputs[7] = frame.blas_nodes;
+    reconnect.inputs[8] = frame.blas_directory;
+    reconnect.inputs[9] = frame.compact_transforms;
+    reconnect.inputs[10] = frame.index_buffer;
+    reconnect.inputs[11] = this.radiance_cache.entity_index_lookup;
+    reconnect.inputs[12] = frame.output;
+    reconnect.inputs[13] = reconnect.outputs[0] = frame.reuse_output;
+    reconnect.inputs[14] = frame.reuse_prior_moments;
+    reconnect.inputs[15] = frame.reuse_prior_history;
+    reconnect.inputs[16] = frame.motion;
+    reconnect.bind_group_cache_key = this.reuse_keys[frame.reuse_key];
+    graph.add_pass(
+      "ptgi_spatial_reuse",
+      RenderPassFlags.Compute,
+      reconnect,
+      this.dispatch_reconnect
+    );
+    frame.reuse_base = frame.output;
+    frame.output = frame.reuse_output;
+  }
+
   resize_image(config, force) {
     config.width = this.width;
     config.height = this.height;
@@ -212,9 +313,7 @@ export class PTGI {
   }
 
   add_denoise(graph, frame) {
-    if (!this.history_valid) this.history_phase = 0;
     this.history_params[0] = Number(this.history_valid);
-    this.history_params[2] = this.history_phase;
     this.history_buffer = graph.create_buffer(this.history_params_config);
     graph.add_pass(
       "ptgi_history_upload",
@@ -238,9 +337,10 @@ export class PTGI {
     inputs[10] = pass.outputs[1] = frame.next_moments;
     inputs[11] = frame.previous_block;
     inputs[12] = pass.outputs[2] = frame.next_block;
+    inputs[13] = frame.previous_tail;
+    inputs[14] = pass.outputs[3] = frame.next_tail;
     graph.add_pass("ptgi_temporal", RenderPassFlags.Compute, pass, this.dispatch);
     this.history_index ^= 1;
-    this.history_phase = (this.history_phase + 1) & 1;
     this.history_valid = true;
     if (this.accumulation === "temporal") return frame.next_history;
 
