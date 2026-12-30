@@ -159,10 +159,11 @@ and report details.
   Mature world-space surface-cache cells guide the primary cosine samples
   with a fully supported and PDF-compensated directional proposal.
   PTGI skips emitter preparation when the current frame has no emitters.
-  A GPU-built flux-guided light hierarchy samples secondary-cache emissives
-  with matched selection and hit PDFs; the exact primary sampler covers the
-  physical ray reach for sparse broad-light sets, retaining bounded traversal
-  in dense-light scenes.
+  A GPU-built Morton light hierarchy provides the source clusters for
+  primary and cache-ray emitter sampling. Primary receiver tiles build a
+  compact adaptive hierarchy cut; coarse nodes are sampled conditionally,
+  rather than switching to exhaustive per-pixel traversal. Selection and
+  primary-hit MIS share the same PDFs, with receiver-local visibility.
   Opt in to experimental current-frame spatial path reuse with
   `renderer.gi.ptgi.spatial_reuse=true` (off by default).
   RTGI remains selectable for comparison.

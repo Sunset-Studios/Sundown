@@ -63,13 +63,36 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let link_base = ptgi_tree_link_base(arrayLength(&reservoirs)/8u);
 #if PTGI_TREE_LEAVES_PASS
     var node = ptgi_tree_empty_node();
+    var count = 0u;
     var link = tree_word(link_base+id.x);
     while link != 0u {
         let index = link-1u;
         let light = emitters.lights[index];
         let p = light.radiance_weight.w;
+        count++;
         node = ptgi_tree_merge(node,PtgiLightNode(vec4<f32>(light.position_radius.xyz,p),vec4<f32>(light.position_radius.xyz,light.position_radius.w),vec4<f32>(p*light.normal_area.xyz,f32(ptgi_tree_normal_mask(light.normal_area.xyz))),vec4<f32>(p*light.position_radius.xyz,p*light.position_radius.w*light.position_radius.w)));
         link = tree_word(link_base+PTGI_TREE_LEAVES+PTGI_TREE_HASH+index);
+    }
+    let records = arrayLength(&reservoirs) / 8u;
+    let meta_base = ptgi_tree_leaf_meta_base(records);
+    if count > 0u {
+        let offset = atomicAdd(&reservoirs[meta_base + 2u * PTGI_TREE_LEAVES], count);
+        atomicStore(&reservoirs[meta_base + 2u * id.x], offset);
+        atomicStore(&reservoirs[meta_base + 2u * id.x + 1u], count);
+        let cdf = ptgi_tree_leaf_cdf_base(records);
+        let reverse = ptgi_tree_leaf_offset_base(records);
+        var prefix = 0.0;
+        var cursor = offset;
+        link = tree_word(link_base + id.x);
+        while link != 0u {
+            let emitter = link - 1u;
+            prefix += max(emitters.lights[emitter].radiance_weight.w, 0.0);
+            atomicStore(&reservoirs[cdf + 2u * cursor], emitter);
+            atomicStore(&reservoirs[cdf + 2u * cursor + 1u], bitcast<u32>(prefix));
+            atomicStore(&reservoirs[reverse + emitter], cursor);
+            cursor++;
+            link = tree_word(link_base + PTGI_TREE_LEAVES + PTGI_TREE_HASH + emitter);
+        }
     }
     tree_store(id.x,node);
     nodes[lane] = node;

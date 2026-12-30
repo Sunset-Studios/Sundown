@@ -1253,33 +1253,147 @@ test("RTGI balances emitter and hemisphere energy across projected solid angles"
   assert.ok(Math.abs(result[7] - 1 / 3) < 1e-6);
 });
 
-test("PTGI sparse broad emitters cover physically reachable centroids and dense scenes keep their bounded proposal", () => {
-  const common = readFileSync(new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url), "utf8");
-  const start = common.indexOf("const PTGI_BROAD_FULL_REACH_CAP");
-  const end = common.indexOf("// A cache proposal", start);
+test("PTGI receiver packets cover partial tiles and batch boundaries without a hash or fallback", () => {
+  const common = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const cut = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_primary_proposal_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const tile_routines = common.slice(
+    common.indexOf("fn ptgi_packet_columns"),
+    common.indexOf("// A cache proposal")
+  );
+  const index_routine = cut.slice(cut.indexOf("fn ptgi_packet_index"));
+  const fixtures = [
+    [13, 0, 31],
+    [13, 31, 47],
+    [828, 262144, 190772],
+    [1, 7, 18],
+    [4096, 262143, 262144],
+  ];
+  for (const [width, start, size] of fixtures) {
+    const shader = `
+      struct Params { resolution: vec2<u32> }
+      struct Batch { start: u32, size: u32 }
+      var<private> params: Params;
+      var<private> batch: Batch;
+      ${tile_routines}
+      ${index_routine}
+      @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+      @compute @workgroup_size(1) fn check() {
+        params.resolution = vec2<u32>(${width}u, 16384u);
+        batch = Batch(${start}u, ${size}u);
+        output[0] = ptgi_packet_count(params.resolution.x, batch.start, batch.size);
+        output[1] = ptgi_packet_index(0u);
+        output[2] = ptgi_packet_index(batch.size - 1u);
+        output[3] = ptgi_packet_index(batch.size / 2u);
+      }
+    `;
+    const output = new Uint32Array(4);
+    new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
+      0: { 0: output },
+    });
+    const columns = Math.ceil(width / 4);
+    const first = Math.floor(Math.floor(start / width) / 4);
+    const count = (Math.floor(Math.floor((start + size - 1) / width) / 4) - first + 1) * columns;
+    const index = (i) =>
+      (Math.floor(Math.floor((start + i) / width) / 4) - first) * columns +
+      Math.floor(((start + i) % width) / 4);
+    assert.deepEqual(Array.from(output), [
+      count,
+      index(0),
+      index(size - 1),
+      index(Math.floor(size / 2)),
+    ]);
+    assert.ok(Math.max(...output.subarray(1)) < count);
+    const allocated = columns * (Math.ceil(Math.min(16384, Math.ceil(262144 / width) + 1) / 4) + 1);
+    assert.ok(count <= allocated);
+  }
+});
+
+test("PTGI clustered proposal CDF uses consistent discrete masses for sampling and hit PDFs", () => {
+  const sample = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_primary_proposal_sample.wgsl", import.meta.url),
+    "utf8"
+  );
+  const routines = sample.slice(
+    sample.indexOf("fn ptgi_packet_prefix"),
+    sample.indexOf("fn ptgi_cut_draw")
+  );
   const shader = `
-    const RTGI_LARGE_EMITTER_CELL_SIZE = 32.0;
-    ${common.slice(start, end)}
-    @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+    @group(0) @binding(0) var<storage, read_write> scratch: array<u32>;
+    @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+    fn ptgi_proposal_read(i: u32) -> u32 { return scratch[i]; }
+    fn ptgi_proposal_cdf(slot: u32, i: u32) -> u32 { return 2u + i * 2u; }
+    fn ptgi_proposal_header(slot: u32) -> u32 { return 0u; }
+    fn ptgi_packet_count_get(slot: u32) -> u32 { return scratch[0]; }
+    ${routines}
     @compute @workgroup_size(1) fn check() {
-      output[0] = u32(ptgi_broad_full_reach(0u));
-      output[1] = u32(ptgi_broad_full_reach(256u));
-      output[2] = u32(ptgi_broad_full_reach(257u));
-      output[3] = u32(ptgi_broad_reach_radius(128.0, 0.0));
-      output[4] = u32(ptgi_broad_reach_radius(128.0, 15.0));
-      output[5] = u32(ptgi_broad_reach_radius(128.0, 90.0));
-      output[6] = u32(ptgi_broad_reach_radius(256.0, 64.0));
+      scratch[0] = 3u;
+      scratch[1] = bitcast<u32>(8.0);
+      scratch[2] = 11u; scratch[3] = bitcast<u32>(1.0);
+      scratch[4] = 22u; scratch[5] = bitcast<u32>(3.0);
+      scratch[6] = 33u; scratch[7] = bitcast<u32>(8.0);
+      let a = ptgi_packet_sample(0u, 0.0);
+      let b = ptgi_packet_sample(0u, 0.2);
+      let c = ptgi_packet_sample(0u, 0.9);
+      output[0] = f32(a.x); output[1] = bitcast<f32>(a.y) / 8.0;
+      output[2] = f32(b.x); output[3] = bitcast<f32>(b.y) / 8.0;
+      output[4] = f32(c.x); output[5] = bitcast<f32>(c.y) / 8.0;
+      output[6] = (ptgi_packet_mass(0u, 0u) + ptgi_packet_mass(0u, 1u) + ptgi_packet_mass(0u, 2u)) / 8.0;
     }
   `;
-  const output = new Uint32Array(7);
-  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: output } });
-  assert.deepEqual(Array.from(output), [1, 1, 0, 4, 5, 7, 10]);
-  // A source centered beyond the old 96m cutoff can still contribute to a
-  // 128m trace; its new query includes the whole conservative bounding sphere.
-  for (const radius of [0, 1, 15, 90, 1000]) {
-    const cells = Math.max(1, Math.ceil((128 + radius) / 32));
-    assert.ok(cells * 32 >= 128 + radius);
-  }
+  const output = new Float32Array(7);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
+    0: { 0: new Uint32Array(8), 1: output },
+  });
+  assert.deepEqual(Array.from(output), [11, 0.125, 22, 0.25, 33, 0.625, 1]);
+});
+
+test("PTGI compact source-leaf CDF has matching binary draws and reverse PDFs", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_light_tree_sample.wgsl", import.meta.url),
+    "utf8"
+  );
+  const routines = source.slice(
+    source.indexOf("fn ptgi_tree_leaf_prefix"),
+    source.indexOf("// Mix receiver-dependent target")
+  );
+  const shader = `
+    @group(0) @binding(0) var<storage, read_write> ray_work: array<u32>;
+    @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+    struct PtgiTreeDraw { index: u32, probability: f32 }
+    const INVALID_IDX = 0xffffffffu;
+    fn ptgi_tree_word(i: u32) -> u32 { return ray_work[i]; }
+    fn ptgi_tree_leaf_meta_base(records: u32) -> u32 { return 0u; }
+    fn ptgi_tree_leaf_cdf_base(records: u32) -> u32 { return 8u; }
+    fn ptgi_tree_leaf_offset_base(records: u32) -> u32 { return 32u; }
+    ${routines}
+    @compute @workgroup_size(1) fn check() {
+      ray_work[0] = 1u; ray_work[1] = 3u;
+      ray_work[10] = 2u; ray_work[11] = bitcast<u32>(2.0);
+      ray_work[12] = 0u; ray_work[13] = bitcast<u32>(3.0);
+      ray_work[14] = 1u; ray_work[15] = bitcast<u32>(8.0);
+      ray_work[32] = 2u; ray_work[33] = 3u; ray_work[34] = 1u;
+      let a = ptgi_tree_fast_leaf_draw(0u, 0.1);
+      let b = ptgi_tree_fast_leaf_draw(0u, 0.3);
+      let c = ptgi_tree_fast_leaf_draw(0u, 0.9);
+      output[0] = f32(a.index); output[1] = a.probability;
+      output[2] = f32(b.index); output[3] = b.probability;
+      output[4] = f32(c.index); output[5] = c.probability;
+      output[6] = ptgi_tree_fast_leaf_pdf(0u, a.index);
+      output[7] = ptgi_tree_fast_leaf_pdf(0u, b.index);
+      output[8] = ptgi_tree_fast_leaf_pdf(0u, c.index);
+    }
+  `;
+  const output = new Float32Array(9);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
+    0: { 0: new Uint32Array(64), 1: output },
+  });
+  assert.deepEqual(Array.from(output), [2, 0.25, 0, 0.125, 1, 0.625, 0.25, 0.125, 0.625]);
 });
 
 test("RTGI primary emission uses the full candidate distribution even when another light wins", () => {
@@ -1327,7 +1441,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")}
     ${prepare
-      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
@@ -1393,7 +1507,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "");
   const nativeSelector = prepare
-    .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+    .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
     .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
     .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
@@ -1422,7 +1536,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     .replace(
       nativeSelector,
       enabled(
-        prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+        prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
       ).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")
     )
     .replace(
@@ -1547,7 +1661,7 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")}
     ${prepare
-      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")

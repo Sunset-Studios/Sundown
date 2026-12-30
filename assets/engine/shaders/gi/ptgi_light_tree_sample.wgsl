@@ -96,6 +96,46 @@ struct PtgiTreeDraw {
     probability: f32,
 };
 
+fn ptgi_tree_leaf_prefix(cdf: u32, index: u32) -> f32 {
+    return bitcast<f32>(ptgi_tree_word(cdf + 2u * index + 1u));
+}
+
+fn ptgi_tree_leaf_probability(cdf: u32, begin: u32, end: u32, index: u32) -> f32 {
+    let total = ptgi_tree_leaf_prefix(cdf, end);
+    var previous = 0.0;
+    if index > begin { previous = ptgi_tree_leaf_prefix(cdf, index - 1u); }
+    return max(ptgi_tree_leaf_prefix(cdf, index) - previous, 0.0) / max(total, 1e-24);
+}
+
+fn ptgi_tree_fast_leaf_draw(leaf: u32, coordinate: f32) -> PtgiTreeDraw {
+    let records = arrayLength(&ray_work);
+    let leaf_metadata = ptgi_tree_leaf_meta_base(records) + 2u * leaf;
+    let begin = ptgi_tree_word(leaf_metadata);
+    let count = ptgi_tree_word(leaf_metadata + 1u);
+    if count == 0u { return PtgiTreeDraw(INVALID_IDX, 0.0); }
+    let end = begin + count - 1u;
+    let cdf = ptgi_tree_leaf_cdf_base(records);
+    let total = ptgi_tree_leaf_prefix(cdf, end);
+    let sample_mass = min(coordinate, 0.99999994) * total;
+    var low = begin;
+    var high = end;
+    while low < high {
+        let mid = low + (high - low) / 2u;
+        if sample_mass < ptgi_tree_leaf_prefix(cdf, mid) { high = mid; } else { low = mid + 1u; }
+    }
+    return PtgiTreeDraw(ptgi_tree_word(cdf + 2u * low), ptgi_tree_leaf_probability(cdf, begin, end, low));
+}
+
+fn ptgi_tree_fast_leaf_pdf(leaf: u32, emitter: u32) -> f32 {
+    let records = arrayLength(&ray_work);
+    let leaf_metadata = ptgi_tree_leaf_meta_base(records) + 2u * leaf;
+    let begin = ptgi_tree_word(leaf_metadata);
+    let count = ptgi_tree_word(leaf_metadata + 1u);
+    let item = ptgi_tree_word(ptgi_tree_leaf_offset_base(records) + emitter);
+    if count == 0u || item < begin || item >= begin + count { return 0.0; }
+    return ptgi_tree_leaf_probability(ptgi_tree_leaf_cdf_base(records), begin, begin + count - 1u, item);
+}
+
 // Mix receiver-dependent target with a small flux component at every
 // branch. This avoids extreme importance ratios for isolated bright
 // triangles in a geometrically heterogeneous cluster.
@@ -118,13 +158,12 @@ fn ptgi_tree_children(parent: u32, level: u32, position: vec3<f32>, normal: vec3
     return projected;
 }
 
-fn ptgi_tree_draw(position: vec3<f32>, normal: vec3<f32>, seed: u32) -> PtgiTreeDraw {
-    var index = 0u;
+fn ptgi_tree_draw_subtree(position: vec3<f32>, normal: vec3<f32>, seed: u32, start_level: u32, start_index: u32, cut_level: u32) -> PtgiTreeDraw {
+    var index = start_index;
     var probability = 1.0;
     // Descend only to the last parent. At the final cut, evaluate exact
     // triangle proposal weights over all eight child leaves.
-    let cut_level = select(1u,0u,CACHE_RAYS);
-    for (var level = 4u; level>cut_level; level--) {
+    for (var level = start_level; level>cut_level; level--) {
         let weights = ptgi_tree_children(index,level-1u,position,normal);
         let threshold = uint_to_normalized_float(hash(seed ^ (level*0x9e3779b9u)));
         var cumulative = 0.0;
@@ -138,6 +177,10 @@ fn ptgi_tree_draw(position: vec3<f32>, normal: vec3<f32>, seed: u32) -> PtgiTree
         probability *= weights[selected];
         index = index*8u+selected;
     }
+#if PTGI_PRIMARY_SHARED
+    let drawn = ptgi_tree_fast_leaf_draw(index, uint_to_normalized_float(hash(seed ^ 0x85ebca6bu)));
+    return PtgiTreeDraw(drawn.index, probability * drawn.probability);
+#else
     let base = ptgi_tree_link_base(arrayLength(&ray_work));
     var result = PtgiTreeDraw(INVALID_IDX,0.0);
     var sum = 0.0;
@@ -161,6 +204,37 @@ fn ptgi_tree_draw(position: vec3<f32>, normal: vec3<f32>, seed: u32) -> PtgiTree
     }
     result.probability *= probability/max(sum,1e-24);
     return result;
+#endif
+}
+
+fn ptgi_tree_stratified_subtree(position: vec3<f32>, normal: vec3<f32>, coordinate: f32, start_level: u32, start_index: u32) -> PtgiTreeDraw {
+    var index = start_index;
+    var probability = 1.0;
+    var u = coordinate;
+    for (var level = start_level; level > 0u; level--) {
+        let weights = ptgi_tree_children(index, level - 1u, position, normal);
+        var cumulative = 0.0;
+        var lower = 0.0;
+        var selected = INVALID_IDX;
+        for (var child = 0u; child < 8u; child++) {
+            let weight = weights[child];
+            if weight <= 0.0 { continue; }
+            selected = child;
+            lower = cumulative;
+            cumulative += weight;
+            if u < cumulative { break; }
+        }
+        if selected == INVALID_IDX { return PtgiTreeDraw(INVALID_IDX, 0.0); }
+        probability *= weights[selected];
+        u = clamp((u - lower) / weights[selected], 0.0, 0.99999994);
+        index = index * 8u + selected;
+    }
+    let draw = ptgi_tree_fast_leaf_draw(index, u);
+    return PtgiTreeDraw(draw.index, probability * draw.probability);
+}
+
+fn ptgi_tree_draw(position: vec3<f32>, normal: vec3<f32>, seed: u32) -> PtgiTreeDraw {
+    return ptgi_tree_draw_subtree(position, normal, seed, 4u, 0u, select(1u, 0u, CACHE_RAYS));
 }
 
 fn ptgi_tree_find_hit(tri: vec4<u32>) -> u32 {
@@ -176,15 +250,17 @@ fn ptgi_tree_find_hit(tri: vec4<u32>) -> u32 {
     return INVALID_IDX;
 }
 
-fn ptgi_tree_pdf(emitter: u32, position: vec3<f32>, normal: vec3<f32>) -> f32 {
+fn ptgi_tree_pdf_subtree(emitter: u32, position: vec3<f32>, normal: vec3<f32>, start_level: u32, cut_level: u32) -> f32 {
     let leaf = ptgi_tree_get_leaf(emitters.lights[emitter].position_radius.xyz);
     var probability = 1.0;
-    let cut_level = select(1u,0u,CACHE_RAYS);
-    for (var level = cut_level; level < 4u; level++) {
+    for (var level = cut_level; level < start_level; level++) {
         let index = leaf >> (level*3u);
         let weights = ptgi_tree_children(index>>3u,level,position,normal);
         probability *= weights[index&7u];
     }
+#if PTGI_PRIMARY_SHARED
+    return probability * ptgi_tree_fast_leaf_pdf(leaf, emitter);
+#else
     let base = ptgi_tree_link_base(arrayLength(&ray_work));
     var sum = 0.0;
     var own = 0.0;
@@ -201,55 +277,80 @@ fn ptgi_tree_pdf(emitter: u32, position: vec3<f32>, normal: vec3<f32>) -> f32 {
         }
     }
     return probability*own/max(sum,1e-24);
+#endif
+}
+
+fn ptgi_tree_pdf(emitter: u32, position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    return ptgi_tree_pdf_subtree(emitter, position, normal, 4u, select(1u, 0u, CACHE_RAYS));
 }
 
 // Deterministic near-field integration uses a conservative, stackless
 // traversal. Pruning only rejects nodes whose nearest centroid exceeds
 // every member's near radius. A separate exact local term is essential:
 // the stochastic tree cannot replace this high-frequency control variate.
-fn ptgi_tree_local(position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    var level = 4u;
-    var index = 0u;
+// Receiver-local transfer is zero beyond one metre of the light's plane.
+fn ptgi_near_plane_possible(node: PtgiLightNode, lo: vec3<f32>, hi: vec3<f32>) -> bool {
+    let facing = u32(node.normal_sum.w);
+    if ((facing & 64u) != 0u) { return true; }
+    let min_delta = lo - node.hi_radius.xyz;
+    let max_delta = hi - node.lo_power.xyz;
+    for (var axis = 0u; axis < 3u; axis++) {
+        let positive = (facing & (1u << (2u * axis))) != 0u;
+        let negative = (facing & (1u << (2u * axis + 1u))) != 0u;
+        if positive && max_delta[axis] >= -0.0001 && min_delta[axis] <= 1.0001 { return true; }
+        if negative && min_delta[axis] <= 0.0001 && max_delta[axis] >= -1.0001 { return true; }
+    }
+    return false;
+}
+
+fn ptgi_tree_local_light(emitter: u32, position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let light = emitters.lights[emitter];
+    let delta = light.position_radius.xyz - position;
+    let plane = dot(delta, light.normal_area.xyz);
+    if plane >= 0.0 || plane < -1.0001 || dot(normal, delta) + light.position_radius.w <= 0.0 || !rtgi_near_emitter(light, position) {
+        return vec3<f32>(0.0);
+    }
+    let tri = rtgi_emitter_triangle(light, position, true);
+    let projected = rtgi_projected_solid_angle(tri, normal);
+    let fraction = rtgi_local_fraction(tri, light, projected);
+    if fraction <= 0.0 { return vec3<f32>(0.0); }
+    return rtgi_local_unoccluded(light.radiance_weight.rgb, projected, 1.0, fraction * rtgi_local_visibility(tri, position, normal));
+}
+
+fn ptgi_tree_local_subtree(position: vec3<f32>, normal: vec3<f32>, start_level: u32, start_index: u32) -> vec3<f32> {
+    var level = start_level;
+    var index = start_index;
     var result = vec3<f32>(0.0);
     let base = ptgi_tree_link_base(arrayLength(&ray_work));
     loop {
-        let node = ptgi_tree_node(ptgi_tree_level_base(level)+index);
-        let closest = clamp(position,node.lo_power.xyz,node.hi_radius.xyz)-position;
-        let facing_corner = select(node.lo_power.xyz,node.hi_radius.xyz,normal>=vec3<f32>(0.0));
-        let eligible = ptgi_tree_reachable(node,position,normal) && dot(closest,closest)<16.0*node.hi_radius.w*node.hi_radius.w+1e-4;
+        let node = ptgi_tree_node(ptgi_tree_level_base(level) + index);
+        let closest = clamp(position, node.lo_power.xyz, node.hi_radius.xyz) - position;
+        let eligible = ptgi_tree_reachable(node, position, normal) && dot(closest, closest) < 16.0 * node.hi_radius.w * node.hi_radius.w + 1e-4 && ptgi_near_plane_possible(node, position, position);
         if eligible {
             if level > 0u {
                 level--;
                 index *= 8u;
                 continue;
             }
-            var link = ptgi_tree_word(base+index);
+            var link = ptgi_tree_word(base + index);
             while link != 0u {
-                let emitter = link-1u;
-                let light = emitters.lights[emitter];
-                let delta = light.position_radius.xyz-position;
-                let plane = dot(delta,light.normal_area.xyz);
-                if plane < 0.0 && plane >= -1.0001 && dot(normal,delta)+light.position_radius.w>0.0 &&
-                   rtgi_near_emitter(light,position) {
-                    let tri = rtgi_emitter_triangle(light,position,true);
-                    let projected = rtgi_projected_solid_angle(tri,normal);
-                    let fraction = rtgi_local_fraction(tri,light,projected);
-                    if fraction>0.0 {
-                        result += rtgi_local_unoccluded(light.radiance_weight.rgb,projected,1.0,fraction*rtgi_local_visibility(tri,position,normal));
-                    }
-                }
-                link = ptgi_tree_word(base+PTGI_TREE_LEAVES+PTGI_TREE_HASH+emitter);
+                let emitter = link - 1u;
+                result += ptgi_tree_local_light(emitter, position, normal);
+                link = ptgi_tree_word(base + PTGI_TREE_LEAVES + PTGI_TREE_HASH + emitter);
             }
         }
-        // Advance to the next sibling, or the first parent's next sibling.
-        while level<4u && (index&7u)==7u {
+        while level < start_level && (index & 7u) == 7u {
             level++;
             index >>= 3u;
         }
-        if level==4u { break; }
+        if level == start_level { break; }
         index++;
     }
     return result;
+}
+
+fn ptgi_tree_local(position: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    return ptgi_tree_local_subtree(position, normal, 4u, 0u);
 }
 
 fn ptgi_tree_select(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>) -> EmitterChoice {

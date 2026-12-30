@@ -256,9 +256,15 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
 #if PTGI_MODE
     if group.x == 0u && lane == 0u {
         let has_emitters = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x != 0u;
-        emissive_dispatch[0] = select(0u, (batch.size + 63u) / 64u, has_emitters);
+        let groups = select(0u, (batch.size + 63u) / 64u, has_emitters);
+        emissive_dispatch[0] = groups;
         emissive_dispatch[1] = 1u;
         emissive_dispatch[2] = 1u;
+        if arrayLength(&emissive_dispatch) >= 6u {
+            emissive_dispatch[3] = select(0u, (ptgi_packet_count(params.resolution.x, batch.start, batch.size) + 63u) / 64u, has_emitters);
+            emissive_dispatch[4] = 1u;
+            emissive_dispatch[5] = 1u;
+        }
     }
 #endif
     let start = group.x * 1024u;

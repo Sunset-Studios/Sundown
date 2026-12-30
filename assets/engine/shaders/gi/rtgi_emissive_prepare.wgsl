@@ -78,6 +78,27 @@ var<workgroup> shared_count: array<u32, 4>;
 var<workgroup> shared_total: array<f32, 4>;
 #endif
 
+#if PTGI_PRIMARY_SHARED
+#include "gi/ptgi_primary_proposal_common.wgsl"
+fn ptgi_proposal_read(offset: u32) -> u32 {
+    let word = ptgi_proposal_base(arrayLength(&ray_work)) + offset;
+    let record = ray_work[word >> 3u];
+    return select(record.a[word & 3u], record.b[word & 3u], (word & 4u) != 0u);
+}
+fn ptgi_proposal_write(offset: u32, value: u32) {
+    let word = ptgi_proposal_base(arrayLength(&ray_work)) + offset;
+    if ((word & 4u) == 0u) { ray_work[word >> 3u].a[word & 3u] = value; }
+    else { ray_work[word >> 3u].b[word & 3u] = value; }
+}
+fn ptgi_packet_count_get(slot: u32) -> u32 { return ptgi_proposal_read(ptgi_proposal_header(slot)); }
+fn ptgi_packet_count_set(slot: u32, value: u32) { ptgi_proposal_write(ptgi_proposal_header(slot), value); }
+fn ptgi_packet_store(slot: u32, offset: u32, index: u32, prefix: f32) {
+    let base = ptgi_proposal_cdf(slot, offset);
+    ptgi_proposal_write(base, index);
+    ptgi_proposal_write(base + 1u, bitcast<u32>(prefix));
+}
+#endif
+
 struct EmitterTriangle {
     v0: vec3<f32>,
     v1: vec3<f32>,
@@ -248,48 +269,20 @@ fn rtgi_emitter_row(cell: vec3<i32>, width: f32) -> u32 {
     return select(rec.a[word & 3u],rec.b[word & 3u],(word & 4u) != 0u);
 }
 
-// PTGI has no merged far-source field. Extend the exact complementary
-// emitter proposal and evaluate the hit density with that same support.
-fn rtgi_proposal_radius(width: f32, cache: bool, light_count: u32) -> i32 {
-    if PTGI_COSINE_PRIMARY {
-        if width == RTGI_EMITTER_CELL_SIZE {
-            return 3;
-        }
-#if PTGI_PRIMARY
-        let bounds = ray_work[arrayLength(&ray_work) - RTGI_EMITTER_RECORDS - 1u];
-        if ptgi_broad_full_reach(bounds.b.w) {
-            return ptgi_broad_reach_radius(params.max_ray_length, bitcast<f32>(bounds.a.w));
-        }
-#endif
-        return select(2, 3, light_count <= 4096u);
-    }
-    return rtgi_emitter_search_radius(width, cache);
-}
 // Evaluate both proposals against this receiver's entire candidate distribution.
 // Clip traversal to occupied bounds and retain stable RNG indices for both grids.
 // The relative density of the primary hit must not depend on which triangle won.
 fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, traced: RTGIRayWork, primary: vec3<f32>, exact_geometry: bool, evaluate_local: bool, local_only: bool, primary_only: bool, record_group: u32) -> EmitterChoice {
     var choice = EmitterChoice(INVALID_IDX, 0.0, INVALID_IDX, 0.0, 0.0, 0.0, 0.0, 0.0, vec3<f32>(0.0));
     let buckets = arrayLength(&ray_work) - RTGI_EMITTER_RECORDS;
-    var maybe_hit = true;
-#if PTGI_PRIMARY
-    maybe_hit = rtgi_maybe_emissive(traced.a);
-#endif
+    let maybe_hit = true;
     for (var layer = 0u; layer < RTGI_EMITTER_GRIDS; layer++) {
         let bounds = ray_work[buckets - RTGI_EMITTER_GRIDS + layer];
         let lower = bitcast<vec3<i32>>((~bounds.a.xyz) ^ vec3<u32>(RTGI_CELL_SIGN));
         let upper = bitcast<vec3<i32>>(bounds.b.xyz ^ vec3<u32>(RTGI_CELL_SIGN));
         let width = select(RTGI_EMITTER_CELL_SIZE, RTGI_LARGE_EMITTER_CELL_SIZE, layer != 0u);
-        var light_count = 0u;
-#if PTGI_PRIMARY
-        light_count = emitters.header.light_count;
-#endif
-        let search_radius = rtgi_proposal_radius(width, !exact_geometry, light_count);
+        let search_radius = rtgi_emitter_search_radius(width, !exact_geometry);
         let support_width = width * f32(search_radius);
-        var full_reach = false;
-#if PTGI_PRIMARY
-        full_reach = layer == 1u && ptgi_broad_full_reach(bounds.b.w);
-#endif
         let grid = vec3<i32>(floor(position / width));
         let base = grid - search_radius;
         let first = max(base, lower);
@@ -322,7 +315,7 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                             continue;
                         }
                         let delta_cell = cell - grid;
-                        let i = rtgi_emitter_cell_sequence(layer, delta_cell, search_radius) + select(0u, 512u, PTGI_COSINE_PRIMARY && layer == 1u && any(abs(delta_cell) > vec3<i32>(1)));
+                        let i = rtgi_emitter_cell_sequence(layer, delta_cell, search_radius);
                         let key = rtgi_emitter_key(cell, width);
                         let tag = rtgi_emitter_exact_tag(cell, width, key);
                         var bucket = INVALID_IDX;
@@ -360,7 +353,7 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                     // supported, or no triangle can face the receiver.
                         if max(max(abs(closest.x),abs(closest.y)),abs(closest.z)) > support_width + 0.0001 {continue;}
                         let far_corner = select(lo,hi,normal >= vec3<f32>(0.0));
-                        if dot(normal,far_corner - position) + select(0.0, max_radius, exact_geometry) < -0.0001 {continue;}
+                        if dot(normal, far_corner - position) + select(0.0, max_radius, exact_geometry) < -0.0001 { continue; }
                         if local_only && dot(closest,closest) > 16.0 * max_radius * max_radius + 0.0001 {continue;}
                         var keys = ray_work[buckets + bucket].a;
                         if keys.x == 0u {
@@ -382,6 +375,7 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                             if local_only && !rtgi_near_emitter(light,position) {continue;}
                             let center = light.position_radius.xyz;
                             let delta = center - position;
+
                         // The receiver-local transfer vanishes at one metre of
                         // emitter plane separation. Reject before triangle projection.
                             if local_only && abs(dot(delta,light.normal_area.xyz)) > 1.0001 {continue;}
@@ -391,13 +385,9 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                             }
                             // Exact cell descriptors guarantee membership.
                             var support = 1.0;
-                            if !fully_supported && !full_reach { support = rtgi_emitter_support(delta, support_width); }
+                            if !fully_supported { support = rtgi_emitter_support(delta, support_width); }
                             if support == 0.0 { continue; }
                             let raw_distance_sq = dot(delta, delta);
-#if PTGI_PRIMARY
-                            let reach = params.max_ray_length + light.position_radius.w;
-                            if raw_distance_sq > reach * reach { continue; }
-#endif
                             let near = raw_distance_sq < 16.0 * light.position_radius.w * light.position_radius.w;
                             var projected = 0.0;
                             var triangle = EmitterTriangle(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
@@ -431,6 +421,7 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                                 continue;
                             }
 #endif
+
                             if evaluate_local && near {
                                 let lf = rtgi_local_fraction(triangle,light,projected);
                                 if lf > 0.0 {
@@ -535,6 +526,9 @@ fn rtgi_maybe_emissive(tri: vec4<u32>) -> bool {
 #if PTGI_LIGHT_TREE
 #include "gi/ptgi_light_tree_sample.wgsl"
 #endif
+#if PTGI_PRIMARY_SHARED
+#include "gi/ptgi_primary_proposal_sample.wgsl"
+#endif
 
 #if RTGI_FAR_DIRECT
 fn rtgi_far_list_word(word:u32) -> u32 {
@@ -560,6 +554,12 @@ fn rtgi_far_primary_suppression(traced:RTGIRayWork,origin:vec3<f32>) -> f32 {
 }
 #endif
 
+#if PTGI_PROPOSAL_BUILD
+@compute @workgroup_size(64)
+fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x < ptgi_packet_count(params.resolution.x, batch.start, batch.size) { ptgi_build_proposal(gid.x); }
+}
+#else
 @compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE, 1, 1)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
 #if RTGI_WORLD_SHARED_EMITTERS
@@ -579,9 +579,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     }
     workgroupBarrier();
 #endif
-    if gid.x >= batch.size {
-        return;
-    }
+    if gid.x >= batch.size { return; }
     var local_index = gid.x;
 #if RTGI_WORLD_SHARED_EMITTERS
     if ray_work[local_index].a.x == RTGI_INACTIVE { return; }
@@ -620,10 +618,14 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
 #endif
     if upper && !rtgi_maybe_emissive(traced.a) {ray_work[output_index] = result;return;}
     if !cache && !world && deferred {
-        #if PTGI_LIGHT_TREE
+        #if PTGI_PRIMARY_SHARED
+        let local = ptgi_packet_local(ptgi_packet_index(local_index), origin, normal);
+#else
+#if PTGI_LIGHT_TREE
         let local = ptgi_tree_local(origin,normal);
 #else
         let local = rtgi_select_emitter(origin,normal,0u,traced,normal,true,true,true,false).local_unoccluded;
+#endif
 #endif
         if any(local != vec3<f32>(0.0)) {
             ray_work[2u * batch.size + local_index] = RTGIRayWork(vec4<u32>(bitcast<vec3<u32>>(local),0u),vec4<u32>(0u));
@@ -633,6 +635,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     }
     let emitter_seed = hash(sequence ^ 0xa73349b9u);
     var choice: EmitterChoice;
+#if PTGI_PRIMARY_SHARED
+    let packet = ptgi_packet_index(local_index);
+    choice = ptgi_packet_select(packet, origin, normal, emitter_seed, traced, primary);
+#else
 #if PTGI_LIGHT_TREE
     choice = ptgi_tree_select(origin,normal,emitter_seed,traced,primary);
 #else
@@ -640,6 +646,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     choice = rtgi_select_shared_or_fallback(group, origin, normal, emitter_seed, traced, primary);
 #else
     choice = rtgi_select_emitter(origin,normal,emitter_seed,traced,primary,!cache,!cache && !world,false,upper);
+#endif
 #endif
 #endif
     #if PTGI_LIGHT_TREE
@@ -690,7 +697,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         }
         var projected = 0.0;
         if triangle.solid_angle > 0.0 { projected = rtgi_projected_solid_angle(triangle,normal); }
-        let local_fraction = rtgi_local_fraction(triangle,light,projected);
+        var local_fraction = rtgi_local_fraction(triangle,light,projected);
         var sample_local_ratio = 0.0;
         var spherical_sampler: SphericalEmitterSampler;
         if triangle.solid_angle > 0.0 {
@@ -775,12 +782,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         weight /= f32(strata);
 #else
         let width = rtgi_emitter_width(light.normal_area.w);
-        let support_width = width * f32(rtgi_proposal_radius(width, cache, emitters.header.light_count));
-        var support = rtgi_emitter_support(center, support_width);
-#if PTGI_PRIMARY
-        let broad_bounds = ray_work[arrayLength(&ray_work) - RTGI_EMITTER_RECORDS - 1u];
-        if width == RTGI_LARGE_EMITTER_CELL_SIZE && ptgi_broad_full_reach(broad_bounds.b.w) { support = 1.0; }
-#endif
+        let support_width = width * f32(rtgi_emitter_search_radius(width, cache));
+        let support = rtgi_emitter_support(center, support_width);
         weight *= support / f32(strata);
 #endif
         var ray = rtgi_ray(origin, normalize(selected_delta), length(selected_delta) * 0.9999);
@@ -807,3 +810,5 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     result.b.z = bitcast<u32>(total) | select(0u, 0x80000000u, has_local);
     ray_work[output_index] = result;
 }
+
+#endif

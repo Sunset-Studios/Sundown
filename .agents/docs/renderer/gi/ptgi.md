@@ -19,31 +19,15 @@ path tracer and not a radiance-cascade mode. Set the console variable
    emissive preparation and shade uses the original primary/light record.
    Occupied X-row masks are loaded once per block, and projection avoids
    unnecessary spherical excess and redundant hit-identity work.
-   Broad sources are sampled directly, not subtracted through an RC source
-   visibility field. The primary emitter proposal covers 18 m fine-grid
-   support and bounded coarse support in dense-emitter scenes. For a
-   sparse broad-emitter grid (at most 256 compact triangles), the GPU bin
-   pass records its actual maximum centroid radius and count. The exact
-   primary proposal searches `ceil((ray reach + max radius) / cell width)`
-   cells in each direction and conservatively rejects triangles whose
-   bounding sphere cannot intersect the ray reach. There is no artificial
-   large-emitter support taper inside that physical domain. Both selection
-   and primary-hit MIS use the same untapered support. This prevents rare
-   high-energy hits on distant area lights from dominating eight-frame
-   reconstruction, without changing the path or visibility-sample cap.
-   Dense broad-emitter scenes retain their prior bounded exact proposal to
-   avoid an expensive exhaustive per-pixel scan.
-   For secondary cache rays, a GPU-built Morton light hierarchy replaces
-   exhaustive proposal traversal. Every compact triangle is assigned to one
-   of 4096 leaves, including arbitrarily dense leaves, and flux-weighted
-   node bounds guide selection. Conservative geometric rejection excludes
-   only sources outside the possible receiver hemisphere/ray reach or
-   exactly backfacing axial clusters. Selected-leaf probabilities and
-   primary-hit reverse probabilities use the same descent and conditional
-   distribution; the triangle identity lookup is collision-resolved.
-   Three small GPU build passes use about 0.86 MiB of extra scratch
-   in the existing PTGI ray-work buffer. The exact primary pixel selector remains unchanged because
-   approximate hierarchy proposals increased raw primary path variance.
+   Broad sources are sampled directly, not subtracted through an RC
+   source visibility field. Primary and secondary-cache emitter selection
+   use the same GPU-built world-space Morton source hierarchy. Primary
+   receiver tiles construct a complete adaptive cut of this hierarchy,
+   and use matching conditional selection and hit PDFs. The primary path
+   has no exact per-pixel grid traversal, density switch, or overflow
+   fallback. Receiver-local visibility and the near-field integral retain
+   their actual receiver evaluation. Empty scenes skip emitter dispatch
+   using the current-frame compact count.
 3. Shade the secondary hit with emission, a visibility-tested analytic light
    and outgoing diffuse radiance from the shared distance-scaled world-space
    cache. The cosine sampling cancels the visible diffuse cosine/PDF term;
@@ -80,6 +64,38 @@ sidecar is four floats per existing cache cell (4 MiB). The shared surface
 cache keeps its original capacity and separate multibounce history: the
 eight-frame bound is on screen-space reconstruction, not recursive cache
 convergence. PTGI is software ray tracing and does not require hardware RT.
+
+## Unified clustered emitter proposals
+
+Every compact emissive triangle is assigned to one of 4096 Morton source
+leaves (up to the existing 65536-source global capacity), with no per-leaf
+admission cap. A prefix distribution of source power is compacted into
+contiguous ranges and every triangle receives a reverse CDF address.
+Hierarchy nodes contain centroid bounds, maximum radius, flux, and normal
+information. Leaf draws are logarithmic in population; no per-pixel scan
+of a dense leaf is needed for primary selection.
+
+Each 4×4 primary receiver tile has a direct scratch address, including
+partial tiles at wavefront batch boundaries. A maximum-importance queue
+refines the full source hierarchy into a cut of at most 48 entries.
+An entry is either a source triangle or a complete subtree. Splitting
+substitutes all geometrically reachable children; if the cut is full, a
+node remains a subtree rather than dropping lights or switching samplers.
+Whole-tile geometric bounds conservatively reject only unreachable
+sources. The remaining masses are shared proposals, not an irradiance
+approximation. The per-pixel sample coordinate is remapped through each
+conditional CDF and the reverse primary-hit probability follows the same
+path. Two strong-light samples stratify the complete distribution.
+
+A conservative near-source mask on the same cut avoids redundant traversal.
+Potential near triangles are evaluated at each actual receiver, including
+projected solid angle, local visibility and the complementary MIS term.
+There is no reused visibility, additional temporal history, or per-pixel
+exact grid-selection path. The tile table reserves 104 32-bit words per
+tile (416 B), bounded by the 262144-pixel batch and its partially covered
+tile rows. The compact source-leaf CDF and reverse map add about 0.78 MiB
+to the existing light hierarchy. All storage is reused each frame; the
+source hierarchy is rebuilt from the current compact emitters.
 
 ## Experimental spatial path reuse
 

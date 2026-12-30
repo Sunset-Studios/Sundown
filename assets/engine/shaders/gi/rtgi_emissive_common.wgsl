@@ -52,16 +52,13 @@ fn rtgi_emitter_support_width(width: f32, cache: bool) -> f32 {
     return width * f32(rtgi_emitter_search_radius(width, cache));
 }
 
-// The broad-emitter grid is cheap to traverse to full physical ray reach
-// when its population is sparse. Dense-sign scenes retain their bounded
-// exact proposal until a variance-preserving hierarchical primary sampler
-// can handle those larger populations without scanning them at each pixel.
-const PTGI_BROAD_FULL_REACH_CAP = 256u;
-fn ptgi_broad_full_reach(count: u32) -> bool {
-    return count <= PTGI_BROAD_FULL_REACH_CAP;
-}
-fn ptgi_broad_reach_radius(ray_length: f32, max_radius: f32) -> i32 {
-    return max(1, i32(ceil((ray_length + max_radius) / RTGI_LARGE_EMITTER_CELL_SIZE)));
+// Contiguous tile ownership covers partial rows and batches without a hash
+// table or capacity-dependent path switch.
+fn ptgi_packet_columns(width: u32) -> u32 { return (width + 3u) / 4u; }
+fn ptgi_packet_count(width: u32, start: u32, size: u32) -> u32 {
+    let first_row = (start / width) / 4u;
+    let last_row = ((start + size - 1u) / width) / 4u;
+    return (last_row - first_row + 1u) * ptgi_packet_columns(width);
 }
 
 // A cache proposal uses centroid geometry. Reject only cells whose entire
