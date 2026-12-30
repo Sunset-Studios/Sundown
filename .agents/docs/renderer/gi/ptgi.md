@@ -81,6 +81,34 @@ cache keeps its original capacity and separate multibounce history: the
 eight-frame bound is on screen-space reconstruction, not recursive cache
 convergence. PTGI is software ray tracing and does not require hardware RT.
 
+## Clustered primary emissive proposals
+
+`renderer.gi.ptgi.clustered_emissives` selects `auto` (default), `off`, or
+`on` (force the experimental clustered route). Auto uses the current-frame
+compact emitter count, broad-source count, and fine-grid spatial density to
+select the route. Sparse distributions and very dense broad-source scenes
+retain the existing exact per-pixel selector; an empty scene dispatches
+neither route. This decision is made on the GPU from the current build.
+
+The scene's existing compact emissive triangle buckets supply bounded source
+clusters. Occupied world-space receiver cells (0.5 m near-camera, scaling to
+4 m at distance; quantized normal) request a compact cumulative distribution
+from those source clusters once per pixel wavefront batch. Adjacent coherent
+requests coalesce, and bounded probing with exact key validation handles
+hash collisions. The cluster build evaluates candidate weights at a world
+cell center projected to the representative receiver plane and conservatively
+marks potentially near emitters. At most 192 triangle entries and 16
+near-source entries per cell; collision, overflow, weak reuse or incompatible
+receiver geometry fall back to the exact selector. Per-pixel binary CDF
+sampling and complementary primary-hit PDFs use the same stored masses;
+selected source geometry, near-light visibility and any-hit shadows are
+still evaluated at the actual pixel. No visibility or radiance history is
+shared from the anchor. A primary hit absent from the proposal retains its
+ordinary path weight. The table reuses a bounded scratch tail in ray work
+(roughly 13 MiB), with no new temporal history, persistent light cache or
+increased trace cap. The per-frame distribution remains responsive to scene
+edits and dynamic emissives.
+
 ## Experimental spatial path reuse
 
 Set `renderer.gi.ptgi.spatial_reuse=true` to opt in. It remains off by

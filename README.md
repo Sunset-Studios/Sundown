@@ -163,6 +163,8 @@ and report details.
   with matched selection and hit PDFs; the exact primary sampler covers the
   physical ray reach for sparse broad-light sets, retaining bounded traversal
   in dense-light scenes.
+  Dense local emissive grids reuse compact world-space receiver-cluster light
+  proposals, with exact per-pixel visibility and MIS.
   Opt in to experimental current-frame spatial path reuse with
   `renderer.gi.ptgi.spatial_reuse=true` (off by default).
   RTGI remains selectable for comparison.

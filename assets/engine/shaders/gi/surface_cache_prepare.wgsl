@@ -256,9 +256,25 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
 #if PTGI_MODE
     if group.x == 0u && lane == 0u {
         let has_emitters = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x != 0u;
-        emissive_dispatch[0] = select(0u, (batch.size + 63u) / 64u, has_emitters);
+        let groups = select(0u, (batch.size + 63u) / 64u, has_emitters);
+        emissive_dispatch[0] = groups;
         emissive_dispatch[1] = 1u;
         emissive_dispatch[2] = 1u;
+        if arrayLength(&emissive_dispatch) >= 9u {
+            let count = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x;
+            let broad = ray_work[arrayLength(&ray_work) - RTGI_EMITTER_RECORDS - 1u].sequence;
+            let fine = ray_work[arrayLength(&ray_work) - RTGI_EMITTER_RECORDS - RTGI_EMITTER_GRIDS];
+            let lower = bitcast<vec3<i32>>(~fine.a.xyz ^ vec3<u32>(RTGI_CELL_SIGN));
+            let upper = bitcast<vec3<i32>>(vec3<u32>(fine.direction_or_level, fine.light_scale, fine.trace_index) ^ vec3<u32>(RTGI_CELL_SIGN));
+            let use_clusters = ptgi_use_clustered_emitters(params._pad1, count, broad, upper - lower + 1);
+            emissive_dispatch[0] = select(groups, 0u, use_clusters);
+            emissive_dispatch[3] = select(0u, groups, use_clusters);
+            emissive_dispatch[4] = 1u;
+            emissive_dispatch[5] = 1u;
+            emissive_dispatch[6] = select(0u, 128u, use_clusters);
+            emissive_dispatch[7] = 1u;
+            emissive_dispatch[8] = 1u;
+        }
     }
 #endif
     let start = group.x * 1024u;

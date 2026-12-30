@@ -17,6 +17,7 @@ export const EngineCVars = Object.freeze({
     GIEnabled: "renderer.gi.enabled",
     GIStrategy: "renderer.gi.strategy",
     PTGISpatialReuse: "renderer.gi.ptgi.spatial_reuse",
+    PTGIClusteredEmissives: "renderer.gi.ptgi.clustered_emissives",
     SSSEnabled: "renderer.sss.enabled",
     AOEnabled: "renderer.ao.enabled",
     AOStrategy: "renderer.ao.strategy",
@@ -93,6 +94,14 @@ export const engine_cvar_config = Object.freeze({
       default_value: false,
       description:
         "Experimental current-frame PTGI path reuse with adaptive two/four-proposal MIS.",
+    },
+    {
+      name: EngineCVars.Renderer.PTGIClusteredEmissives,
+      type: CVarType.Enum,
+      default_value: 1,
+      values: { off: 0, auto: 1, on: 2 },
+      description:
+        "Shared world-space emitter proposals; auto selects dense local source distributions.",
     },
     {
       name: EngineCVars.Renderer.SSSEnabled,

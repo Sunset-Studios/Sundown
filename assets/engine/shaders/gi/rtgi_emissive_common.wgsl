@@ -64,6 +64,17 @@ fn ptgi_broad_reach_radius(ray_length: f32, max_radius: f32) -> i32 {
     return max(1, i32(ceil((ray_length + max_radius) / RTGI_LARGE_EMITTER_CELL_SIZE)));
 }
 
+// Dense local source fields amortize receiver-cluster construction well;
+// sparse distributions and thousands of broad signs retain the exact path.
+fn ptgi_use_clustered_emitters(mode: u32, count: u32, broad: u32, fine_extent: vec3<i32>) -> bool {
+    if mode == 0u || count == 0u { return false; }
+    if mode == 2u { return true; }
+    let volume = vec3<f32>(max(fine_extent, vec3<i32>(1)));
+    let fine_count = f32(count - min(count, broad));
+    let density = fine_count / (volume.x * volume.y * volume.z);
+    return count >= 64u && broad <= 1024u && density >= 1.0;
+}
+
 // A cache proposal uses centroid geometry. Reject only cells whose entire
 // centroid AABB is behind the receiver, before touching their ranked slots.
 fn rtgi_emitter_cell_in_hemisphere(cell: vec3<i32>, width: f32, position: vec3<f32>, normal: vec3<f32>) -> bool {

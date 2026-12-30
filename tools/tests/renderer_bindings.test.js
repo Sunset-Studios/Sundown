@@ -1253,6 +1253,55 @@ test("RTGI balances emitter and hemisphere energy across projected solid angles"
   assert.ok(Math.abs(result[7] - 1 / 3) < 1e-6);
 });
 
+test("PTGI clustered emitter profitability selects dense local emitters and preserves explicit overrides", () => {
+  const source = readFileSync(new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url), "utf8");
+  const shader = `${source.slice(source.indexOf("fn ptgi_use_clustered_emitters"), source.indexOf("// A cache proposal"))}
+    @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+    @compute @workgroup_size(1) fn check() {
+      output[0] = u32(ptgi_use_clustered_emitters(1u, 1188u, 64u, vec3<i32>(10, 2, 18)));
+      output[1] = u32(ptgi_use_clustered_emitters(1u, 854u, 36u, vec3<i32>(18, 10, 16)));
+      output[2] = u32(ptgi_use_clustered_emitters(1u, 22340u, 7532u, vec3<i32>(464, 39, 464)));
+      output[3] = u32(ptgi_use_clustered_emitters(2u, 0u, 0u, vec3<i32>(0)));
+      output[4] = u32(ptgi_use_clustered_emitters(0u, 1188u, 64u, vec3<i32>(10, 2, 18)));
+      output[5] = u32(ptgi_use_clustered_emitters(2u, 854u, 36u, vec3<i32>(18, 10, 16)));
+    }
+  `;
+  const output = new Uint32Array(6);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: output } });
+  assert.deepEqual(Array.from(output), [1, 0, 0, 0, 0, 1]);
+});
+
+test("PTGI clustered proposal CDF uses consistent discrete masses for sampling and hit PDFs", () => {
+  const sample = readFileSync(new URL("../../assets/engine/shaders/gi/ptgi_primary_proposal_sample.wgsl", import.meta.url), "utf8");
+  const routines = sample.slice(sample.indexOf("fn ptgi_packet_prefix"), sample.indexOf("fn ptgi_proposal_local_member"));
+  const shader = `
+    @group(0) @binding(0) var<storage, read_write> scratch: array<u32>;
+    @group(0) @binding(1) var<storage, read_write> output: array<f32>;
+    fn ptgi_proposal_read(i: u32) -> u32 { return scratch[i]; }
+    fn ptgi_proposal_cdf(slot: u32, i: u32) -> u32 { return 2u + i * 2u; }
+    fn ptgi_proposal_header(slot: u32) -> u32 { return 0u; }
+    fn ptgi_packet_count_get(slot: u32) -> u32 { return scratch[0]; }
+    ${routines}
+    @compute @workgroup_size(1) fn check() {
+      scratch[0] = 3u;
+      scratch[1] = bitcast<u32>(8.0);
+      scratch[2] = 11u; scratch[3] = bitcast<u32>(1.0);
+      scratch[4] = 22u; scratch[5] = bitcast<u32>(3.0);
+      scratch[6] = 33u; scratch[7] = bitcast<u32>(8.0);
+      let a = ptgi_packet_sample(0u, 0.0);
+      let b = ptgi_packet_sample(0u, 0.2);
+      let c = ptgi_packet_sample(0u, 0.9);
+      output[0] = f32(a.x); output[1] = bitcast<f32>(a.y) / 8.0;
+      output[2] = f32(b.x); output[3] = bitcast<f32>(b.y) / 8.0;
+      output[4] = f32(c.x); output[5] = bitcast<f32>(c.y) / 8.0;
+      output[6] = (ptgi_packet_mass(0u, 0u) + ptgi_packet_mass(0u, 1u) + ptgi_packet_mass(0u, 2u)) / 8.0;
+    }
+  `;
+  const output = new Float32Array(7);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: new Uint32Array(8), 1: output } });
+  assert.deepEqual(Array.from(output), [11, 0.125, 22, 0.25, 33, 0.625, 1]);
+});
+
 test("PTGI sparse broad emitters cover physically reachable centroids and dense scenes keep their bounded proposal", () => {
   const common = readFileSync(new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url), "utf8");
   const start = common.indexOf("const PTGI_BROAD_FULL_REACH_CAP");
@@ -1327,7 +1376,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")}
     ${prepare
-      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
@@ -1393,7 +1442,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "");
   const nativeSelector = prepare
-    .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+    .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
     .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
     .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
@@ -1422,7 +1471,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     .replace(
       nativeSelector,
       enabled(
-        prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+        prepare.slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
       ).replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")
     )
     .replace(
@@ -1547,7 +1596,7 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")}
     ${prepare
-      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
+      .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("#if PTGI_PROPOSAL_BUILD\n@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
