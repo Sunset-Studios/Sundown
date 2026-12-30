@@ -126,7 +126,6 @@ async function main() {
       cvar_config: camera_motion === null ? example_cvar_config : (context) => {
         const config = example_cvar_config(context);
         config.cvars[EngineCVars.Renderer.GIEnabled] = true;
-        config.cvars[EngineCVars.Renderer.GIStrategy] = "rtgi";
         return config;
       },
     },

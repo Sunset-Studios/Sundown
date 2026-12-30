@@ -26,8 +26,12 @@ const WORLD_PACKET = false;
 @group(1) @binding(13) var skybox_texture: texture_cube<f32>;
 @group(1) @binding(14) var ray_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var texture_pool_roughness: texture_2d_array<f32>;
+#if PTGI_MODE
+@group(1) @binding(16) var<storage, read> update_queue: array<u32>;
+#else
 @group(1) @binding(16) var guided_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(17) var<storage, read> update_queue: array<u32>;
+#endif
 
 #include "gi/surface_cache_lookup.wgsl"
 
@@ -192,11 +196,20 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
+#if PTGI_MODE
+            let valid = traced.a.x != RTGI_INACTIVE;
+            let irradiance = safe_clamp_vec3_max(radiance + guided + local_guide, 65504.0);
+            textureStore(ray_output, pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), f32(valid)));
+#else
             textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x == RTGI_WORLD_DEFERRED)));
             textureStore(guided_output, pixel, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));
+#endif
         }
     }
+#if PTGI_MODE
+#else
     if batch.cache_mode == 0u { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(local_guide),0u); }
+#endif
     if WORLD_PACKET { ray_work[batch.size + local_index].a = vec4<u32>(bitcast<vec3<u32>>(guided),bitcast<u32>(hit_distance)); }
     ray_work[local_index] = shaded;
 }

@@ -4,7 +4,7 @@ Use one task row below, then read just the matching Stage heading in [srcgi.md](
 
 **Entry points** (paths relative to the repo root):
 
-- **Selection and wiring:** `engine/config/cvars.js` defaults `renderer.gi.strategy` to `rtgi`. Follow `GIStrategyType.RTGI` in `engine/src/renderer/strategies/deferred_shading.js` through construction, `this.gi.add_passes`, reset, reflections and deferred lighting.
+- **Selection and wiring:** `engine/config/cvars.js` defaults `renderer.gi.strategy` to `ptgi`; set it to `rtgi` to use cascades. Follow `GIStrategyType.RTGI` in `engine/src/renderer/strategies/deferred_shading.js` through construction, `this.gi.add_passes`, reset, reflections and deferred lighting.
 - **Frame graph:** `engine/src/renderer/global_illumination/rtgi.js` owns `RTGI.add_passes`, per-frame probe allocation, history and diffuse output. Start at `add_deposit_merge_and_shade` for the second half of the frame.
 - **Shared ray work:** `engine/src/renderer/global_illumination/radiance_caches/surface_cache.js` owns `SurfaceRadianceCache` (persistent cells and scratch allocation), `RayTraceBatch` (shared trace/shade) and `SurfaceCacheTraceBatch` (pixel and cache updates).
 
@@ -44,3 +44,9 @@ JS relative to `engine/src/renderer/`, WGSL relative to `assets/engine/shaders/`
 ## Diagnostics
 
 `engine/src/tools/dev_console.js` registers `rtgi_stats` from `engine/src/tools/rtgi_stats.js` (see [Console telemetry](srcgi.md#console-telemetry-rtgi_stats)). See [Inspecting construction before merge](srcgi.md#inspecting-construction-before-merge) for raw cascade views and [benchmarks](srcgi.md#backrooms-and-shadowtestscene-benchmarks) for `tools/rtgi_benchmark.cjs`. Find matching layout, energy and history tests by searching `tools/tests/renderer_bindings.test.js` for `RTGI`.
+
+## Default PTGI strategy
+
+[PTGI](ptgi.md) shares the persistent surface cache, emitter sampling, BVH and
+SSR fallback without creating the radiance-cascade transport or source field.
+PTGI is the default; RTGI remains independently selectable.

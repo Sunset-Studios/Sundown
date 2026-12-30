@@ -166,7 +166,7 @@ Keep the generic `smoke` npm script alongside `smoke:app` so commands such as
 npm run smoke:example -- --scene ShadowTestScene --camera-motion strafe --frames 41
 ```
 
-Use `fixed`, `rotation` and `strafe` for camera-only RTGI checks. In these
+Use `fixed`, `rotation` and `strafe` for camera-only GI checks using the engine's default strategy (PTGI). In these
 replays ShadowTestScene uses a fixed city seed and holds its animated emissive
 spheres at their starting phase; the strafe moves 8 metres out and back to
 exercise the city-scale geometry. Interactive play and ordinary smoke runs

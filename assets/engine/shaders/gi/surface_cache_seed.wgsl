@@ -9,7 +9,10 @@
 @group(1) @binding(3) var normal_texture: texture_2d<f32>;
 @group(1) @binding(4) var motion_texture: texture_2d<f32>;
 @group(1) @binding(5) var resolved: texture_2d<f32>;
+#if PTGI_MODE
+#else
 @group(1) @binding(6) var<storage, read> receiver_samples: array<u32>;
+#endif
 
 // The projected anchor can fall between pixels. Check the actual visible
 // receiver at each candidate; never cross a depth, normal, key or blocker gap.
@@ -35,8 +38,11 @@ fn surface_cache_seed_sample(cell: SurfaceCacheCell, pixel: vec2<i32>) -> vec4<f
         return vec4<f32>(0.0);
     }
     if any(surface_cache_key(position, packed, width, level) != cell.key) { return vec4<f32>(0.0); }
+#if PTGI_MODE
+#else
     let local = receiver_samples[params.resolution.x * params.resolution.y + u32(pixel.y) * params.resolution.x + u32(pixel.x)];
     if any(abs(src_decode_signed_radiance(local)) > vec3<f32>(0.005)) { return vec4<f32>(0.0); }
+#endif
     return vec4<f32>(safe_clamp_vec3_max(lighting.rgb, 64.0), 1.0);
 }
 
@@ -45,7 +51,7 @@ fn surface_cache_seed_sample(cell: SurfaceCacheCell, pixel: vec2<i32>) -> vec4<f
 // count distinguishes an unseeded cell from a previously initialized one.
 @compute @workgroup_size(128)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    src_world_mode=params.world_mode;
+    src_world_mode = params.world_mode;
     let index = gid.x;
     if SRC_LIGHTING_VIEW != 0u || SRC_UNIT_RADIANCE || index >= params.cell_count { return; }
     let cell = cells[index];

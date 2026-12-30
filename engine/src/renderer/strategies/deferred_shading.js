@@ -53,6 +53,7 @@ import { draw_quad } from "../draw_helpers.js";
 
 // Specialized renderer components
 import { RTGI } from "../global_illumination/rtgi.js";
+import { PTGI } from "../global_illumination/ptgi.js";
 import { DDGI } from "../global_illumination/ddgi.js";
 import { SVLMBakedGI } from "../global_illumination/svlm_baked_gi.js";
 import { SparseVolumetricLightmapper } from "../global_illumination/svlm.js";
@@ -170,6 +171,9 @@ export class DeferredShadingStrategy {
         break;
       case GIStrategyType.RTGI:
         this.gi = new RTGI();
+        break;
+      case GIStrategyType.PTGI:
+        this.gi = new PTGI();
         break;
     }
     this.ao =
@@ -842,7 +846,11 @@ export class DeferredShadingStrategy {
           prev_lighting,
           main_hzb_image,
           this.force_recreate,
-          draw_count > 0 && gi_enabled && gi_strategy_type === GIStrategyType.RTGI ? this.gi : null
+          draw_count > 0 &&
+            gi_enabled &&
+            (gi_strategy_type === GIStrategyType.RTGI || gi_strategy_type === GIStrategyType.PTGI)
+            ? this.gi
+            : null
         );
       }
 
@@ -866,7 +874,8 @@ export class DeferredShadingStrategy {
         main_depth_image,
         dense_lights,
         gi_enabled,
-        gi_includes_ao: gi_strategy_type === GIStrategyType.RTGI,
+        gi_includes_ao:
+          gi_strategy_type === GIStrategyType.RTGI || gi_strategy_type === GIStrategyType.PTGI,
         sss_enabled: renderer.is_sss_enabled(),
         gi_direct_texture: this.gi.final_gi_texture_direct,
         gi_diffuse_texture: this.gi.final_gi_texture_indirect_diffuse,

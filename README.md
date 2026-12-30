@@ -119,16 +119,17 @@ and report details.
   targets are off by default. Open `?scene=SSSTestScene` to compare PBR (left)
   and wax (right) on the [Lee Perry-Smith scan](assets/engine/models/lee_perry_smith/README.md).
 - **Lighting and ray tracing:** Adaptive Sparse Virtual Shadow Maps (AS-VSM),
-  Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
+  Path-Traced GI (PTGI), Ray-Traced GI (RTGI), probe-based Dynamic Diffuse GI (DDGI), and experimental
   baked GI with streamed SVLM tiles. A multi-bounce compute reference path tracer,
   dynamic scene TLAS, and per-mesh triangle BLAS support software ray tracing and
   ray casting. The reference tracer checks sky visibility at the last shaded
   bounce, but does not continue through additional surfaces.
   Set `renderer.gi.enabled=true` to use the default strategy
-  (`renderer.gi.strategy=rtgi`). Point and spot intensity uses inverse-square
+  (`renderer.gi.strategy=ptgi`). Point and spot intensity uses inverse-square
   falloff (bounded at 0.1 world units); radius controls the smooth cutoff,
   with nonpositive values meaning unlimited reach. To match an older light
   at half its radius, multiply intensity by `0.16 * radius * radius`.
+  Select `renderer.gi.strategy=rtgi` to use Split Radiance Cascades instead.
   RTGI traces a hemisphere ray per visible pixel each frame. Nearby receivers share emissive
   triangle candidates within 6 m per axis (32 m for triangles of at least 3 m²)
   using deterministic physical-cell admission and stable triangle identities,
@@ -149,13 +150,19 @@ and report details.
   later bounces, bringing new cells up to their first estimate over four frames.
   If a probe pool fills, RTGI retains the traced light in
   the last available interval or gathers compatible pixel samples.
+  The default PTGI replaces cascade transport with one cosine-weighted path
+  ray per visible G-buffer pixel. PTGI
+  shares the same BVH, emitter and analytic-light samplers, world-space
+  multibounce surface cache, and SSR/BVH reflection fallback. A geometry-aware
+  temporal and variance-guided wavelet reconstruction resolves the diffuse
+  estimate. RTGI remains selectable for comparison.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
-  Press `=` and run `rtgi_stats` for live diffuse rays per frame (visible pixels
+  With RTGI selected, press `=` and run `rtgi_stats` for live diffuse rays per frame (visible pixels
   and cache updates, excluding visibility and reflection rays), cascade probe
   occupancy and estimated RTGI GPU memory. Press `=` again to dismiss.
 - **Reflections:** With `renderer.reflections.enabled=true`, screen-space
-  reflections run first. RTGI fills misses with BVH-traced hits, including
+  reflections run first. RTGI and PTGI fill misses with BVH-traced hits, including
   offscreen geometry. Rays that miss both sample the skybox or analytic sky.
   Mirrors (roughness up to 0.05) trace at full resolution. Rougher
   surfaces share one ray per 2x2 block. The full-resolution hit buffer costs

@@ -21,6 +21,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let light = emitters.lights[index];
+#if PTGI_MODE
+#else
     if light.normal_area.w >= 16.0 && light.radiance_weight.w >= 128.0 {
         let section = u32(vertex_section_index(vertex_buffer[light.triangle.y]));
         let material = material_params[material_palette[material_table_offset[light.triangle.x] + section]];
@@ -42,6 +44,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
+#endif
     let membership = arrayLength(&reservoirs) - (RTGI_EMITTER_RECORDS + RTGI_EMITTER_GRIDS + RTGI_EMITTER_MEMBERSHIP_RECORDS) * RTGI_EMITTER_RECORD_WORDS;
     let h = rtgi_emitter_triangle_hash(light.triangle);
     let b0 = h & RTGI_EMITTER_MEMBERSHIP_MASK;

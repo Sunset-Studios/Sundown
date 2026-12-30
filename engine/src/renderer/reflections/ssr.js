@@ -326,7 +326,7 @@ export class SSR {
         pass.dispatch(Math.ceil(width / 8), Math.ceil(height / 8), 1);
       }
     );
-    if (rtgi && rtgi.debug_level < 0) {
+    if (rtgi && rtgi.debug_level < 0 && rtgi.frame.source_field != null) {
       ssr_emissive_image_config.width = width;
       ssr_emissive_image_config.height = height;
       ssr_emissive_image_config.force = force_recreate;

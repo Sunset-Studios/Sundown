@@ -22,6 +22,11 @@ const WORLD_UPPER = true;
 #else
 const WORLD_UPPER = false;
 #endif
+#if PTGI_PRIMARY
+const PTGI_COSINE_PRIMARY = true;
+#else
+const PTGI_COSINE_PRIMARY = false;
+#endif
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
 @group(1) @binding(1) var<uniform> batch: RTGIBatch;
 @group(1) @binding(2) var<storage, read_write> ray_work: array<RTGIRayWork>;
@@ -238,6 +243,17 @@ fn rtgi_emitter_row(cell: vec3<i32>, width: f32) -> u32 {
     return select(rec.a[word & 3u],rec.b[word & 3u],(word & 4u) != 0u);
 }
 
+// PTGI has no merged far-source field. Extend the exact complementary
+// emitter proposal and evaluate the hit density with that same support.
+fn rtgi_proposal_radius(width: f32, cache: bool, light_count: u32) -> i32 {
+    if PTGI_COSINE_PRIMARY {
+        if width == RTGI_EMITTER_CELL_SIZE {
+            return 3;
+        }
+        return select(2, 3, light_count <= 4096u);
+    }
+    return rtgi_emitter_search_radius(width, cache);
+}
 // Evaluate both proposals against this receiver's entire candidate distribution.
 // Clip traversal to occupied bounds and retain stable RNG indices for both grids.
 // The relative density of the primary hit must not depend on which triangle won.
@@ -249,8 +265,12 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
         let lower = bitcast<vec3<i32>>((~bounds.a.xyz) ^ vec3<u32>(RTGI_CELL_SIGN));
         let upper = bitcast<vec3<i32>>(bounds.b.xyz ^ vec3<u32>(RTGI_CELL_SIGN));
         let width = select(RTGI_EMITTER_CELL_SIZE, RTGI_LARGE_EMITTER_CELL_SIZE, layer != 0u);
-        let search_radius = rtgi_emitter_search_radius(width, !exact_geometry);
-        let support_width = rtgi_emitter_support_width(width, !exact_geometry);
+        var light_count = 0u;
+#if PTGI_PRIMARY
+        light_count = emitters.header.light_count;
+#endif
+        let search_radius = rtgi_proposal_radius(width, !exact_geometry, light_count);
+        let support_width = width * f32(search_radius);
         let grid = vec3<i32>(floor(position / width));
         let base = grid - search_radius;
         let first = max(base, lower);
@@ -284,7 +304,8 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                         if !exact_geometry && !rtgi_emitter_cell_in_hemisphere(cell, width, position, normal) {
                             continue;
                         }
-                        let i = rtgi_emitter_cell_sequence(layer, cell - grid, search_radius);
+                        let delta_cell = cell - grid;
+                        let i = rtgi_emitter_cell_sequence(layer, delta_cell, search_radius) + select(0u, 512u, PTGI_COSINE_PRIMARY && layer == 1u && any(abs(delta_cell) > vec3<i32>(1)));
                         let key = rtgi_emitter_key(cell, width);
                         let tag = rtgi_emitter_exact_tag(cell, width, key);
                         var bucket = INVALID_IDX;
@@ -586,11 +607,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         return;
     }
     var samples = 1u;
-    if !cache && ((world && choice.total > 0.05) || (!world && rtgi_extra_sample(pixel, normal, choice.total))) {
+    if !cache && ((PTGI_COSINE_PRIMARY && choice.total > 0.5) || (!PTGI_COSINE_PRIMARY && ((world && choice.total > 0.05) || (!world && rtgi_extra_sample(pixel, normal, choice.total))))) {
         samples = 2u;
     }
     let hit_pdf = choice.hit_density / choice.total;
-    let primary_pdf = select(uniform_hemisphere_pdf(), cosine_hemisphere_pdf(normal, primary), cache);
+    let primary_pdf = select(uniform_hemisphere_pdf(), cosine_hemisphere_pdf(normal, primary), cache || PTGI_COSINE_PRIMARY);
     if hit_pdf > 0.0 {
         result.b.w = bitcast<u32>(mix(1.0, rtgi_primary_weight(hit_pdf, primary_pdf, samples) * (1.0 - choice.hit_local), choice.hit_support));
     }
@@ -631,7 +652,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         // light PDF are constant. Conditioning samples on cosine therefore
         // makes the unoccluded MIS contribution deterministic.
         var cosine_accepted = false;
-        if local_fraction > 0.0 && triangle.solid_angle > 0.0 {
+        if !PTGI_COSINE_PRIMARY && local_fraction > 0.0 && triangle.solid_angle > 0.0 {
             let average_cosine = clamp(projected / triangle.solid_angle, 0.0, 1.0);
             let farthest = max(dot(triangle.v0, triangle.v0), max(dot(triangle.v1, triangle.v1), dot(triangle.v2, triangle.v2)));
             if average_cosine >= 0.25 && farthest <= params.max_ray_length * params.max_ray_length {
@@ -681,7 +702,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
                     continue;
                 }
                 let pdf = probability * select(rtgi_triangle_pdf(distance_sq, light_cosine, light.normal_area.w), 1.0 / max(triangle.solid_angle, 1e-6), triangle.solid_angle > 0.0);
-                let spatial_score = (1.0 - local_fraction) * rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache), cosine_pdf, samples);
+                let spatial_score = (1.0 - local_fraction) * rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache || PTGI_COSINE_PRIMARY), cosine_pdf, samples);
                 let local_score = 0.0;
                 let score = spatial_score + local_score;
                 weight                                     += score;
@@ -695,7 +716,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         if weight <= 0.0 {
             continue;
         }
-        let support_width = rtgi_emitter_support_width(rtgi_emitter_width(light.normal_area.w), cache);
+        let width = rtgi_emitter_width(light.normal_area.w);
+        let support_width = width * f32(rtgi_proposal_radius(width, cache, emitters.header.light_count));
         weight                     *= rtgi_emitter_support(center, support_width) / f32(strata);
         var ray = rtgi_ray(origin, normalize(selected_delta), length(selected_delta) * 0.9999);
         if !trace_ray_any(&ray) {
