@@ -139,6 +139,7 @@ test("CLI previews and removes only sample content when explicitly requested", (
   const { root, html, package_data } = create_repository(context);
   package_data.scripts["smoke:example"] = "sample-smoke";
   package_data.scripts["test:example"] = "sample-tests";
+  package_data.scripts["test:ml:gpu"] = "sample-gpu-tests";
   const package_path = path.join(root, "package.json");
   writeFileSync(package_path, JSON.stringify(package_data));
   for (const directory of ["example", "assets/example", "assets/engine"]) {
@@ -157,6 +158,7 @@ test("CLI previews and removes only sample content when explicitly requested", (
     "assets/example/",
     "npm script smoke:example",
     "npm script test:example",
+    "npm script test:ml:gpu",
   ]) {
     assert.ok(preview.stdout.includes(`Would remove ${target}\n`));
   }

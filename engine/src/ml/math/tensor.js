@@ -31,8 +31,46 @@ export class Tensor {
   generation = 0;
   shape = null;
   size = 0;
-  data = null;
+  _data = null;
   array_type = null;
+  gpu_owner = null;
+  host_valid = true;
+  host_dirty = false;
+
+  /** A mutable CPU view. GPU-written data must be synchronized explicitly. */
+  get data() {
+    if (!this.shape) return null;
+    if (!this.host_valid)
+      throw new Error("GPU tensor has no current CPU mirror; await backend.download(tensor) first");
+    if (!this._data) this._data = new this.array_type(this.batched_length);
+    if (this.gpu_owner) this.host_dirty = true;
+    return this._data;
+  }
+
+  set data(value) {
+    if (this.gpu_owner?.pending)
+      throw new Error("Cannot edit a GPU tensor during an in-flight submission");
+    this._data = value;
+    this.host_valid = true;
+    this.host_dirty = true;
+  }
+
+  /** Copy a synchronized snapshot without declaring a mutable host edit. */
+  copy_host_to(destination, offset = 0) {
+    if (!this.host_valid)
+      throw new Error("GPU tensor has no current CPU mirror; await backend.download(tensor) first");
+    if (this._data) destination.set(this._data, offset);
+    else destination.fill(0, offset, offset + this.batched_length);
+  }
+
+  /** Internal GPU mirror publication does not invalidate the device allocation. */
+  publish_gpu_data(source) {
+    if (!this._data || this._data.length !== this.batched_length)
+      this._data = new this.array_type(this.batched_length);
+    this._data.set(source);
+    this.host_valid = true;
+    this.host_dirty = false;
+  }
 
   /**
    * (Re)Initializes the Tensor instance.
@@ -43,6 +81,7 @@ export class Tensor {
    * @param {Function} ArrayType - Typed array constructor.
    */
   initialize(data, shape, batch_size = 1, ArrayType = Float32Array) {
+    this.owner_scope = MLOps.scope;
     this.batch_size = batch_size;
     this.shape = Tensor.normalize_shape(shape);
     this.size = Tensor.sample_size(shape);
@@ -55,20 +94,25 @@ export class Tensor {
       throw new RangeError(`Invalid tensor dimensions: ${shape}, batch ${batch_size}`);
     this.array_type = ArrayType;
 
+    this.gpu_owner = null;
+    this.host_valid = true;
+    this.host_dirty = false;
     if (data instanceof ArrayType) {
-      this.data = data;
+      this._data = data;
     } else if (data instanceof ArrayBuffer) {
-      this.data = new ArrayType(data);
+      this._data = new ArrayType(data);
     } else if (Array.isArray(data) || ArrayBuffer.isView(data)) {
-      this.data = new ArrayType(data);
+      this._data = new ArrayType(data);
     } else {
-      // Allocate a new typed array initialized to zeros.
-      this.data = new ArrayType(this.size * this.batch_size);
+      this._data =
+        MLOps.backend?.resident && ArrayType === Float32Array
+          ? null
+          : new ArrayType(this.batched_length);
     }
 
-    if (this.data.length !== this.batched_length)
+    if (this._data && this._data.length !== this.batched_length)
       throw new Error(
-        `Tensor data length ${this.data.length} does not match expected ${this.batched_length}`
+        `Tensor data length ${this._data.length} does not match expected ${this.batched_length}`
       );
 
     // Only assign a new ID if this is a completely new instance.
@@ -342,11 +386,15 @@ export class Tensor {
     Tensor.persistent_flags[this.id] = false;
     Tensor.free_list.push(this.id);
     // Optionally, clear properties to help GC:
-    this.data = null;
+    this._data = null;
+    this.gpu_owner = null;
+    this.host_valid = true;
+    this.host_dirty = false;
     this.shape = null;
     this.size = 0;
     this.batch_size = 0;
     this.array_type = null;
+    this.owner_scope = null;
   }
 
   /**
@@ -525,7 +573,7 @@ export class Tensor {
     const result = Tensor.zeros(reference_tensor.shape, batch_size);
     let offset = 0;
     for (const tensor of tensors) {
-      if (immediate) result.data.set(tensor.data, offset);
+      if (immediate) tensor.copy_host_to(result.data, offset);
       else result.copy(tensor, offset, tensor.batched_length);
       offset += tensor.batched_length;
     }
@@ -537,9 +585,14 @@ export class Tensor {
 
    * This walks through the pool and disposes tensors not marked persistent.
    */
-  static cleanup() {
+  static cleanup(scope = undefined) {
     for (let i = 0; i < Tensor.pool.length; i++) {
-      if (Tensor.pool[i] && Tensor.allocated_flags[i] && !Tensor.persistent_flags[i]) {
+      if (
+        Tensor.pool[i] &&
+        Tensor.allocated_flags[i] &&
+        !Tensor.persistent_flags[i] &&
+        (scope === undefined || Tensor.pool[i].owner_scope === scope)
+      ) {
         Tensor.pool[i].dispose();
       }
     }

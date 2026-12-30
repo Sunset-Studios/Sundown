@@ -7,10 +7,13 @@ Start with the matching overview. Stop when it answers the question. For deeper 
 | RTGI / SRCGI / Split Radiance Cascades, emissive sampling, multi-bounce surface cache, accumulation, SSR fallback, deferred lighting, `rtgi_stats` | [RTGI overview and implementation map](renderer/gi/rtgi.md) | [Dataflow](renderer/gi/srcgi.md#4-visual-dataflow), [invariants](renderer/gi/srcgi.md#5-non-negotiable-invariants), [verification](renderer/gi/srcgi.md#6-agent-verification-checklist) |
 | PTGI / per-pixel path-traced GI, radiance-cache reuse, history and wavelet reconstruction | [PTGI overview](renderer/gi/ptgi.md) | [Shared surface cache](renderer/gi/rtgi.md) |
 | TLAS / BVH construction, topology reuse, GPU refitting | [GPU TLAS construction and refitting](acceleration/tlas.md) | [Validation](acceleration/tlas.md#verification) |
+| CPU/GPU ML tape, resident tensors, backpropagation, optimizer and MLScene | [ML backend](ml/gpu.md) | [Verification](ml/gpu.md#verification) |
 | Diagnostics, smoke catalogs, Electron smoke lifecycle and reports | [Runtime smoke checks](tools/smoke.md) | [Repair workflow](../skills/smoke-repair/SKILL.md) |
 | Tray launch configuration, popup windows and tray example | [Desktop tray mode](desktop/tray.md) | |
 
 ## Source freshness
+
+[gpu.sha256](ml/gpu.sha256) tracks the ML backend and demonstration source.
 
 [tlas.sha256](acceleration/tlas.sha256) tracks the GPU TLAS guide.
 

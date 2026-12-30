@@ -1,4 +1,5 @@
 import { Tensor } from "../math/tensor.js";
+import { MLOps } from "../ops/ops.js";
 import { Layer } from "../layer.js";
 import {
   DataChannel,
@@ -117,25 +118,35 @@ export class TrainingQueue {
     // Stack samples into batches
     // Note: Tensors are marked persistent=true when added, so they are safe here.
     // We make the *new* stacked tensors immediate=true as they are transient for this step.
+    const resident_input = samples.some(
+      (s) => s.input.gpu_owner && (!s.input.host_valid || s.input.gpu_owner === MLOps.backend)
+    );
+    const resident_target = samples.some(
+      (s) => s.target.gpu_owner && (!s.target.host_valid || s.target.gpu_owner === MLOps.backend)
+    );
     const input_batch = Tensor.stack(
       samples.map((s) => s.input),
       null,
-      true /* immediate */
+      !resident_input
     );
     const target_batch = Tensor.stack(
       samples.map((s) => s.target),
       null,
-      true /* immediate */
+      !resident_target
     );
 
     if (dispose_original) {
       // Dispose consumed sample tensors now that they're batched or discarded.
       for (let i = 0; i < samples.length; i++) {
         if (samples[i].input !== null) {
-          samples[i].input.dispose();
+          if (resident_input || (resident_target && samples[i].input === samples[i].target))
+            MLOps.retire_after_run(samples[i].input);
+          else samples[i].input.dispose();
         }
         if (samples[i].target !== null) {
-          samples[i].target.dispose();
+          if (resident_target || (resident_input && samples[i].input === samples[i].target))
+            MLOps.retire_after_run(samples[i].target);
+          else samples[i].target.dispose();
         }
       }
     }
@@ -382,9 +393,11 @@ export class Input {
    */
   static forward(layer, input_tensor, target_tensor = null /* unused */) {
     const training_queue = Input.ensure_training_queue(layer);
-    Input.pump_data_providers(layer);
+    if (!input_tensor) Input.pump_data_providers(layer);
 
-    let { input, target } = training_queue.next(layer.batch_size);
+    let { input, target } = input_tensor
+      ? { input: input_tensor, target: null }
+      : training_queue.next(layer.batch_size);
 
     // Store batches for access by other layers/context
     layer.current_input_batch = input;

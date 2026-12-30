@@ -195,12 +195,16 @@ and report details.
   per-scene runtime diagnostics in `diagnostics.json`.
 - **Desktop:** sandboxed Electron builds with standard windowed and optional
   tray-first launch modes.
-- **Machine learning experiments:** layer-based subnet graphs with backpropagation,
-  built-in activations and loss functions, the Adam optimizer, and `MasterMind`
-  for coordinating live training and optional weight sharing across models.
-  Select `MLScene` to watch a residual sine regressor and a softmax XOR classifier
-  train with live weighted connections, activations, predictions and losses.
-  Click **Reset networks** to train both again from fresh weights. Run `node --test example/tests/ml_training.test.js` for gradient and convergence checks.
+- **Machine learning:** layer-based subnet graphs, backpropagation, built-in
+  activations and losses, Adam, and `MasterMind` for live training. The CPU tape
+  remains the default; the WebGPU executor runs the same f32 tensor operations,
+  gradients and optimizer updates on the renderer's device, with persistent
+  GPU tensor storage and selective CPU synchronization. Select `MLScene` for
+  side-by-side CPU/GPU residual sine regression and XOR classification, including
+  post-update inference, actual activation/weight visualization and step timing.
+  Reset both from matched initial weights. Run `npm run test:example` and
+  `npm run test:ml:gpu` to validate CPU gradients and native WebGPU parity. See
+  [the ML backend guide](.agents/docs/ml/gpu.md) for integration and lifetime details.
 
 ## Showcase
 

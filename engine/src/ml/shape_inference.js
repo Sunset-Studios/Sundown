@@ -148,8 +148,7 @@ function configure_fully_connected(layer, input_shape, output_shape) {
 
   const input_size = Tensor.last_dim(input_shape);
   const output_size = Tensor.last_dim(normalized_output_shape);
-  const row_count =
-    input_leading_shape.length === 0 ? 1 : Tensor.sample_size(input_leading_shape);
+  const row_count = input_leading_shape.length === 0 ? 1 : Tensor.sample_size(input_leading_shape);
   const execution_input_shape = [row_count, input_size];
   const execution_output_shape = [row_count, output_size];
 
@@ -273,7 +272,7 @@ export function reshape_tensor(tensor, shape) {
  * @param {Object} graph
  * @returns {void}
  */
-export function prepare_subnet_shapes(root_id, graph) {
+export function prepare_subnet_shapes(root_id, graph, input_shape = null) {
   const subnet_layers = graph.get_subnet_and_shared_layers(root_id);
 
   const in_degree = new Map();
@@ -288,7 +287,10 @@ export function prepare_subnet_shapes(root_id, graph) {
     in_degree.set(id, layer.parent_ids.length);
 
     if (layer.parent_ids.length === 0) {
-      external_source_shapes.set(id, get_external_source_shape(layer));
+      external_source_shapes.set(
+        id,
+        id === root_id && input_shape ? input_shape : get_external_source_shape(layer)
+      );
     }
   }
 
