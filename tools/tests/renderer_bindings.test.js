@@ -11,7 +11,9 @@ import {
   transform_uvs,
 } from "../../engine/src/renderer/gltf_uv.js";
 import { reflect_shader } from "../shader_preprocessor.js";
-import { MaterialPassType, ShaderResourceType } from "../../engine/src/renderer/renderer_types.js";
+import { MaterialPassType, ShaderResourceType, GIStrategyType } from "../../engine/src/renderer/renderer_types.js";
+import { CVarSystem } from "../../engine/src/core/cvar_system.js";
+import { EngineCVars } from "../../engine/config/cvars.js";
 
 test("cooked bindings preserve actual entry-point visibility, including unused declarations", () => {
   const reflection = reflect_shader(`
@@ -1093,7 +1095,7 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
     const INVALID_IDX = 0xffffffffu;
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
-    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#include.*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8) var<storage, read_write> ranges"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#(?:include|endif).*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
     @group(0) @binding(0) var<storage, read_write> result: array<vec2<u32>>;
     @compute @workgroup_size(1) fn check(){
       let pixel = vec2<i32>(7, 4);
@@ -1145,7 +1147,7 @@ test("RTGI distant direction mode agrees in prepare and deposit even on overflow
     const INVALID_IDX = 0xffffffffu;
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
-    ${prepare.slice(prepare.indexOf("@group(1) @binding(8)"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#include.*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8) var<storage, read_write> ranges"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#(?:include|endif).*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
     @group(0) @binding(0) var<storage,read_write> result: array<vec4<u32>>;
     @compute @workgroup_size(1) fn check() {
       result[0]=vec4<u32>(src_ray_sequence(0u, vec2<i32>(0)),u32(src_use_stratified(8u,baseline_counter.probe_count)));
@@ -1271,6 +1273,7 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   const words = Number(cache.match(/const RAY_WORDS = (\d+)/)[1]);
   const source = `
     const INVALID_IDX = 0xffffffffu;
+    const PTGI_COSINE_PRIMARY = false;
     const PI = 3.14159265;
     fn hash(x: u32) -> u32 { return 0u; }
     fn test_trailing_bit(x:u32)->u32 {var i=0u;var y=x;loop {if ((y&1u)!=0u) {break;} y=y>>1u;i+=1u;}return i;}
@@ -1291,11 +1294,13 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     ${prepare
       .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
-      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")}
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
@@ -1353,15 +1358,18 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   const nativeStructs = prepare
     .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
-    .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "");
+    .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+    .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "");
   const nativeSelector = prepare
     .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
     .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+    .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
     .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)");
   const enabled = (wgsl) =>
     wgsl
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
   const sharedSource = source
     .replace(
@@ -1480,6 +1488,7 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
   const prepare = readFileSync(new URL("rtgi_emissive_prepare.wgsl", shader_dir), "utf8");
   const source = `
     const INVALID_IDX = 0xffffffffu;
+    const PTGI_COSINE_PRIMARY = false;
     const PI = 3.14159265;
     fn hash(x: u32) -> u32 { return 0u; }
     fn test_trailing_bit(x:u32)->u32 {var i=0u;var y=x;loop {if ((y&1u)!=0u) {break;} y=y>>1u;i+=1u;}return i;}
@@ -1500,11 +1509,13 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     ${prepare
       .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
-      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")}
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
       .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
@@ -3636,4 +3647,107 @@ test("RTGI axial emitter slab rejects only proven backfaces", () => {
   const result = new Uint32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
   assert.deepEqual([...result], [17, 0, 1, 1, 0, 1, 1, 1]);
+});
+
+test("PTGI constructs an independent trace and reconstruction pipeline with correct ping-pong bindings", () => {
+  const source = readFileSync(
+    new URL("../../engine/src/renderer/global_illumination/ptgi.js", import.meta.url),
+    "utf8"
+  );
+  class Cache {
+    params_data = [0, 0, 0, 64];
+    seed_pass = {};
+    invalidate() {}
+    begin_frame() {}
+    add_passes() {}
+    add_seed_pass(graph, frame, diffuse) {
+      graph.add_pass("seed", 0, { inputs: [diffuse] });
+    }
+  }
+  class Batch {
+    set_size() {}
+    add_passes() {}
+  }
+  const PTGI = runInNewContext(
+    source.slice(source.indexOf("export class PTGI")).replace("export class", "class") + "\nPTGI;",
+    {
+      SurfaceRadianceCache: Cache,
+      PTGITraceBatch: Batch,
+      RTGI_PIXEL_BATCH_SIZE: 128,
+      GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2, COPY_SRC: 4 },
+      GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 },
+      RenderPassFlags: { Compute: 1, GraphLocal: 2 },
+    }
+  );
+  const strategy = new PTGI();
+  assert.equal(strategy.radiance_cache.params_data[3], 64);
+  const passes = [];
+  const resources = [];
+  const graph = {
+    create_image: (config) => {
+      resources.push(config.name);
+      return config.name;
+    },
+    create_buffer: (config) => config.name,
+    add_pass: (name, flags, pass) =>
+      passes.push({
+        name,
+        key: pass.bind_group_cache_key,
+        inputs: [...(pass.inputs ?? [])],
+        outputs: [...(pass.outputs ?? [])],
+      }),
+    mark_pass_cache_bind_groups_dirty() {},
+  };
+  const add = () => {
+    passes.length = 0;
+    strategy.add_passes(
+      graph,
+      16,
+      8,
+      "depth",
+      "prev_depth",
+      "normal",
+      "prev_normal",
+      "albedo",
+      "smra",
+      "motion",
+      "tlas",
+      "info",
+      "blas",
+      "directory",
+      "transforms",
+      "compact",
+      "indices",
+      "lights",
+      "emitters",
+      1,
+      "hzb"
+    );
+    return passes.find((pass) => pass.name === "ptgi_temporal");
+  };
+  const first = add();
+  const second = add();
+  assert.equal(first.inputs[2], second.outputs[0]);
+  assert.equal(first.outputs[0], second.inputs[2]);
+  assert.notEqual(first.key, second.key);
+  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 4);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_filter_1");
+  assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], "ptgi_filter_1");
+  assert.ok(resources.every((name) => name.startsWith("ptgi_")));
+  strategy.set_accumulation("off");
+  assert.equal(add(), undefined);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_raw");
+  assert.equal(strategy.history_valid, false);
+});
+
+test("PTGI is the default GI strategy and RTGI remains selectable", () => {
+  const name = EngineCVars.Renderer.GIStrategy;
+  assert.equal(CVarSystem.get_definition(name).default_value, GIStrategyType.PTGI);
+  assert.equal(CVarSystem.get(name), GIStrategyType.PTGI);
+  try {
+    assert.equal(CVarSystem.set(name, "rtgi"), GIStrategyType.RTGI);
+    assert.equal(CVarSystem.set(name, "ptgi"), GIStrategyType.PTGI);
+  } finally {
+    CVarSystem.set(name, GIStrategyType.PTGI);
+  }
 });

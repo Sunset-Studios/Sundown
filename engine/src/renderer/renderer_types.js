@@ -119,6 +119,7 @@ export const GIStrategyType = Object.freeze({
   DDGI: 0,
   SVLM: 1,
   RTGI: 2,
+  PTGI: 3,
 });
 
 /**

@@ -11,6 +11,9 @@
 @group(1) @binding(5) var normal_texture: texture_2d<f32>;
 @group(1) @binding(6) var motion_texture: texture_2d<f32>;
 @group(1) @binding(7) var albedo_texture: texture_2d<f32>;
+#if PTGI_MODE
+@group(1) @binding(8) var<storage, read_write> tickets: array<atomic<u32>>;
+#else
 @group(1) @binding(8) var<storage, read_write> ranges: SrcRayRanges;
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
 @group(1) @binding(10) var<storage, read_write> tickets: array<atomic<u32>>;
@@ -39,6 +42,8 @@ fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec3<u32> {
     return vec3<u32>(legacy,legacy,0u);
 }
 
+#endif
+
 const INACTIVE_BIN = 64u;
 // Stripe inactive work across counters instead of serializing a sparse tile.
 const SORT_BINS = INACTIVE_BIN + 16u;
@@ -47,7 +52,10 @@ var<workgroup> offsets: array<u32, SORT_BINS>;
 
 fn prepare_ray(local_index: u32) -> u32 {
     src_world_mode = params.world_mode;
+#if PTGI_MODE
+#else
     src_refinement_disabled = params._pad0 != 0u;
+#endif
     if local_index >= batch.size {
         return INACTIVE_BIN;
     }
@@ -106,14 +114,23 @@ fn prepare_ray(local_index: u32) -> u32 {
             motion_texture
         );
         position = src_probe_position(pixel, params.resolution, position, receiver);
+#if PTGI_MODE
+#else
         let address_normal = src_address_normal(normal_data.xyz,receiver.normal,receiver.planar);
         world_overlap = params.world_mode != 0u && src_refined_lod(src_select_lod(position,address_normal,params.resolution.y,true),position,address_normal).blend > 0.0;
+#endif
     }
 
     let normal = receiver.normal;
     var light_sample: f32;
     var direction: vec3<f32>;
     if batch.cache_mode == 0u {
+#if PTGI_MODE
+        emitter_sequence = hash(source_index) + params.frame;
+        let sample_uv = min(src_r2(emitter_sequence), vec2<f32>(0.9999999));
+        direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
+        light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
+#else
         let packed_slot = ray_indices[source_index];
         if !world_overlap && packed_slot != INVALID_IDX && packed_slot != SRC_STRATIFIED_NO_SLOT {
             let slot = packed_slot & ~(SRC_ANGULAR_TICKET_FLAG | SRC_STRATIFIED_TICKET_FLAG);
@@ -144,6 +161,7 @@ fn prepare_ray(local_index: u32) -> u32 {
         }
         emitter_sequence = indices.y;
         light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
+#endif
     } else {
         let visit = surface_cache_visit(cells[source_index].sample_state);
         let sequence_key = source_index ^ cells[source_index].checksum;
@@ -209,9 +227,12 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
             sum = sum + atomicLoad(&counts[k]);
         }
         offsets[lane] = sum;
+#if PTGI_MODE
+#else
         if lane == INACTIVE_BIN && ranges.collect_stats != 0u {
             atomicAdd(&ranges.traced_rays[batch.cache_mode], sum - start);
         }
+#endif
     }
     workgroupBarrier();
     for (var i = 0u; i < 4u; i++) {

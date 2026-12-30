@@ -1,0 +1,3 @@
+24801afff1351c965b963d0011e67eed48bec9240578fd78c40b7cf99eaa45fb  engine/src/renderer/global_illumination/ptgi.js
+09531452e166eb6adc6d47a80d98123009fb374aab1d5539cf315d03d298daef  assets/engine/shaders/gi/ptgi_atrous.wgsl
+deeaf0eaba52df2368b9f6879275b386a1360b3c9660a21a79a27ed5e2d2f30a  assets/engine/shaders/gi/ptgi_temporal.wgsl

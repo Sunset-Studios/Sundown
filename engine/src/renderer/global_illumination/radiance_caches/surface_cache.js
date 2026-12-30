@@ -27,6 +27,34 @@ const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096 + 17 + 256 + 12
 const emitter_bin_finalize_shader = {
   pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin_finalize.wgsl" } },
 };
+const ptgi_prepare_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/surface_cache_prepare.wgsl", defines: { PTGI_MODE: true } },
+  },
+};
+const ptgi_emissive_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { PTGI_PRIMARY: true } },
+  },
+};
+const ptgi_shade_shader = {
+  pipeline_shaders: { compute: { path: "gi/rtgi_shade.wgsl", defines: { PTGI_MODE: true } } },
+};
+const ptgi_feedback_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/surface_cache_feedback.wgsl", defines: { PTGI_MODE: true } },
+  },
+};
+const ptgi_bin_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_emissive_bin.wgsl", defines: { PTGI_MODE: true } },
+  },
+};
+const ptgi_seed_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/surface_cache_seed.wgsl", defines: { PTGI_MODE: true } },
+  },
+};
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const world_trace_shader = {
   pipeline_shaders: {
@@ -166,7 +194,11 @@ export class RayTraceBatch {
     shade[13] = cache.lighting.skybox_image;
     shade[14] = output;
     shade[15] = cache.textures.roughness;
-    if (this.data[3]) {
+    if (this.ptgi) {
+      shade[16] = frame.extra_c0_counts;
+      this.shade_pass.outputs[0] = cache.ray_work;
+      this.shade_pass.outputs[1] = output;
+    } else if (this.data[3]) {
       shade[16] = cache.textures.specular;
       shade[17] = cache.textures.ao;
       shade[18] = this.reflection_irradiance;
@@ -493,9 +525,83 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
   }
 }
 
+/** Per-pixel cosine-weighted wavefront and shared-cache update with no RC resources. */
+export class PTGITraceBatch extends RayTraceBatch {
+  constructor(name, start, cache_mode = false) {
+    super(name, start, cache_mode);
+    this.ptgi = true;
+    this.prepare = {
+      shader_setup: ptgi_prepare_shader,
+      inputs: Array(9),
+      outputs: Array(2),
+    };
+    this.emissive = {
+      shader_setup: cache_mode ? cache_emissive_shader : ptgi_emissive_shader,
+      inputs: Array(14),
+      outputs: Array(1),
+    };
+    this.shade_pass.shader_setup = ptgi_shade_shader;
+    this.shade_pass.inputs = Array(17);
+    this.shade_pass.outputs = Array(2);
+    this.feedback = {
+      shader_setup: ptgi_feedback_shader,
+      inputs: Array(8),
+      outputs: Array(1),
+      b_force_keep_pass: true,
+    };
+    this.prepare_name = cache_mode ? "ptgi_cache_prepare" : `${name}_prepare`;
+    this.emissive_name = `${name}_emissive_prepare`;
+    this.emissive_keys = [`${name}_emissive_0`, `${name}_emissive_1`, `${name}_emissive_black`];
+    this.feedback_name = `${name}_feedback`;
+    this.execute_prepare = (graph, frame_data) =>
+      graph
+        .get_physical_pass(frame_data.current_pass)
+        .dispatch(Math.ceil(this.data[1] / 1024), 1, 1);
+  }
+
+  add_passes(graph, cache, frame) {
+    this.begin(graph);
+    const prepare = this.prepare.inputs;
+    prepare[0] = cache.params;
+    prepare[1] = this.uniform;
+    prepare[2] = cache.cells;
+    prepare[3] = this.prepare.outputs[0] = cache.ray_work;
+    prepare[4] = frame.depth;
+    prepare[5] = frame.normal;
+    prepare[6] = frame.motion;
+    prepare[7] = frame.albedo;
+    prepare[8] = this.prepare.outputs[1] = frame.extra_c0_counts;
+    graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare, this.execute_prepare);
+    this.add_trace(graph, cache, frame);
+
+    this.emissive.bind_group_cache_key = this.emissive_keys[frame.history_slot];
+    const emissive = this.emissive.inputs;
+    for (let i = 0; i < 10; i++) emissive[i] = this.trace_pass.inputs[i];
+    emissive[10] = frame.emissive_lights;
+    emissive[11] = frame.motion;
+    emissive[12] = frame.prev_normal;
+    emissive[13] = frame.history;
+    this.emissive.outputs[0] = cache.ray_work;
+    graph.add_pass(this.emissive_name, RenderPassFlags.Compute, this.emissive, this.execute_trace);
+    this.add_shade(graph, cache, frame, frame.output);
+
+    const feedback = this.feedback.inputs;
+    feedback[0] = cache.params;
+    feedback[1] = this.uniform;
+    feedback[2] = this.feedback.outputs[0] = cache.cells;
+    feedback[3] = cache.ray_work;
+    feedback[4] = frame.depth;
+    feedback[5] = frame.normal;
+    feedback[6] = frame.motion;
+    feedback[7] = frame.extra_c0_counts;
+    graph.add_pass(this.feedback_name, RenderPassFlags.Compute, this.feedback, this.execute);
+  }
+}
+
 /** Persistent world-space hash cells, with cold-first scheduling and an RC bootstrap. */
 export class SurfaceRadianceCache {
-  constructor() {
+  constructor(ptgi = false) {
+    this.ptgi = ptgi;
     this.params_data = new Uint32Array(12);
     this.params_floats = new Float32Array(this.params_data.buffer);
     this.params_data[3] = CELL_COUNT;
@@ -503,6 +609,7 @@ export class SurfaceRadianceCache {
     this.params_floats[5] = 128; // Maximum GI ray distance.
     this.params_data[6] = 48; // Frames since the last primary ray reached this chain.
     this.params_floats[7] = 16; // Capped sample count for the running mean.
+    if (ptgi) this.params_data[8] = 1;
 
     this.params_config = {
       name: "surface_cache_params",
@@ -531,7 +638,9 @@ export class SurfaceRadianceCache {
       outputs: Array(1),
     };
     this.bin_pass = {
-      shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin.wgsl" } } },
+      shader_setup: ptgi
+        ? ptgi_bin_shader
+        : { pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin.wgsl" } } },
       inputs: Array(7),
       outputs: Array(2),
     };
@@ -566,7 +675,9 @@ export class SurfaceRadianceCache {
         EMITTER_HEAD_RECORDS * recordBytes
       );
     };
-    this.update_batch = new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
+    this.update_batch = ptgi
+      ? new PTGITraceBatch("ptgi_cache_update", 0, true)
+      : new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
     this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
     this.schedule_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/surface_cache_schedule.wgsl" } } },
@@ -578,8 +689,10 @@ export class SurfaceRadianceCache {
     this.dispatch_schedule = (graph, frame_data) =>
       graph.get_physical_pass(frame_data.current_pass).dispatch(CELL_COUNT / WORKGROUP_SIZE, 1, 1);
     this.seed_pass = {
-      shader_setup: { pipeline_shaders: { compute: { path: "gi/surface_cache_seed.wgsl" } } },
-      inputs: Array(7),
+      shader_setup: ptgi
+        ? ptgi_seed_shader
+        : { pipeline_shaders: { compute: { path: "gi/surface_cache_seed.wgsl" } } },
+      inputs: Array(ptgi ? 6 : 7),
       outputs: Array(1),
     };
     this.publish_pass = {
@@ -675,7 +788,7 @@ export class SurfaceRadianceCache {
     pass.inputs[3] = frame.normal;
     pass.inputs[4] = frame.motion;
     pass.inputs[5] = resolved;
-    pass.inputs[6] = frame.ray_indices;
+    if (!this.ptgi) pass.inputs[6] = frame.ray_indices;
     graph.add_pass("surface_cache_seed", RenderPassFlags.Compute, pass, this.dispatch_schedule);
   }
 
