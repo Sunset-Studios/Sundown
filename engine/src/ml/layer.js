@@ -694,15 +694,19 @@ export class Layer {
     }
   }
 
-  static prepare_subnet(root_id) {
+  static prepare_subnet(root_id, input_shape = null) {
     MLTrace.log("layer.forward.prepare", { root: root_id });
 
     Layer.initialize();
 
-    prepare_subnet_shapes(root_id, {
-      get_layer: Layer.get,
-      get_subnet_and_shared_layers: Layer.get_subnet_and_shared_layers,
-    });
+    prepare_subnet_shapes(
+      root_id,
+      {
+        get_layer: Layer.get,
+        get_subnet_and_shared_layers: Layer.get_subnet_and_shared_layers,
+      },
+      input_shape
+    );
 
     Layer.initialize_subnet_layers(root_id);
   }
@@ -757,12 +761,12 @@ export class Layer {
    * @param {number} root_id - The ID of the root layer
    * @returns {Object} The output of the network
    */
-  static forward(root_id) {
+  static forward(root_id, input_tensor = null) {
     const subnet_layers = Layer.get_subnet_and_shared_layers(root_id);
 
     MLTrace.log("layer.forward.subnet", { root: root_id, layers: subnet_layers.length });
 
-    Layer.prepare_subnet(root_id);
+    Layer.prepare_subnet(root_id, input_tensor?.shape);
 
     const outputs = new Map(); // Map of layer ID to output
     const in_degree = new Map(); // Count of unprocessed parents for each layer
@@ -794,7 +798,7 @@ export class Layer {
       }
 
       // Process the layer
-      let combined_input = null;
+      let combined_input = current_id === root_id ? input_tensor : null;
       if (layer_inputs.length > 0) {
         // Combine inputs if multiple parents
         combined_input = Layer.combine_inputs(current_layer, layer_inputs);

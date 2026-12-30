@@ -15,6 +15,7 @@ npm run smoke:example -- --list
 npm run smoke:example -- --scene-switching
 npm run smoke:example -- --scene-switching --scene BVHScene,UI3DTestScene
 npm run test:example
+npm run test:ml:gpu
 ```
 
 `smoke.config.js` exposes the Node-safe `samples/registry.js` catalog to the generic
@@ -77,7 +78,7 @@ npm run app:init -- --name my-game --remove-example
 ```
 
 **This deletes `example/` and `assets/example/` in full, including local changes
-and this guide**, and removes `smoke:example` and `test:example` from
+and this guide**, and removes `smoke:example`, `test:example` and `test:ml:gpu` from
 `package.json`. Save anything you want to keep first. If you already initialized
 your app, use the manual removal steps below instead of rerunning setup.
 
@@ -150,7 +151,7 @@ unpacked Electron build or `npm run make` for installers.
 
 If you kept the samples during setup, remove them once your app passes smoke testing:
 
-1. Remove the `smoke:example` and `test:example` scripts from `package.json`.
+1. Remove the `smoke:example`, `test:example` and `test:ml:gpu` scripts from `package.json`.
 2. Save any sample reference material you want, including this guide, outside
    `example/`, then remove `example/` and `assets/example/` yourself.
 3. Keep `engine/`, `desktop/`, `tools/` and the built-in engine assets. Setup and

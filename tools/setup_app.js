@@ -122,7 +122,7 @@ export async function setup_application(
   }
   package_data.scripts["smoke:app"] = "node tools/smoke.js --catalog app/smoke.config.js";
   const removed_scripts = remove_example
-    ? ["smoke:example", "test:example"].filter((script) =>
+    ? ["smoke:example", "test:example", "test:ml:gpu"].filter((script) =>
         Object.hasOwn(package_data.scripts, script)
       )
     : [];

@@ -1,6 +1,8 @@
 import { Input } from "./layers/input.js";
 import { Layer } from "./layer.js";
 import { MLOps } from "./ops/ops.js";
+import { MLOpStore } from "./ops/op_store.js";
+import { Tensor } from "./math/tensor.js";
 import { MLHopType } from "./ops/op_types.js";
 import { NeuralArchitectureHelpers } from "./neural_architecture.js";
 import { RandomAccessAllocator } from "../memory/allocator.js";
@@ -48,6 +50,7 @@ export class MasterMind {
    * @param {Object} options - Configuration options.
    * @param {boolean} [options.enable_weight_sharing=false] - Whether to enable weight sharing.
    * @param {number} [options.weight_sharing_interval=1000] - The interval between weight sharing updates in milliseconds.
+   * @param {Object} [options.backend] - Explicit CPU or GPU tape executor; owns an isolated runtime tape.
    */
   constructor(options = {}) {
     this.enable_weight_sharing = options.enable_weight_sharing || false;
@@ -57,6 +60,11 @@ export class MasterMind {
     this.active_subnet = null; // ID of the subnet to receive training frames.
     this.paused = false;
     this.store = MLOps.new_op_store();
+    this.scope = options.backend
+      ? { backend: options.backend, runtime_store: new MLOpStore(true), op_store: this.store }
+      : null;
+    this.store.runtime_scope = this.scope;
+    this.pending = null;
     this.store.register_observer(this);
 
     MasterMind.all_masterminds.push(this);
@@ -66,6 +74,10 @@ export class MasterMind {
    * Destroys the MasterMind instance.
    */
   destroy() {
+    if (this.scope) {
+      if (!this.pending) MLOps.release_retired(this.scope.runtime_store.retired_tensors);
+      Tensor.cleanup(this.scope);
+    }
     this.store.unregister_observer(this);
     MLOps.delete_op_store(this.store);
     MasterMind.all_masterminds = MasterMind.all_masterminds.filter((m) => m !== this);
@@ -195,8 +207,8 @@ export class MasterMind {
     // For inference, if no callback is supplied but the model has a .predict() method,
     // use it.
     if (!infer_callback) {
-      infer_callback = function () {
-        return NeuralArchitectureHelpers.predict(subnet_id);
+      infer_callback = function (input_tensor) {
+        return NeuralArchitectureHelpers.predict(subnet_id, input_tensor);
       };
     }
 
@@ -260,7 +272,20 @@ export class MasterMind {
    */
   tick(delta_time) {
     if (this.paused) return;
+    if (this.pending) throw new Error("Await the previous MasterMind submission");
+    if (!this.scope) return this.track_submission(this.tick_impl(delta_time));
+    return this.track_submission(MLOps.with_scope(this.scope, () => this.tick_impl(delta_time)));
+  }
 
+  track_submission(result) {
+    if (!result || typeof result.then !== "function") return result;
+    this.pending = result.finally(() => {
+      this.pending = null;
+    });
+    return this.pending;
+  }
+
+  tick_impl(delta_time) {
     MLTrace.begin_tick(delta_time, this.subnets.length);
 
     MLOps.reset();
@@ -316,7 +341,7 @@ export class MasterMind {
     }
 
     MLOps.compile();
-    MLOps.run();
+    return MLOps.run();
   }
 
   /**
@@ -340,7 +365,7 @@ export class MasterMind {
    * @param {string} [model_id] - Optional model ID; if omitted, the active model is used.
    * @returns {any} The inference results.
    */
-  infer(input_data, subnet_id = null) {
+  infer(input_data, subnet_id = null, { readback = true } = {}) {
     // Use the active model if none is explicitly provided.
     if (subnet_id === null && this.active_subnet === null) return null;
 
@@ -357,7 +382,28 @@ export class MasterMind {
       return null;
     }
 
-    return subnet_entry.infer(input_data);
+    if (!this.scope) return subnet_entry.infer(input_data);
+    if (this.pending) throw new Error("Await the previous MasterMind submission");
+    const result = MLOps.with_scope(this.scope, () => {
+      const retained_input =
+        input_data instanceof Tensor &&
+        input_data.owner_scope === this.scope &&
+        !input_data.persistent;
+      if (retained_input) input_data.persistent = true;
+      try {
+        MLOps.reset();
+      } finally {
+        if (retained_input) input_data.persistent = false;
+      }
+      const output = subnet_entry.infer(input_data);
+      if (output && readback) this.scope.backend.request_readback?.(output);
+      MLOps.compile();
+      const completed = MLOps.run();
+      return completed && typeof completed.then === "function"
+        ? completed.then(() => output)
+        : output;
+    });
+    return this.track_submission(result);
   }
 
   /**
@@ -373,7 +419,16 @@ export class MasterMind {
       throw new Error(`Subnet "${subnet_id}" is not registered.`);
     }
     if (typeof subnet_entry.train_step === function_name) {
-      subnet_entry.train_step(delta_time);
+      if (!this.scope) return subnet_entry.train_step(delta_time);
+      if (this.pending) throw new Error("Await the previous MasterMind submission");
+      return this.track_submission(
+        MLOps.with_scope(this.scope, () => {
+          MLOps.reset();
+          subnet_entry.train_step(delta_time);
+          MLOps.compile();
+          return MLOps.run();
+        })
+      );
     }
   }
 

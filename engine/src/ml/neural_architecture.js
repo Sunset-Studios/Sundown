@@ -8,8 +8,8 @@ export class NeuralArchitectureHelpers {
    * @returns {Object} The output tensor.
 
    */
-  static predict(root_id) {
-    return Layer.forward(root_id);
+  static predict(root_id, input_tensor = null) {
+    return Layer.forward(root_id, input_tensor);
   }
 
   /**

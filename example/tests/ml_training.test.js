@@ -6,7 +6,7 @@ const { Layer, TrainingContext } = await import("../../engine/src/ml/layer.js");
 const { LayerType } = await import("../../engine/src/ml/ml_types.js");
 const { Input } = await import("../../engine/src/ml/layers/input.js");
 const { Tensor } = await import("../../engine/src/ml/math/tensor.js");
-const { MLOps } = await import("../../engine/src/ml/ops/ops.js");
+const { MLOps, MLOpsCPU } = await import("../../engine/src/ml/ops/ops.js");
 const { Adam } = await import("../../engine/src/ml/optimizers/adam.js");
 const { TrainingDemo } = await import("../samples/ml_models.js");
 
@@ -309,6 +309,35 @@ test("reset restarts both networks and retires their optimizer state", () => {
     }
   } finally {
     demo.destroy();
+    MLOps.reset();
+  }
+  assert.equal(Tensor.persistent_flags.filter(Boolean).length, count);
+});
+
+test("explicit CPU backend scopes keep independent live demos and inference isolated", () => {
+  MLOps.reset();
+  const count = Tensor.persistent_flags.filter(Boolean).length;
+  const a = new TrainingDemo({ backend: MLOpsCPU, seed: 21, live_inference: true });
+  const b = new TrainingDemo({ backend: MLOpsCPU, seed: 21, live_inference: true });
+  try {
+    a.tick(1 / 60);
+    const prior = a.sine.output.cached_output.data.slice();
+    b.tick(1 / 60);
+    assert.deepEqual(a.sine.output.cached_output.data, prior);
+    assert.deepEqual(b.sine.output.cached_output.data, prior);
+    const input = Tensor.create([-0.25, 0.5], [1, 1], 2);
+    const weights = a.sine.connections[0].params.data.slice();
+    const prediction = a.mastermind.infer(input, a.sine.id);
+    assert.equal(prediction.batched_length, 2);
+    assert.deepEqual(a.sine.connections[0].params.data, weights);
+    // Feeding an inference result into the next inference preserves its input lifetime.
+    const chained = a.mastermind.infer(prediction, a.sine.id);
+    assert.equal(chained.batched_length, 2);
+    assert.ok(chained.data.every(Number.isFinite));
+    input.dispose();
+  } finally {
+    a.destroy();
+    b.destroy();
     MLOps.reset();
   }
   assert.equal(Tensor.persistent_flags.filter(Boolean).length, count);
