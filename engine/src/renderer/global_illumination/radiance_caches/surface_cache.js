@@ -532,7 +532,7 @@ export class PTGITraceBatch extends RayTraceBatch {
     this.ptgi = true;
     this.prepare = {
       shader_setup: ptgi_prepare_shader,
-      inputs: Array(9),
+      inputs: Array(10),
       outputs: Array(2),
     };
     this.emissive = {
@@ -545,8 +545,8 @@ export class PTGITraceBatch extends RayTraceBatch {
     this.shade_pass.outputs = Array(2);
     this.feedback = {
       shader_setup: ptgi_feedback_shader,
-      inputs: Array(8),
-      outputs: Array(1),
+      inputs: Array(9),
+      outputs: Array(2),
       b_force_keep_pass: true,
     };
     this.prepare_name = cache_mode ? "ptgi_cache_prepare" : `${name}_prepare`;
@@ -571,6 +571,7 @@ export class PTGITraceBatch extends RayTraceBatch {
     prepare[6] = frame.motion;
     prepare[7] = frame.albedo;
     prepare[8] = this.prepare.outputs[1] = frame.extra_c0_counts;
+    prepare[9] = cache.guides;
     graph.add_pass(this.prepare_name, RenderPassFlags.Compute, this.prepare, this.execute_prepare);
     this.add_trace(graph, cache, frame);
 
@@ -594,6 +595,7 @@ export class PTGITraceBatch extends RayTraceBatch {
     feedback[5] = frame.normal;
     feedback[6] = frame.motion;
     feedback[7] = frame.extra_c0_counts;
+    feedback[8] = this.feedback.outputs[1] = cache.guides;
     graph.add_pass(this.feedback_name, RenderPassFlags.Compute, this.feedback, this.execute);
   }
 }
@@ -619,6 +621,12 @@ export class SurfaceRadianceCache {
     this.cells_config = {
       name: "surface_cache_cells",
       size: CELL_COUNT * CELL_WORDS,
+      usage: GPUBufferUsage.STORAGE,
+      force: true,
+    };
+    this.guide_config = {
+      name: "ptgi_cache_guides",
+      size: CELL_COUNT * 4,
       usage: GPUBufferUsage.STORAGE,
       force: true,
     };
@@ -711,6 +719,10 @@ export class SurfaceRadianceCache {
     this.params_data[2] = (SharedFrameInfoBuffer.get_frame_index() % 0x7fffffff) + 1;
     this.params = graph.create_buffer(this.params_config);
     this.cells = graph.create_buffer(this.cells_config);
+    if (this.ptgi) {
+      this.guide_config.force = this.cells_config.force;
+      this.guides = graph.create_buffer(this.guide_config);
+    }
     this.cells_config.force = false;
 
     // Reuse one bounded wavefront across all pixel batches and the cache slice.

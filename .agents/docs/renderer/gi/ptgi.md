@@ -25,19 +25,26 @@ path tracer and not a radiance-cascade mode. Set the console variable
    previous cache values for multibounce; compatible young cells can seed
    from the resolved visible estimate. No cascade buffers, probes, interval
    merge, or source-field visibility passes are allocated by PTGI.
-5. Reproject per-pixel history onto the actual receiving plane using motion,
-   normal, previous depth and position tests. Track luminance moments and cap
-   the running history at 16 samples. Four geometry/variance-weighted wavelet
-   passes (steps 1, 2, 4, 8) reconstruct the output; spatial filtering itself is
-   not fed back into per-pixel history. Separate bind-group keys are required
-   for each ping-pong history slot.
+5. Reconstruct fresh primary samples over a geometry-compatible 3×3
+   neighborhood before temporal accumulation. Reproject the finite history
+   using motion, geometric normals, previous depth and position tests.
+   Four RGBE two-frame blocks store chronological estimates and counts;
+   advance the blocks every two rendered frames, dropping the oldest block
+   entirely. The screen history never contains more than eight frames (seven
+   or eight when fully populated), and no filtered-history recursion occurs.
+   Five geometry/variance-weighted wavelet passes (steps 1, 2, 4, 8, 16)
+   reconstruct the output, with a conservative final pass. Separate
+   bind-group keys are required for each ping-pong history slot.
 6. Deferred lighting applies the visible material. SSR uses its existing
    ray-traced fallback, with the same world cache and visible diffuse result.
 
-The additional full-resolution reconstruction storage is seven RGBA16F
-textures (56 bytes per pixel); the cascade allocations and source field do
-not exist in this strategy. The shared surface cache keeps its original capacity
-and history. PTGI is software ray tracing and does not require hardware RT.
+The full-resolution reconstruction storage is seven RGBA16F textures
+and two RGBA32Uint block textures (88 bytes per pixel); the cascade
+allocations and source field do not exist in this strategy. The cache-guiding
+sidecar is four floats per existing cache cell (4 MiB). The shared surface
+cache keeps its original capacity and separate multibounce history: the
+eight-frame bound is on screen-space reconstruction, not recursive cache
+convergence. PTGI is software ray tracing and does not require hardware RT.
 
 ## Source map and validation
 
@@ -48,6 +55,7 @@ and history. PTGI is software ray tracing and does not require hardware RT.
 - `assets/engine/shaders/gi/surface_cache_prepare.wgsl`,
   `rtgi_emissive_prepare.wgsl`, `rtgi_shade.wgsl`: primary cosine path,
   complementary emitter densities, diffuse integration.
+- `assets/engine/shaders/gi/ptgi_guiding.wgsl`: sector sampling and PDF.
 - `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_atrous.wgsl`:
   receiver-validated temporal and spatial reconstruction.
 - `assets/engine/shaders/gi/surface_cache_seed.wgsl`: compatible new cache
@@ -56,7 +64,7 @@ and history. PTGI is software ray tracing and does not require hardware RT.
   with either strategy. RC probe visualizations and RTGI-specific statistics
   are not applicable to PTGI. For experimental isolation, the strategy's
   `set_accumulation("off")` exposes the raw sample and `"temporal"` isolates
-  the temporal stage; `"denoised"` (default) runs the full reconstruction.
+  fresh-sample reconstruction and finite temporal stage; `"denoised"` (default) also runs the wavelet passes.
 
 Validate comparison with identical camera/light clock/warm-up, matched
 world-space surface cohorts through long motion, reference path-tracer

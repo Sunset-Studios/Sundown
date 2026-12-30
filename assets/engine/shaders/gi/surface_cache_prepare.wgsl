@@ -13,6 +13,8 @@
 @group(1) @binding(7) var albedo_texture: texture_2d<f32>;
 #if PTGI_MODE
 @group(1) @binding(8) var<storage, read_write> tickets: array<atomic<u32>>;
+@group(1) @binding(9) var<storage, read> cache_guides: array<vec4<f32>>;
+#include "gi/ptgi_guiding.wgsl"
 #else
 @group(1) @binding(8) var<storage, read_write> ranges: SrcRayRanges;
 @group(1) @binding(9) var<storage, read_write> ray_indices: array<u32>;
@@ -42,6 +44,28 @@ fn src_ray_sequence(pixel_index: u32, pixel: vec2<i32>) -> vec3<u32> {
     return vec3<u32>(legacy,legacy,0u);
 }
 
+#endif
+
+#if PTGI_MODE
+// Reuse the exact same receiver cell, not a speculative remote cache hit.
+fn ptgi_receiver_guide(position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let packed_normal = surface_cache_pack_normal(normal);
+    let level = u32(surface_cache_receiver_lod(position, params.world_mode));
+    let width = surface_cache_width(params.cell_size, level);
+    let key = surface_cache_key(position, packed_normal, width, level);
+    let key_hash = surface_cache_hash(key);
+    for (var probe = 0u; probe < SURFACE_CACHE_PROBES; probe++) {
+        let index = surface_cache_probe(key_hash.hash_value, probe, params.cell_count);
+        let cell = cells[index];
+        if cell.checksum == 0u { break; }
+        if cell.checksum != key_hash.checksum || !surface_cache_is_live(cell.lease, params) || any(cell.key != key) { continue; }
+        let delta = cell.position - position;
+        if !surface_cache_matches(delta, packed_normal, cell.packed_normal, width) || surface_cache_blocked(delta, cell.blocker, width) { continue; }
+        if surface_cache_visit(cell.sample_state) < 8u { continue; }
+        return max(cache_guides[index], vec4<f32>(0.0));
+    }
+    return vec4<f32>(0.0);
+}
 #endif
 
 const INACTIVE_BIN = 64u;
@@ -128,7 +152,12 @@ fn prepare_ray(local_index: u32) -> u32 {
 #if PTGI_MODE
         emitter_sequence = hash(source_index) + params.frame;
         let sample_uv = min(src_r2(emitter_sequence), vec2<f32>(0.9999999));
-        direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
+        let packed_guide = pack4x8unorm(ptgi_guide_probabilities(ptgi_receiver_guide(position, normal)));
+        let probability = ptgi_guide_decode(packed_guide);
+        let proposal_normal = surface_cache_normal(surface_cache_pack_normal(normal));
+        direction = sample_cosine_hemisphere(ptgi_guide_sample(sample_uv.x, probability), sample_uv.y, proposal_normal);
+        ray_work[2u * batch.size + local_index].a.x = packed_guide;
+        ray_work[2u * batch.size + local_index].a.y = bitcast<u32>(ptgi_guide_ratio(proposal_normal, direction, probability));
         light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
 #else
         let packed_slot = ray_indices[source_index];
@@ -178,6 +207,9 @@ fn prepare_ray(local_index: u32) -> u32 {
         let sample_uv = vec2<f32>(uint_to_normalized_float(bits.x), uint_to_normalized_float(bits.y));
         light_sample = uint_to_normalized_float(surface_cache_light_bits(sequence_key, visit));
         direction = sample_cosine_hemisphere(sample_uv.x, sample_uv.y, normal);
+#if PTGI_MODE
+        ray_work[2u * batch.size + local_index].a.x = min(u32(sample_uv.x * 4.0), 3u);
+#endif
     }
     let origin = rtgi_origin(position, normal, correction) + normal * lod_error;
     let source = batch.size + local_index;
