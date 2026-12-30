@@ -48,7 +48,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     let normal = decode_octahedral(textureLoad(moments_texture, pixel, 0).zw);
     let center_luma = ptgi_log_luminance(center.rgb);
     let moments = textureLoad(moments_texture, pixel, 0).xy;
-    let variance = max(moments.y - moments.x * moments.x, 0.0);
+    let variance = max(moments.y, 0.0);
     let center_variance = variance / max(center.w, 1.0);
     let tolerance = max(0.008, length(position - view_buffer[view].view_position.xyz) * 0.0008);
     var colors: array<vec3<f32>, PTGI_FILTER_TAPS>;
@@ -56,12 +56,12 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     var lumas: array<f32, PTGI_FILTER_TAPS>;
     var variances: array<f32, PTGI_FILTER_TAPS>;
     colors[0] = center.rgb;
-    weights[0] = 1.0;
+    weights[0] = max(0.25, center.w / 8.0);
     lumas[0] = center_luma;
     variances[0] = center_variance;
     var count = 1u;
-    var pooled = vec3<f32>(center_luma, center_luma * center_luma, center_variance);
-    var mass = 1.0;
+    var pooled = vec3<f32>(center_luma, center_luma * center_luma, center_variance) * weights[0];
+    var mass = weights[0];
     let radius = PTGI_FILTER_RADIUS;
     for (var y = -radius; y <= radius; y++) {
         for (var x = -radius; x <= radius; x++) {
@@ -79,21 +79,21 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
             let delta = q - position;
             let plane_gap = max(abs(dot(delta, normal)), abs(dot(delta, geometric)));
             if plane_gap > tolerance + 0.05 * length(delta) { continue; }
-            let sample_variance = max(m.y - m.x * m.x, 0.0) / max(sample.w, 1.0);
+            let sample_variance = max(m.y, 0.0) / max(sample.w, 1.0);
             let luma = ptgi_log_luminance(sample.rgb);
             let plane_weight = exp(-plane_gap / max(tolerance, 1e-5));
             let kernel = exp(-f32(x * x + y * y) * select(0.4, 0.22, radius == 2));
-            let w = kernel * plane_weight * pow(max(agreement, 0.0), 24.0);
+            let w = kernel * plane_weight * pow(max(agreement, 0.0), 24.0) * max(0.25, sample.w / 8.0);
             colors[count] = sample.rgb;
             weights[count] = w;
             lumas[count] = luma;
             variances[count] = sample_variance;
             count++;
-            pooled   += vec3<f32>(luma, luma * luma, sample_variance) * w;
-            mass   += w;
+            pooled         += vec3<f32>(luma, luma * luma, sample_variance) * w;
+            mass         += w;
         }
     }
-    pooled   /= mass;
+    pooled         /= mass;
     // A single short-history pixel is a noisy guide. Borrow statistics only
     // from geometry-compatible samples, not their temporally filtered colors.
     let observed_variance = max(pooled.y - pooled.x * pooled.x, 0.0);
@@ -108,8 +108,8 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
         let width = sigma + select(1.5, 0.4, params.step_width >= 16u) * sqrt(variances[i]);
         let contrast = abs(lumas[i] - guide) / width;
         let w = weights[i] * exp(-contrast);
-        sum   += colors[i] * w;
-        total   += w;
+        sum         += colors[i] * w;
+        total         += w;
     }
     let filtered = sum / max(total, 1e-8);
     let response = select(1.0, clamp(0.25 + 0.75 * uncertain, 0.25, 1.0), params.step_width >= 16u);

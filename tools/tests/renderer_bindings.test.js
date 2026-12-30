@@ -1253,6 +1253,35 @@ test("RTGI balances emitter and hemisphere energy across projected solid angles"
   assert.ok(Math.abs(result[7] - 1 / 3) < 1e-6);
 });
 
+test("PTGI sparse broad emitters cover physically reachable centroids and dense scenes keep their bounded proposal", () => {
+  const common = readFileSync(new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url), "utf8");
+  const start = common.indexOf("const PTGI_BROAD_FULL_REACH_CAP");
+  const end = common.indexOf("// A cache proposal", start);
+  const shader = `
+    const RTGI_LARGE_EMITTER_CELL_SIZE = 32.0;
+    ${common.slice(start, end)}
+    @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+    @compute @workgroup_size(1) fn check() {
+      output[0] = u32(ptgi_broad_full_reach(0u));
+      output[1] = u32(ptgi_broad_full_reach(256u));
+      output[2] = u32(ptgi_broad_full_reach(257u));
+      output[3] = u32(ptgi_broad_reach_radius(128.0, 0.0));
+      output[4] = u32(ptgi_broad_reach_radius(128.0, 15.0));
+      output[5] = u32(ptgi_broad_reach_radius(128.0, 90.0));
+      output[6] = u32(ptgi_broad_reach_radius(256.0, 64.0));
+    }
+  `;
+  const output = new Uint32Array(7);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: output } });
+  assert.deepEqual(Array.from(output), [1, 1, 0, 4, 5, 7, 10]);
+  // A source centered beyond the old 96m cutoff can still contribute to a
+  // 128m trace; its new query includes the whole conservative bounding sphere.
+  for (const radius of [0, 1, 15, 90, 1000]) {
+    const cells = Math.max(1, Math.ceil((128 + radius) / 32));
+    assert.ok(cells * 32 >= 128 + radius);
+  }
+});
+
 test("RTGI primary emission uses the full candidate distribution even when another light wins", () => {
   const prepare = readFileSync(
     new URL("../../assets/engine/shaders/gi/rtgi_emissive_prepare.wgsl", import.meta.url),
@@ -1295,12 +1324,14 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
-      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")}
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")
       .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
@@ -1359,17 +1390,20 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
     .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
-    .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "");
+    .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "");
   const nativeSelector = prepare
     .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
     .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
     .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")
     .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)");
   const enabled = (wgsl) =>
     wgsl
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")
       .replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
   const sharedSource = source
     .replace(
@@ -1510,12 +1544,14 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
       .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
-      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")}
+      .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
       .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
       .replace(/#if PTGI_PRIMARY[\s\S]*?#endif/g, "")
+      .replace(/#if PTGI_LIGHT_TREE[\s\S]*?#endif/g, "")
       .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)")}
     @group(0) @binding(0) var<storage, read> ray_work: array<RTGIRayWork>;
     @group(0) @binding(1) var<storage, read_write> result: array<f32>;
@@ -3668,11 +3704,14 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
     set_size() {}
     add_passes() {}
   }
+  let spatial_enabled = true;
   const PTGI = runInNewContext(
     source.slice(source.indexOf("const ptgi_filter_shader")).replace("export class", "class") + "\nPTGI;",
     {
       SurfaceRadianceCache: Cache,
       PTGITraceBatch: Batch,
+      CVarSystem: { get: () => spatial_enabled },
+      EngineCVars: { Renderer: { PTGISpatialReuse: "renderer.gi.ptgi.spatial_reuse" } },
       RTGI_PIXEL_BATCH_SIZE: 128,
       GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2, COPY_SRC: 4 },
       GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 },
@@ -3733,15 +3772,24 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(first.inputs[11], second.outputs[2]);
   assert.equal(first.outputs[2], second.inputs[11]);
   assert.equal(strategy.history_params[1], 8);
-  assert.equal(strategy.history_params[2], 1);
+  const reconnect = passes.find((pass) => pass.name === "ptgi_spatial_reuse");
+  assert.equal(reconnect.outputs[0], second.inputs[1]);
+  assert.equal(reconnect.inputs[12], "ptgi_raw");
+  assert.equal(first.inputs[13], second.outputs[3]);
+  assert.equal(first.outputs[3], second.inputs[13]);
+  assert.equal(strategy.history_params[2], 0);
   assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 5);
   assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_filter_0");
   assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], "ptgi_filter_0");
   assert.ok(resources.every((name) => name.startsWith("ptgi_")));
   strategy.set_accumulation("off");
   assert.equal(add(), undefined);
-  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_raw");
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_reused");
   assert.equal(strategy.history_valid, false);
+  spatial_enabled = false;
+  assert.equal(add(), undefined);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_raw");
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_spatial_reuse"));
 });
 
 test("PTGI is the default GI strategy and RTGI remains selectable", () => {
@@ -3790,4 +3838,177 @@ test("PTGI learned cosine sectors preserve support and integrate constant radian
     assert.ok(Math.abs(result[2 + i]) < 1 / 4096);
     assert.ok(result[6 + i] >= 0.12);
   }
+});
+
+test("PTGI history packs each frame independently and keeps a valid black sample distinct from missing history", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_temporal.wgsl", import.meta.url),
+    "utf8"
+  );
+  const functions = source.slice(
+    source.indexOf("fn ptgi_pack_sample"),
+    source.indexOf("fn ptgi_log_luminance")
+  );
+  const shader =
+    functions +
+    `
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      result[0] = ptgi_unpack_sample(ptgi_pack_sample(vec4<f32>(0.0, 0.0, 0.0, 0.0)));
+      result[1] = ptgi_unpack_sample(ptgi_pack_sample(vec4<f32>(0.0, 0.0, 0.0, 1.0)));
+      result[2] = ptgi_unpack_sample(ptgi_pack_sample(vec4<f32>(0.25, 1.0, 4.0, 1.0)));
+      result[3] = ptgi_unpack_sample(ptgi_pack_sample(vec4<f32>(0.025, 0.1, 0.4, 1.0)));
+    }
+  `;
+  const result = new Float32Array(16);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual(Array.from(result.slice(0, 8)), [0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.equal(result[11], 1);
+  assert.equal(result[15], 1);
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(result[8 + i] - [0.25, 1, 4][i]) < 8 / 255);
+    assert.ok(Math.abs(result[12 + i] - [0.025, 0.1, 0.4][i]) < 0.5 / 255);
+  }
+});
+
+test("PTGI stores small luminance variances without half-float cancellation", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_temporal.wgsl", import.meta.url),
+    "utf8"
+  );
+  const update = source.slice(source.indexOf("        let delta = sample_luma - mean_luma;"), source.indexOf("        if j < 3u"));
+  const shader = `
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let values = array<f32, 8>(1.99, 2.01, 1.99, 2.01, 1.99, 2.01, 1.99, 2.01);
+      var mean_luma = values[0];
+      var deviation = 0.0;
+      var sum = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+      var second = values[0] * values[0];
+      for (var j = 1u; j < 8u; j++) {
+        let sample_luma = values[j];
+        let sample = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        sum.w += sample.w;
+        second += sample_luma * sample_luma;
+        ${update}
+      }
+      let legacy = unpack2x16float(pack2x16float(vec2<f32>(mean_luma, second / sum.w)));
+      result[0] = mean_luma;
+      result[1] = max(legacy.y - legacy.x * legacy.x, 0.0);
+      result[2] = unpack2x16float(pack2x16float(vec2<f32>(deviation / sum.w, 0.0))).x;
+    }
+  `;
+  const result = new Float32Array(3);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.ok(Math.abs(result[0] - 2) < 1e-5);
+  assert.equal(result[1], 0);
+  assert.ok(Math.abs(result[2] - 0.0001) < 1e-6);
+});
+
+test("PTGI spatial pairs are reciprocal and balance weights partition the sampled integral", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_spatial_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const partner = source.slice(source.indexOf("fn ptgi_spatial_dispatch_pixel"), source.indexOf("fn ptgi_spatial_pair_valid"));
+  const balance = source.slice(source.indexOf("fn ptgi_spatial_balance_weight"));
+  const fused_source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_spatial_fused.wgsl", import.meta.url),
+    "utf8"
+  );
+  const group_lane = fused_source.slice(fused_source.indexOf("fn group_lane"), fused_source.indexOf("fn group_count"));
+  const shader = partner + balance + group_lane + `
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      var failures = 0u;
+      for (var f = 0u; f < 24u; f++) {
+        for (var y = 0u; y < 8u; y++) {
+          for (var x = 0u; x < 8u; x++) {
+            let p = vec2<i32>(i32(x), i32(y));
+            let mapped = ptgi_spatial_dispatch_pixel(vec2<u32>(p), f);
+            let shift = 2u + ((f >> 1u) & 1u);
+            for (var j = 1u; j < 4u; j++) {
+              let physical_partner = vec2<u32>(u32(p.x) ^ ((j & 1u) * 4u), u32(p.y) ^ ((j >> 1u) * 4u));
+              let mapped_partner = ptgi_spatial_dispatch_pixel(physical_partner, f);
+              let expected = mapped ^ vec2<u32>((j & 1u) << shift, (j >> 1u) << shift);
+              if any(mapped_partner != expected) { failures++; }
+            }
+            if any(ptgi_spatial_dispatch_pixel(mapped, f) != vec2<u32>(p)) { failures++; }
+          }
+        }
+      }
+      for (var lane = 0u; lane < 64u; lane++) {
+        for (var j = 0u; j < 4u; j++) {
+          for (var k = 0u; k < 4u; k++) {
+            let source = group_lane(lane, j, 4u, false);
+            let receiver = group_lane(lane, k, 4u, false);
+            if group_lane(receiver, j ^ k, 4u, false) != source { failures++; }
+          }
+        }
+      }
+      result[0] = vec4<f32>(f32(failures), ptgi_spatial_balance_weight(3.0, 7.0) + ptgi_spatial_balance_weight(7.0, 3.0), ptgi_spatial_balance_weight(1.0, 0.0), ptgi_spatial_balance_weight(1.0, 1.0));
+      // Discrete proposal domains: target f = [2,3,5], with the second
+      // proposal unable to sample endpoint zero. Sum both MIS expectations.
+      let q0 = vec3<f32>(0.5, 0.3, 0.2);
+      let q1 = vec3<f32>(0.0, 0.2, 0.8);
+      let f = vec3<f32>(2.0, 3.0, 5.0);
+      let own = dot(q0, f / (q0 + q1));
+      let other = dot(q1, f / (q0 + q1));
+      result[1] = vec4<f32>(own + other, own, other, 0.0);
+    }
+  `;
+  const result = new Float32Array(8);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.equal(result[0], 0);
+  assert.ok(Math.abs(result[1] - 1) < 1e-6);
+  assert.equal(result[2], 1);
+  assert.equal(result[3], 0.5);
+  assert.ok(Math.abs(result[4] - 10) < 1e-5);
+});
+
+test("PTGI light hierarchy preserves Morton coverage, source flux and positive support", () => {
+  const shader = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_light_tree_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const sample = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_light_tree_sample.wgsl", import.meta.url),
+    "utf8"
+  );
+  const source = `
+    fn rtgi_far_pair_base(records: u32) -> u32 { return records - 100u; }
+    fn safe_normalize(v: vec3<f32>) -> vec3<f32> { return v / max(length(v), 1e-12); }
+    struct TreeParams { max_ray_length: f32 };
+    var<private> params: TreeParams;
+    ${shader}
+    ${sample.slice(sample.indexOf("fn ptgi_tree_reachable"), sample.indexOf("fn ptgi_tree_leaf_weight"))}
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      params.max_ray_length=128.0;
+      let a = PtgiLightNode(vec4<f32>(0.0,0.0,0.0,3.0),vec4<f32>(0.0,0.0,0.0,1.0),vec4<f32>(0.0,3.0,0.0,64.0),vec4<f32>(0.0,0.0,0.0,3.0));
+      let b = PtgiLightNode(vec4<f32>(4.0,0.0,0.0,7.0),vec4<f32>(4.0,0.0,0.0,2.0),vec4<f32>(0.0,7.0,0.0,64.0),vec4<f32>(28.0,0.0,0.0,28.0));
+      let merged = ptgi_tree_merge(a,b);
+      let n = vec3<f32>(0.0,-1.0,0.0);
+      result[0] = merged.lo_power.w;
+      result[1] = merged.hi_radius.x;
+      result[2] = merged.hi_radius.w;
+      result[3] = merged.center_sum.x;
+      result[4] = ptgi_tree_importance(merged,vec3<f32>(2.0,3.0,0.0),n);
+      result[5] = ptgi_tree_importance(merged,vec3<f32>(2.0,-3.0,0.0),n);
+      result[6] = ptgi_tree_importance(ptgi_tree_empty_node(),vec3<f32>(0.0),n);
+      for (var z=0u; z<16u; z++) {
+        for (var y=0u; y<16u; y++) {
+          for (var x=0u; x<16u; x++) {
+            let index = ptgi_tree_morton(vec3<u32>(x,y,z));
+            result[7u+index] += 1.0;
+          }
+        }
+      }
+    }`;
+  const result = new Float32Array(4103);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual(Array.from(result.slice(0, 4)), [10, 4, 2, 28]);
+  assert.ok(result[4] > result[5] && result[5] === 0);
+  assert.equal(result[6], 0);
+  assert.ok(result.slice(7).every((count) => count === 1));
 });

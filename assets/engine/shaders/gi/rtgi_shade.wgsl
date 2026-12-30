@@ -27,7 +27,12 @@ const WORLD_PACKET = false;
 @group(1) @binding(14) var ray_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(15) var texture_pool_roughness: texture_2d_array<f32>;
 #if PTGI_MODE
+#include "gi/rtgi_emissive_common.wgsl"
 @group(1) @binding(16) var<storage, read> update_queue: array<u32>;
+#if PTGI_SPATIAL_PRIMARY
+@group(1) @binding(17) var reuse_endpoints: texture_storage_2d<rgba32uint, write>;
+@group(1) @binding(18) var reuse_secondary: texture_storage_2d<rgba16float, write>;
+#endif
 #else
 @group(1) @binding(16) var guided_output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(17) var<storage, read> update_queue: array<u32>;
@@ -45,7 +50,7 @@ fn rtgi_sky_radiance(direction: vec3<f32>) -> vec3<f32> {
     return evaluate_sky(direction, sun, scene_lighting_data, false);
 }
 
-fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, light_weight: f32) -> RTGIRayWork {
+fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, light_weight: f32, reflected: ptr<function, vec3<f32>>) -> RTGIRayWork {
     let entity = work.a.x;
     let transform = compact_transforms[entity];
     let v0 = decode_vertex(vertex_buffer[work.a.y]);
@@ -105,6 +110,7 @@ fn rtgi_shade_hit(work: RTGIRayWork, emission_weight: f32, emission_only: bool, 
         incident = incident + light.color.rgb * light_scale;
     }
     let reflectance = clamp(albedo, vec3<f32>(0.0), vec3<f32>(0.98)) * weight;
+    *reflected = safe_clamp_vec3(reflectance * incident);
     let radiance = safe_clamp_vec3(emitted + reflectance * incident);
     let feedback = select(RTGI_HIT_FLAG, 0u, batch.cache_mode == 0u && cached.w > 0.0);
     return RTGIRayWork(
@@ -128,6 +134,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         ray_work[local_index] = RTGIRayWork(vec4<u32>(0u),vec4<u32>(0u,0u,0u,params.frame));
         return;
     }
+#if PTGI_MODE
+    let has_emitters = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x != 0u;
+#else
+    let has_emitters = true;
+#endif
     var hit_distance = -1.0;
     var primary_weight = 1.0;
     var light_weight = 0.0;
@@ -137,18 +148,19 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     var local_proxy = vec3<f32>(0.0);
     if traced.a.x != RTGI_INACTIVE {
         let guide = ray_work[batch.size + local_index];
-        let has_local = batch.cache_mode != 1u && ((guide.b.z & 0x80000000u) != 0u);
+        let has_local = has_emitters && batch.cache_mode != 1u && ((guide.b.z & 0x80000000u) != 0u);
         if has_local {
             let cv = ray_work[2u * batch.size + local_index];
             local_guide = bitcast<vec3<f32>>(cv.a.xyz);
             local_proxy = bitcast<vec3<f32>>(cv.b.xyz);
             guided_local_ratio = bitcast<f32>(cv.b.w);
         }
-        primary_weight = bitcast<f32>(guide.b.w);
+        primary_weight = select(1.0, bitcast<f32>(guide.b.w), has_emitters);
         light_weight = bitcast<f32>(guide.b.y);
-        if guide.a.x != INVALID_IDX {
+        if has_emitters && guide.a.x != INVALID_IDX {
             let weight = bitcast<f32>(guide.b.z & 0x7fffffffu);
-            let sample = rtgi_shade_hit(guide, weight, true, 0.0);
+            var unused_reflected = vec3<f32>(0.0);
+            let sample = rtgi_shade_hit(guide, weight, true, 0.0, &unused_reflected);
             guided = bitcast<vec3<f32>>(sample.b.xyz);
             local_guide = local_guide + rtgi_local_visible_residual(guided, local_proxy, weight, guided_local_ratio);
             guided = guided * (1.0 - guided_local_ratio);
@@ -169,6 +181,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             local_guide = vec3<f32>(0.0);
         }
     }
+    var reflected = vec3<f32>(0.0);
     var shaded = RTGIRayWork(vec4<u32>(0u), vec4<u32>(0u));
     if traced.a.x == INVALID_IDX {
         let direction = bitcast<vec3<f32>>(traced.b.xyz);
@@ -177,7 +190,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if traced.a.x == RTGI_BACKFACE {
         shaded.a = vec4<u32>(traced.b.x, traced.a.yzw);
     } else if traced.a.x != RTGI_INACTIVE && traced.a.x != RTGI_WORLD_DEFERRED && traced.a.x != RTGI_WORLD_INTERVAL_SKIP {
-        shaded = rtgi_shade_hit(traced, primary_weight, false, light_weight);
+        shaded = rtgi_shade_hit(traced, primary_weight, false, light_weight, &reflected);
     }
 
     if traced.a.x != RTGI_INACTIVE {
@@ -202,9 +215,31 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
 #if PTGI_MODE
             let valid = traced.a.x != RTGI_INACTIVE;
-            let compensation = bitcast<f32>(ray_work[2u * batch.size + local_index].a.w);
+            let proposal = ray_work[2u * batch.size + local_index].a;
+            let compensation = select(1.0, select(1.0 / max(bitcast<f32>(proposal.y), 1e-5), bitcast<f32>(proposal.w), has_emitters), valid);
+#if PTGI_SPATIAL_PRIMARY
+            let sky = traced.a.x == INVALID_IDX;
+            let surface_hit = traced.a.x < RTGI_WORLD_INTERVAL_SKIP;
+            var reusable = vec3<f32>(0.0);
+            var endpoint = vec4<u32>(0u);
+            var signed_compensation = 0.0;
+            if sky {
+                reusable = radiance;
+                endpoint = vec4<u32>(traced.b.xyz, 0u);
+                signed_compensation = -compensation;
+            } else if surface_hit {
+                reusable = min(reflected, radiance);
+                endpoint = vec4<u32>(shaded.a.yzw, shaded.a.x);
+                signed_compensation = compensation;
+            }
+            textureStore(reuse_endpoints, pixel, endpoint);
+            textureStore(reuse_secondary, pixel, vec4<f32>(reusable, signed_compensation));
+            let base = clamp((radiance - reusable) * compensation + guided + local_guide, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+            textureStore(ray_output, pixel, vec4<f32>(select(vec3<f32>(0.0), base, valid), f32(valid)));
+#else
             let irradiance = safe_clamp_vec3_max(radiance * compensation + guided + local_guide, 65504.0);
             textureStore(ray_output, pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), f32(valid)));
+#endif
 #else
             textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x == RTGI_WORLD_DEFERRED)));
             textureStore(guided_output, pixel, vec4<f32>(min(guided, vec3<f32>(65504.0)), 0.0));

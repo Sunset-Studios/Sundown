@@ -16,6 +16,7 @@ export const EngineCVars = Object.freeze({
     SceneVoxelizerEnabled: "renderer.scene_voxelizer.enabled",
     GIEnabled: "renderer.gi.enabled",
     GIStrategy: "renderer.gi.strategy",
+    PTGISpatialReuse: "renderer.gi.ptgi.spatial_reuse",
     SSSEnabled: "renderer.sss.enabled",
     AOEnabled: "renderer.ao.enabled",
     AOStrategy: "renderer.ao.strategy",
@@ -85,6 +86,13 @@ export const engine_cvar_config = Object.freeze({
         svlm: GIStrategyType.SVLM,
       },
       description: "Selects the global illumination strategy.",
+    },
+    {
+      name: EngineCVars.Renderer.PTGISpatialReuse,
+      type: CVarType.Boolean,
+      default_value: false,
+      description:
+        "Experimental current-frame PTGI path reuse with adaptive two/four-proposal MIS.",
     },
     {
       name: EngineCVars.Renderer.SSSEnabled,
