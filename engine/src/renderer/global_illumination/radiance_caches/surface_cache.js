@@ -24,7 +24,7 @@ const EMITTER_HEAD_RECORDS = 2048;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
 const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096 + 17 + 256 + 128;
 // Two RTGIRayWork records per light-tree node and bounded compact-list links.
-const PTGI_TREE_RECORDS = 2 * 4681 + (4096 + 16384 + 2 * 65536) / 8;
+const PTGI_TREE_RECORDS = 2 * 4681 + (4096 + 16384 + 2 * 65536 + 2 * 4096 + 8 + 3 * 65536) / 8;
 
 const emitter_bin_finalize_shader = {
   pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin_finalize.wgsl" } },
@@ -44,34 +44,27 @@ const ptgi_spatial_prepare_shader = {
 };
 const ptgi_emissive_shader = {
   pipeline_shaders: {
-    compute: { path: "gi/rtgi_emissive_prepare.wgsl", defines: { PTGI_PRIMARY: true } },
-  },
-};
-const ptgi_clustered_emissive_shader = {
-  pipeline_shaders: {
     compute: {
       path: "gi/rtgi_emissive_prepare.wgsl",
-      defines: { PTGI_PRIMARY: true, PTGI_PRIMARY_SHARED: true },
+      defines: { PTGI_PRIMARY: true, PTGI_PRIMARY_SHARED: true, PTGI_LIGHT_TREE: true },
     },
   },
-};
-const ptgi_proposal_request_shader = {
-  pipeline_shaders: { compute: { path: "gi/ptgi_primary_proposal_request.wgsl" } },
 };
 const ptgi_proposal_build_shader = {
   pipeline_shaders: {
     compute: {
       path: "gi/rtgi_emissive_prepare.wgsl",
-      defines: { PTGI_PRIMARY: true, PTGI_PRIMARY_SHARED: true, PTGI_PROPOSAL_BUILD: true },
+      defines: {
+        PTGI_PRIMARY: true,
+        PTGI_PRIMARY_SHARED: true,
+        PTGI_LIGHT_TREE: true,
+        PTGI_PROPOSAL_BUILD: true,
+      },
     },
   },
 };
-const PTGI_PROPOSAL_SLOTS = 8192;
-const PTGI_PROPOSAL_CAP = 192;
-const PTGI_PROPOSAL_HEADER_WORDS = 32;
-const PTGI_PROPOSAL_TABLE_WORDS =
-  PTGI_PROPOSAL_SLOTS * (2 + PTGI_PROPOSAL_HEADER_WORDS + 2 * PTGI_PROPOSAL_CAP);
-const PTGI_PROPOSAL_RECORDS = PTGI_PROPOSAL_TABLE_WORDS / RAY_WORDS;
+const PTGI_PROPOSAL_CAP = 48;
+const PTGI_PROPOSAL_PACKET_WORDS = 8 + 2 * PTGI_PROPOSAL_CAP;
 const ptgi_cache_emissive_shader = {
   pipeline_shaders: {
     compute: {
@@ -611,40 +604,19 @@ export class PTGITraceBatch extends RayTraceBatch {
       outputs: Array(1),
     };
     if (!cache_mode) {
-      this.proposal_request = {
-        shader_setup: ptgi_proposal_request_shader,
-        inputs: Array(4),
-        outputs: Array(1),
-      };
       this.proposal_build = {
         shader_setup: ptgi_proposal_build_shader,
         inputs: Array(15),
         outputs: Array(1),
       };
-      this.clustered_emissive = {
-        shader_setup: ptgi_clustered_emissive_shader,
-        inputs: Array(15),
-        outputs: Array(1),
-      };
-      this.proposal_clear = (g, f, encoder) => {
-        const buffer = g.get_physical_buffer(this.proposals).buffer;
-        const offset =
-          buffer.size -
-          (EMITTER_RECORDS + PTGI_TREE_RECORDS + PTGI_PROPOSAL_RECORDS) * RAY_WORDS * 4;
-        encoder.clearBuffer(buffer, offset, PTGI_PROPOSAL_SLOTS * 8);
-      };
-      this.execute_clustered_emissive = (g, f) =>
-        g
-          .get_physical_pass(f.current_pass)
-          .dispatch_indirect(g.get_physical_buffer(this.emissive_dispatch), 12);
       this.proposal_build_execute = (g, f) =>
         g
           .get_physical_pass(f.current_pass)
-          .dispatch_indirect(g.get_physical_buffer(this.emissive_dispatch), 24);
+          .dispatch_indirect(g.get_physical_buffer(this.emissive_dispatch), 12);
     }
     this.emissive_dispatch_config = {
       name: `${name}_emissive_dispatch`,
-      size: cache_mode ? 3 : 9,
+      size: cache_mode ? 3 : 6,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     };
     this.execute_emissive = (g, f) =>
@@ -702,24 +674,6 @@ export class PTGITraceBatch extends RayTraceBatch {
     emissive[12] = frame.prev_normal;
     emissive[13] = frame.history;
     if (!this.data[2]) {
-      this.proposals = cache.ray_work;
-      graph.add_pass(
-        `${this.emissive_name}_proposal_clear`,
-        RenderPassFlags.GraphLocal,
-        { outputs: [this.proposals] },
-        this.proposal_clear
-      );
-      const request = this.proposal_request;
-      request.inputs[0] = cache.params;
-      request.inputs[1] = this.uniform;
-      request.inputs[2] = request.outputs[0] = cache.ray_work;
-      request.inputs[3] = this.emissive_dispatch;
-      graph.add_pass(
-        `${this.emissive_name}_proposal_request`,
-        RenderPassFlags.Compute,
-        request,
-        this.execute_clustered_emissive
-      );
       const build = this.proposal_build;
       build.bind_group_cache_key = `${this.emissive.bind_group_cache_key}_proposal_build`;
       for (let i = 0; i < 14; i++) build.inputs[i] = emissive[i];
@@ -730,17 +684,6 @@ export class PTGITraceBatch extends RayTraceBatch {
         RenderPassFlags.Compute,
         build,
         this.proposal_build_execute
-      );
-      const clustered = this.clustered_emissive;
-      clustered.bind_group_cache_key = `${this.emissive.bind_group_cache_key}_clustered`;
-      for (let i = 0; i < 14; i++) clustered.inputs[i] = emissive[i];
-      clustered.inputs[14] = this.emissive_dispatch;
-      clustered.outputs[0] = cache.ray_work;
-      graph.add_pass(
-        `${this.emissive_name}_clustered`,
-        RenderPassFlags.Compute,
-        clustered,
-        this.execute_clustered_emissive
       );
     }
     emissive[14] = this.emissive_dispatch;
@@ -901,11 +844,14 @@ export class SurfaceRadianceCache {
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
     const ray_capacity = Math.max(2 * this.update_batch.data[1], 3 * RTGI_PIXEL_BATCH_SIZE);
     // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
+    const proposal_records = this.ptgi
+      ? Math.ceil(width / 4) *
+        (Math.ceil(Math.min(height, Math.ceil(RTGI_PIXEL_BATCH_SIZE / width) + 1) / 4) + 1) *
+        (PTGI_PROPOSAL_PACKET_WORDS / RAY_WORDS)
+      : 0;
     const work_size =
       Math.max(
-        ray_capacity +
-          EMITTER_RECORDS +
-          (this.ptgi ? PTGI_TREE_RECORDS + PTGI_PROPOSAL_RECORDS : 0),
+        ray_capacity + EMITTER_RECORDS + (this.ptgi ? PTGI_TREE_RECORDS + proposal_records : 0),
         Math.ceil(pixel_count / RAY_WORDS)
       ) * RAY_WORDS;
     this.work_config.force = work_size > this.work_config.size;

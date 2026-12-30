@@ -4,7 +4,8 @@ const PTGI_TREE_LEAVES = 4096u;
 const PTGI_TREE_NODES = 4681u;
 const PTGI_TREE_HASH = 16384u;
 const PTGI_TREE_CAP = 65536u;
-const PTGI_TREE_RECORDS = 2u * PTGI_TREE_NODES + (PTGI_TREE_LEAVES + PTGI_TREE_HASH + 2u * PTGI_TREE_CAP) / 8u;
+const PTGI_TREE_LEAF_SAMPLING_WORDS = 2u * PTGI_TREE_LEAVES + 8u + 3u * PTGI_TREE_CAP;
+const PTGI_TREE_RECORDS = 2u * PTGI_TREE_NODES + (PTGI_TREE_LEAVES + PTGI_TREE_HASH + 2u * PTGI_TREE_CAP + PTGI_TREE_LEAF_SAMPLING_WORDS) / 8u;
 
 struct PtgiLightNode {
     lo_power: vec4<f32>,
@@ -19,6 +20,18 @@ fn ptgi_tree_base(records: u32) -> u32 {
 
 fn ptgi_tree_link_base(records: u32) -> u32 {
     return (ptgi_tree_base(records) + 2u * PTGI_TREE_NODES) * 8u;
+}
+
+// Each occupied source cell owns a contiguous power CDF and every source
+// has a reverse index, so even a dense leaf has logarithmic sample cost.
+fn ptgi_tree_leaf_meta_base(records: u32) -> u32 {
+    return ptgi_tree_link_base(records) + PTGI_TREE_LEAVES + PTGI_TREE_HASH + 2u * PTGI_TREE_CAP;
+}
+fn ptgi_tree_leaf_cdf_base(records: u32) -> u32 {
+    return ptgi_tree_leaf_meta_base(records) + 2u * PTGI_TREE_LEAVES + 8u;
+}
+fn ptgi_tree_leaf_offset_base(records: u32) -> u32 {
+    return ptgi_tree_leaf_cdf_base(records) + 2u * PTGI_TREE_CAP;
 }
 
 fn ptgi_tree_level_base(level: u32) -> u32 {

@@ -166,10 +166,6 @@ export class PTGI {
     }
     this.width = width;
     this.height = height;
-    this.radiance_cache.params_data[10] = CVarSystem.get(
-      EngineCVars.Renderer.PTGIClusteredEmissives,
-      1
-    );
     const use_spatial = CVarSystem.get(EngineCVars.Renderer.PTGISpatialReuse, false);
     if (this.spatial_reuse !== use_spatial) {
       this.spatial_reuse = use_spatial;
