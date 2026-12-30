@@ -14,9 +14,43 @@ import { spawn_mesh_entity, delete_entity } from "../../engine/src/core/ecs/enti
 import { Renderer } from "../../engine/src/renderer/renderer.js";
 import { TextureChannel } from "../../engine/src/renderer/renderer_types.js";
 
+import { UIContext } from "../../engine/src/ui/2d/immediate.js";
+
+const light_emission = 100;
+
+function hit_distance({ position, scale, sphere }, origin, direction) {
+  if (sphere) {
+    const x = origin[0] - position[0];
+    const y = origin[1] - position[1];
+    const z = origin[2] - position[2];
+    const projection = -(x * direction[0] + y * direction[1] + z * direction[2]);
+    const discriminant = projection ** 2 + scale[0] ** 2 - x * x - y * y - z * z;
+    if (discriminant < 0) return Infinity;
+    const radius = Math.sqrt(discriminant);
+    return projection + radius < 0 ? Infinity : Math.max(0, projection - radius);
+  }
+
+  let near = 0;
+  let far = Infinity;
+  for (let axis = 0; axis < 3; axis++) {
+    const offset = position[axis] - origin[axis];
+    if (!direction[axis]) {
+      if (Math.abs(offset) > scale[axis]) return Infinity;
+      continue;
+    }
+    const a = (offset - scale[axis]) / direction[axis];
+    const b = (offset + scale[axis]) / direction[axis];
+    near = Math.max(near, Math.min(a, b));
+    far = Math.min(far, Math.max(a, b));
+    if (near > far) return Infinity;
+  }
+  return near;
+}
+
 export class GITestScene extends Scene {
   name = "GITestScene";
   entities = [];
+  pick_shapes = [];
 
   init(parent_context) {
     super.init(parent_context);
@@ -163,20 +197,32 @@ export class GITestScene extends Scene {
       albedo: [1, 0.5, 0, 1],
     });
 
-    // White emissive material for ceiling lights
-    const emissive_white_material = StandardMaterial.create("testgym_emissive_white_material");
-    const emissive_white_material_id = emissive_white_material.material_id;
-    emissive_white_material.set_albedo([0.9, 0.9, 0.5, 1]);
-    emissive_white_material.set_emission(100.0);
-    emissive_white_material.set_metallic(0.01);
-    emissive_white_material.set_roughness(0.9);
+    const lights = new Map();
+    const create_light_material = (name) => {
+      const material = StandardMaterial.create(`testgym_emissive_white_${name}`);
+      material.set_albedo([0.9, 0.9, 0.5, 1]);
+      material.set_emission(light_emission);
+      material.set_metallic(0.01);
+      material.set_roughness(0.9);
+      lights.set(material.material_id, { material, enabled: true });
+      return material.material_id;
+    };
 
     // meshes
     const cube_mesh = Mesh.cube();
     const sphere_mesh = Mesh.sphere();
+    const spawn_shape = (position, rotation, scale, mesh, material_id) => {
+      this.pick_shapes.push({
+        position,
+        scale,
+        sphere: mesh === sphere_mesh,
+        light: lights.get(material_id),
+      });
+      return spawn_mesh_entity(position, rotation, scale, mesh, material_id);
+    };
 
     // Create large metallic floor plane
-    const floor_plane = spawn_mesh_entity(
+    const floor_plane = spawn_shape(
       [0, -5, 0],
       [0, 0, 0, 1],
       [200, 1, 200],
@@ -188,7 +234,7 @@ export class GITestScene extends Scene {
     // Cornell-box walls (tight box)
     {
       // floor top at y=0
-      const floor = spawn_mesh_entity(
+      const floor = spawn_shape(
         [0, scene_y_offset - wall_thickness, 0],
         [0, 0, 0, 1],
         [room_size, wall_thickness, room_size],
@@ -198,7 +244,7 @@ export class GITestScene extends Scene {
       this.entities.push(floor);
 
       // ceiling bottom at y=room_size
-      const ceiling = spawn_mesh_entity(
+      const ceiling = spawn_shape(
         [0, scene_y_offset + room_size * 2.0 + wall_thickness, 0.0],
         [0, 0, 0, 1],
         [room_size, wall_thickness, room_size],
@@ -208,17 +254,17 @@ export class GITestScene extends Scene {
       this.entities.push(ceiling);
 
       // White emissive rectangle on ceiling (light)
-      const emissive_light = spawn_mesh_entity(
+      const emissive_light = spawn_shape(
         [0, scene_y_offset + room_size * 2.0 - 0.1, 0.0],
         [0, 0, 0, 1],
         [0.5, 0.1, 0.5],
         cube_mesh,
-        emissive_white_material_id
+        create_light_material("center")
       );
       this.entities.push(emissive_light);
 
       // back wall inner surface at z=-room_size/2
-      const back_wall = spawn_mesh_entity(
+      const back_wall = spawn_shape(
         [0, scene_y_offset + room_size, -room_size - wall_thickness],
         [0, 0, 0, 1],
         [room_size, room_size, wall_thickness],
@@ -228,7 +274,7 @@ export class GITestScene extends Scene {
       this.entities.push(back_wall);
 
       // left wall inner surface at x=-room_size/2
-      const left_wall = spawn_mesh_entity(
+      const left_wall = spawn_shape(
         [-room_size - wall_thickness, scene_y_offset + room_size, 0],
         [0, 0, 0, 1],
         [wall_thickness, room_size, room_size],
@@ -238,7 +284,7 @@ export class GITestScene extends Scene {
       this.entities.push(left_wall);
 
       // right wall inner surface at x=+room_size/2
-      const right_wall = spawn_mesh_entity(
+      const right_wall = spawn_shape(
         [room_size + wall_thickness, scene_y_offset + room_size, 0],
         [0, 0, 0, 1],
         [wall_thickness, room_size, room_size],
@@ -269,13 +315,7 @@ export class GITestScene extends Scene {
         },
       ];
       for (const item of building_data) {
-        const b = spawn_mesh_entity(
-          item.position,
-          [0, 0, 0, 1],
-          item.scale,
-          item.mesh,
-          item.material_id
-        );
+        const b = spawn_shape(item.position, [0, 0, 0, 1], item.scale, item.mesh, item.material_id);
         this.entities.push(b);
       }
     }
@@ -302,7 +342,7 @@ export class GITestScene extends Scene {
       right_wall_material_second.set_metallic(0.9);
 
       // spawn elements for second box
-      const floor_second = spawn_mesh_entity(
+      const floor_second = spawn_shape(
         [offset_x, scene_y_offset - wall_thickness, 0],
         [0, 0, 0, 1],
         [room_size, wall_thickness, room_size],
@@ -311,7 +351,7 @@ export class GITestScene extends Scene {
       );
       this.entities.push(floor_second);
 
-      const ceiling_second = spawn_mesh_entity(
+      const ceiling_second = spawn_shape(
         [offset_x, scene_y_offset + room_size * 2.0 + wall_thickness, 0],
         [0, 0, 0, 1],
         [room_size, wall_thickness, room_size],
@@ -321,16 +361,16 @@ export class GITestScene extends Scene {
       this.entities.push(ceiling_second);
 
       // White emissive rectangle on ceiling (light)
-      const emissive_light_second = spawn_mesh_entity(
+      const emissive_light_second = spawn_shape(
         [offset_x, scene_y_offset + room_size * 2.0 - 0.1, 0.0],
         [0, 0, 0, 1],
         [0.5, 0.1, 0.5],
         cube_mesh,
-        emissive_white_material_id
+        create_light_material("left")
       );
       this.entities.push(emissive_light_second);
 
-      const back_wall_second = spawn_mesh_entity(
+      const back_wall_second = spawn_shape(
         [offset_x, scene_y_offset + room_size, -room_size - wall_thickness],
         [0, 0, 0, 1],
         [room_size, room_size, wall_thickness],
@@ -339,7 +379,7 @@ export class GITestScene extends Scene {
       );
       this.entities.push(back_wall_second);
 
-      const left_wall_second = spawn_mesh_entity(
+      const left_wall_second = spawn_shape(
         [offset_x - (room_size + wall_thickness), scene_y_offset + room_size, 0],
         [0, 0, 0, 1],
         [wall_thickness, room_size, room_size],
@@ -348,7 +388,7 @@ export class GITestScene extends Scene {
       );
       this.entities.push(left_wall_second);
 
-      const right_wall_second = spawn_mesh_entity(
+      const right_wall_second = spawn_shape(
         [offset_x + room_size + wall_thickness, scene_y_offset + room_size, 0],
         [0, 0, 0, 1],
         [wall_thickness, room_size, room_size],
@@ -372,13 +412,7 @@ export class GITestScene extends Scene {
         },
       ];
       for (const item of building_data_second) {
-        const b = spawn_mesh_entity(
-          item.position,
-          [0, 0, 0, 1],
-          item.scale,
-          item.mesh,
-          item.material_id
-        );
+        const b = spawn_shape(item.position, [0, 0, 0, 1], item.scale, item.mesh, item.material_id);
         this.entities.push(b);
       }
     }
@@ -404,7 +438,7 @@ export class GITestScene extends Scene {
       right_wall_material_third.set_emission(ambient_emissive);
       right_wall_material_third.set_metallic(0.9);
 
-      const floor_third = spawn_mesh_entity(
+      const floor_third = spawn_shape(
         [offset_x, scene_y_offset - wall_thickness, 0],
         [0, 0, 0, 1],
         [room_size, wall_thickness, room_size],
@@ -413,7 +447,7 @@ export class GITestScene extends Scene {
       );
       this.entities.push(floor_third);
 
-      const ceiling_third = spawn_mesh_entity(
+      const ceiling_third = spawn_shape(
         [offset_x, scene_y_offset + room_size * 2.0 + wall_thickness, 0],
         [0, 0, 0, 1],
         [room_size, wall_thickness, room_size],
@@ -423,16 +457,16 @@ export class GITestScene extends Scene {
       this.entities.push(ceiling_third);
 
       // White emissive rectangle on ceiling (light)
-      const emissive_light_third = spawn_mesh_entity(
+      const emissive_light_third = spawn_shape(
         [offset_x, scene_y_offset + room_size * 2.0 - 0.1, 0.0],
         [0, 0, 0, 1],
         [0.5, 0.1, 0.5],
         cube_mesh,
-        emissive_white_material_id
+        create_light_material("right")
       );
       this.entities.push(emissive_light_third);
 
-      const back_wall_third = spawn_mesh_entity(
+      const back_wall_third = spawn_shape(
         [offset_x, scene_y_offset + room_size, -room_size - wall_thickness],
         [0, 0, 0, 1],
         [room_size, room_size, wall_thickness],
@@ -441,7 +475,7 @@ export class GITestScene extends Scene {
       );
       this.entities.push(back_wall_third);
 
-      const left_wall_third = spawn_mesh_entity(
+      const left_wall_third = spawn_shape(
         [offset_x - (room_size + wall_thickness), scene_y_offset + room_size, 0],
         [0, 0, 0, 1],
         [wall_thickness, room_size, room_size],
@@ -450,7 +484,7 @@ export class GITestScene extends Scene {
       );
       this.entities.push(left_wall_third);
 
-      const right_wall_third = spawn_mesh_entity(
+      const right_wall_third = spawn_shape(
         [offset_x + room_size + wall_thickness, scene_y_offset + room_size, 0],
         [0, 0, 0, 1],
         [wall_thickness, room_size, room_size],
@@ -474,13 +508,7 @@ export class GITestScene extends Scene {
         },
       ];
       for (const item of building_data_third) {
-        const b = spawn_mesh_entity(
-          item.position,
-          [0, 0, 0, 1],
-          item.scale,
-          item.mesh,
-          item.material_id
-        );
+        const b = spawn_shape(item.position, [0, 0, 0, 1], item.scale, item.mesh, item.material_id);
         this.entities.push(b);
       }
     }
@@ -495,7 +523,32 @@ export class GITestScene extends Scene {
     this.entities.push(station_root);
   }
 
+  update(delta_time) {
+    super.update(delta_time);
+    const { clicked, world_position } = UIContext.input_state;
+    if (!clicked || !world_position) return;
+    const origin = SharedViewBuffer.get_view_data(0).view_position;
+    const delta = [0, 1, 2].map((i) => world_position[i] - origin[i]);
+    const length = Math.hypot(...delta);
+    if (!length) return;
+    const direction = delta.map((value) => value / length);
+    let closest = Infinity;
+    let light = null;
+    for (const shape of this.pick_shapes) {
+      const distance = hit_distance(shape, origin, direction);
+      if (distance < closest) {
+        closest = distance;
+        light = shape.light;
+      }
+    }
+    if (light) {
+      light.enabled = !light.enabled;
+      light.material.set_emission(light.enabled ? light_emission : 0);
+    }
+  }
+
   cleanup() {
+    this.pick_shapes.length = 0;
     Renderer.get().set_sss_enabled(this.previous_sss);
     for (const e of this.entities) {
       delete_entity(e);
