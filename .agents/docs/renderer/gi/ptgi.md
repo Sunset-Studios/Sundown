@@ -14,7 +14,7 @@ path tracer and not a radiance-cascade mode. Set the console variable
    The existing triangle emitter proposal and analytic-light sampling provide
    direct-light samples; forward and reverse MIS both use the same
    PDF-compensated cosine/learned-sector mixture. PTGI stores the current
-   compact emitter count in its otherwise unused RC far-list word; the
+   compact emitter count in a separate word at the end of the reserved far-list tail; the
    prepare pass writes indirect dispatch dimensions. A zero count skips
    emissive preparation and shade uses the original primary/light record.
    Occupied X-row masks are loaded once per block, and projection avoids
@@ -36,7 +36,7 @@ path tracer and not a radiance-cascade mode. Set the console variable
    cache's cold-first scheduler. Later cache update rays recursively query
    previous cache values for multibounce; compatible young cells can seed
    from the resolved visible estimate. No cascade buffers, probes, interval
-   merge, or source-field visibility passes are allocated by PTGI.
+   merge, or RC source-field visibility passes are allocated by PTGI.
 5. Reconstruct fresh primary samples over a geometry-compatible 3×3
    neighborhood before temporal accumulation. Reproject the finite history
    using motion, geometric normals, previous depth and position tests.
@@ -56,6 +56,22 @@ path tracer and not a radiance-cascade mode. Set the console variable
    bind-group keys are required for each ping-pong history slot.
 6. Deferred lighting applies the visible material. SSR uses its existing
    ray-traced fallback, with the same world cache and visible diffuse result.
+   Broad glossy reflections of distant, untextured large emitter triangles
+   use a separate deterministic source-conditioned term, independent of RC:
+   the existing emitter bin admits up to 32 priority-ranked triangles (whole
+   priority groups on overflow), pairs compatible coplanar triangles, and
+   traces source-stratified opaque visibility at coarse geometry-aware,
+   unjittered receiver anchors. The source partition is continuous in
+   roughness and distance; the BVH hit shader removes only that selected
+   emitted contribution. Mirrors, near/SSR-reachable, textured, and
+   unselected sources retain ordinary reflected rays. Evaluate the projected
+   GGX integral at the same quarter-rate glossy receivers as SSR, using
+   geometry-compatible visibility interpolation and receiver-local visibility
+   when no compatible observation exists. The existing SSR resolve combines
+   both terms with identical reconstruction weights and applies the broad-lobe
+   taper at the receiving pixel before its existing
+   finite history; no additional temporal history or RC buffers are needed.
+   Empty source sets preserve the stochastic reflection result.
 
 The full-resolution reconstruction storage is seven RGBA16F textures
 and four RGBA32Uint sample textures (120 bytes per pixel); the cascade

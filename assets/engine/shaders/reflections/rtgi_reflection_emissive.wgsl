@@ -8,7 +8,6 @@
 #include "gi/rtgi_emissive_common.wgsl"
 #include "gi/src_common.wgsl"
 #include "gi/src_receiver.wgsl"
-#include "gi/src_far_probe_common.wgsl"
 #include "reflections/ssr_common.wgsl"
 
 @group(1) @binding(0) var<uniform> params: SurfaceCacheParams;
@@ -28,12 +27,9 @@
 @group(1) @binding(14) var smra_texture: texture_2d<f32>;
 #if REFLECTION_EMISSIVE_COARSE
 @group(1) @binding(15) var output_texture: texture_storage_2d<rgba32uint,write>;
-@group(1) @binding(16) var rc_indices: texture_2d<u32>;
-@group(1) @binding(17) var rc_witnesses: texture_2d<u32>;
 #else
-@group(1) @binding(15) var reflection_texture: texture_2d<f32>;
-@group(1) @binding(16) var coarse_texture: texture_2d<u32>;
-@group(1) @binding(17) var output_texture: texture_storage_2d<rgba16float,write>;
+@group(1) @binding(15) var coarse_texture: texture_2d<u32>;
+@group(1) @binding(16) var output_texture: texture_storage_2d<rgba16float,write>;
 #endif
 
 #include "reflections/rtgi_reflection_emissive_common.wgsl"
@@ -64,40 +60,14 @@ fn reflection_source_owner(slot: u32, partner: u32) -> bool {
 fn reflection_source(slot: u32, position: vec3<f32>, light: EmissiveLight, partner: u32, roughness: f32) -> ReflectionSource {
     let vertices = reflection_far_vertices(slot,position);
     if partner == INVALID_IDX {
-        return ReflectionSource(array<vec3<f32>,4>(vertices[0],vertices[1],vertices[2],vec3<f32>(0.0)),light,false,true,reflection_far_weight(vertices,roughness,params.max_ray_length));
+        return ReflectionSource(array<vec3<f32>,4>(vertices[0],vertices[1],vertices[2],vec3<f32>(0.0)),light,false,true,reflection_far_weight_range(vertices,roughness,params.max_ray_length,PTGI_REFLECTION_MIN_ROUGHNESS,0.34));
     }
     let base = rtgi_far_pair_base(arrayLength(&ray_work));
     let pair = ray_work[base + slot];
     let owner = rtgi_far_identity_before(light.triangle,ray_work[base + partner].b);
     let other = reflection_far_vertices(partner,position);
     let map = pair.a.y;
-    return ReflectionSource(array<vec3<f32>,4>(vertices[map & 3u],vertices[(map >> 2u) & 3u],other[(map >> 6u) & 3u],vertices[(map >> 4u) & 3u]),light,true,owner,min(reflection_far_weight_range(vertices,roughness,params.max_ray_length,REFLECTION_SOURCE_MIN_ROUGHNESS,0.16),reflection_far_weight_range(other,roughness,params.max_ray_length,REFLECTION_SOURCE_MIN_ROUGHNESS,0.16)));
-}
-
-// Bound GGX radiance by the nearest point of its half-vector cone, the
-// emitter's conservative bounding sphere, and its actual surface area.
-fn reflection_source_bound(source: ReflectionSource, normal: vec3<f32>, view: vec3<f32>, roughness: f32) -> f32 {
-    let c = source.corners;
-    var center = (c[0] + c[1] + c[2]) / 3.0;
-    if source.quad {center = (c[0] + c[1] + c[2] + c[3]) * 0.25;}
-    let d = length(center);
-    var radius = max(max(length(c[0] - center),length(c[1] - center)),length(c[2] - center));
-    if source.quad {radius = max(radius,length(c[3] - center));}
-    if d <= radius + 1e-5 {return 1e10;}
-    let cone_cos = sqrt(max(0.0,1.0 - (radius / d) * (radius / d)));
-    let cone_chord = sqrt(max(0.0,2.0 * (1.0 - cone_cos)));
-    let mirror = reflect(-view,normal);
-    let separation = max(0.0,length(center / d - mirror) - cone_chord);
-    let nh = saturate(1.0 - separation * separation * 0.125);
-    let alpha = alpha_from_roughness(roughness);
-    let D = d_ggx(nh,alpha);
-    let nv = max(dot(normal,view),0.0);
-    let smith = sqrt(nv * nv * (1.0 - alpha * alpha) + alpha * alpha);
-    var area = source.light.normal_area.w;
-    if source.quad {area = 0.5 * (length(cross(c[1] - c[0],c[2] - c[0])) + length(cross(c[2] - c[0],c[3] - c[0])));}
-    let power = max(max(source.light.radiance_weight.r,source.light.radiance_weight.g),source.light.radiance_weight.b);
-    // prepare_surface caps compensation at 1/ggx_albedo, which is >= 0.3.
-    return power * area * (D * (0.5 / 0.3)) / max(smith * (d - radius) * (d - radius),1e-8);
+    return ReflectionSource(array<vec3<f32>,4>(vertices[map & 3u],vertices[(map >> 2u) & 3u],other[(map >> 6u) & 3u],vertices[(map >> 4u) & 3u]),light,true,owner,min(reflection_far_weight_range(vertices,roughness,params.max_ray_length,PTGI_REFLECTION_MIN_ROUGHNESS,0.34),reflection_far_weight_range(other,roughness,params.max_ray_length,PTGI_REFLECTION_MIN_ROUGHNESS,0.34)));
 }
 
 // A source's bounding cone limits both the closest half-vector and maximum
@@ -223,66 +193,6 @@ var<workgroup> tile_max_roughness: f32;
 var<workgroup> tile_sources: array<ReflectionSource,2>;
 var<workgroup> tile_enabled: array<u32,2>;
 var<workgroup> tile_masks: array<atomic<u32>,16>;
-var<workgroup> tile_rc_bases: array<vec2<i32>,4>;
-var<workgroup> tile_rc_headers: array<vec4<u32>,4>;
-var<workgroup> tile_rc_count: u32;
-var<workgroup> tile_witnesses: array<vec4<u32>,4>;
-
-fn tile_seed_gather(pixel: vec2<i32>) {
-    tile_rc_count = 0u;
-    let dims = textureDimensions(rc_indices);
-    let cell = clamp(pixel / 4,vec2<i32>(0),vec2<i32>(dims / vec2<u32>(3u,1u)) - 1);
-    let ids = textureLoad(rc_indices,vec2<i32>(cell.x * 3 + 2,cell.y),0);
-    for (var k = 0u; k < 4u; k++) {
-        if ids[k] == INVALID_IDX {continue;}
-        let coord = src_far_witness_coord(ids[k],0u);
-        let h = textureLoad(rc_witnesses,coord,0);
-        if h.x == 0u {continue;}
-        tile_rc_bases[tile_rc_count] = coord;tile_rc_headers[tile_rc_count] = h;tile_rc_count++;
-    }
-}
-// Explicit byte decoding avoids cross-byte carry or signed multiplication
-// assumptions. The bounded probe header stores at most twelve witnesses.
-fn reflection_source_tag_mask(header: vec4<u32>, slot: u32, partner: u32) -> u32 {
-    var mask = 0u;
-    for (var i = 0u; i < min(header.x, SRC_FAR_PROBE_WITNESSES); i++) {
-        let tag = (header[1u + (i >> 2u)] >> ((i & 3u) * 8u)) & 255u;
-        if tag == slot || tag == partner || tag == 255u {
-            mask   |= 1u << i;
-        }
-    }
-    return mask;
-}
-
-// Same-frame upper SRC observations carry exact opaque triangle identities.
-// Reuse a bounded pair of hints; a miss is never evidence of clear visibility.
-fn tile_seed_source(slot: u32, which: u32) {
-    tile_witnesses[which * 2u] = vec4<u32>(INVALID_IDX);
-    tile_witnesses[which * 2u + 1u] = vec4<u32>(INVALID_IDX);
-    let partner = reflection_far_partner(slot);
-    var found = 0u;var previous = vec4<u32>(INVALID_IDX);
-    for (var k = 0u; k < tile_rc_count && found < 2u; k++) {
-        let h = tile_rc_headers[k];
-        var pending = reflection_source_tag_mask(h,slot,partner);
-        while pending != 0u && found < 2u {
-            let j = firstTrailingBit(pending);pending     &= pending - 1u;
-            let witness = textureLoad(rc_witnesses,tile_rc_bases[k] + vec2<i32>(i32(j + 1u),0),0);
-            if all(witness == previous) {continue;}
-            tile_witnesses[which * 2u + found] = witness;previous = witness;found++;
-        }
-    }
-}
-fn tile_seed_occluded(ray: ptr<function,Ray>, which: u32) -> bool {
-    for (var k = 0u; k < 2u; k++) {
-        let witness = tile_witnesses[which * 2u + k];
-        if witness.x == INVALID_IDX {continue;}
-        var local = bvh_build_local_ray(ray,witness.x);
-        // Deliberately the same local-space determinant and endpoint tests as
-        // the ordinary BLAS kernel, including nonuniform instance scaling.
-        if intersect_triangle_any(&local,vertex_position(vertex_buffer[witness.y]),vertex_position(vertex_buffer[witness.z]),vertex_position(vertex_buffer[witness.w])) {return true;}
-    }
-    return false;
-}
 @compute @workgroup_size(32)
 fn cs(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let size = textureDimensions(depth_texture);
@@ -296,15 +206,20 @@ fn cs(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lan
     if lane == 0u {
         atomicStore(&tile_valid,0u);
         var max_roughness = 0.0;
-        let receiver = reflection_receiver(pixel,size);
+        var receiver = reflection_receiver(pixel,size);
+        if receiver.valid && receiver.planar {
+            let anchor = src_unjittered_position(pixel,size,receiver.position,receiver.geometric,1.0);
+            receiver.origin     += anchor - receiver.position;
+            receiver.position = anchor;
+        }
         tile_receiver = receiver;
-        var demanded = count > 30u;
+        var demanded = false;
         if !demanded {
             for (var y = -1; y <= 1; y++) {
                 for (var x = -1; x <= 1; x++) {
                     let tap = clamp(pixel + vec2<i32>(x,y) * i32(SOURCE_RATE / 2u),vec2<i32>(0),vec2<i32>(size) - 1);
                     let material = textureLoad(smra_texture,tap,0);
-                    let eligible = material.g > REFLECTION_SOURCE_MIN_ROUGHNESS && material.g < 0.7 && max(material.r,material.b) > 0.001;
+                    let eligible = material.g > PTGI_REFLECTION_MIN_ROUGHNESS && material.g < 0.7 && max(material.r,material.b) > 0.001;
                     demanded = demanded || eligible;
                     if eligible {max_roughness = max(max_roughness,material.g);}
                 }
@@ -312,7 +227,6 @@ fn cs(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lan
         }
         tile_demand = u32(receiver.valid && demanded);
         tile_max_roughness = max_roughness;
-        if tile_demand != 0u {tile_seed_gather(pixel);}
     }
     workgroupBarrier();
     let demanded = workgroupUniformLoad(&tile_demand);
@@ -320,28 +234,26 @@ fn cs(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lan
         let receiver = tile_receiver;
         let source_lane = lane >> 4u;
         let j = lane & 15u;
-        for (var base = 0u; base < count; base     += 2u) {
+        for (var base = 0u; base < count; base         += 2u) {
             let i = base + source_lane;
             if j == 0u {
                 tile_enabled[source_lane] = 0u;
                 if i < count {
                     let partner = reflection_far_partner(i);
                     if reflection_source_owner(i,partner) {
-                        let light = emitters.lights[reflection_list_word(i + 1u)];
+                        let light = emitters.lights[reflection_list_word(i + 1u) & 65535u];
                         let facing = dot(light.normal_area.xyz,light.position_radius.xyz - receiver.origin);
                         if facing >= 5.0 {atomicOr(&tile_valid,1u << i);}
                         if facing < 0.0 {
-                            let source = reflection_source(i,receiver.origin,light,partner,0.699);
+                            let source = reflection_source(i,receiver.origin,light,partner,max(tile_max_roughness,PTGI_REFLECTION_MIN_ROUGHNESS + 0.001));
                             tile_sources[source_lane] = source;
                             let c = source.corners;let n = receiver.geometric;
-                            let above = !receiver.planar || max(max(dot(n,c[0]),dot(n,c[1])),max(dot(n,c[2]),dot(n,c[3]))) >= 0.0;
-                            let view = safe_normalize(view_buffer[u32(frame_info.view_index)].view_position.xyz - receiver.position);
-                            let r = tile_max_roughness;
-                            let small = r > 0.0 && r < 0.22 && reflection_source_bound(source,receiver.normal,view,r) < 0.00025;
-                            tile_enabled[source_lane] = u32(above && !small && source.support > 0.0);
+                            let max_height = max(max(dot(n,c[0]),dot(n,c[1])),select(dot(n,c[2]),max(dot(n,c[2]),dot(n,c[3])),source.quad));
+                            let below = receiver.planar && max_height < -0.05;
+                            if below { atomicOr(&tile_valid,1u << i); }
+                            tile_enabled[source_lane] = u32(!below && source.support > 0.0);
                             if tile_enabled[source_lane] != 0u {
                                 atomicOr(&tile_valid,1u << i);
-                                tile_seed_source(i,source_lane);
                             }
                         }
                     }
@@ -353,7 +265,7 @@ fn cs(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lan
                 let delta = reflection_source_point(source,j).xyz;
                 let distance = length(delta);
                 var ray = rtgi_ray(receiver.origin,delta / max(distance,1e-5),distance * 0.9999);
-                if !tile_seed_occluded(&ray,source_lane) && !trace_ray_any(&ray) {atomicOr(&tile_masks[i >> 1u],1u << (j + (i & 1u) * 16u));}
+                if !trace_ray_any(&ray) {atomicOr(&tile_masks[i >> 1u],1u << (j + (i & 1u) * 16u));}
             }
             workgroupBarrier();
         }
@@ -362,13 +274,13 @@ fn cs(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lan
         var visible_sources = 0u;
         for (var i = 0u; i < count; i++) {
             let mask = (atomicLoad(&tile_masks[i >> 1u]) >> ((i & 1u) * 16u)) & SOURCE_ALL;
-            if mask != 0u {visible_sources     |= 1u << i;}
+            if mask != 0u {visible_sources         |= 1u << i;}
         }
         textureStore(output_texture,vec2<i32>(cell.x * 7 + 4,cell.y),vec4<u32>(atomicLoad(&tile_valid),visible_sources,0u,0u));
     }
     if lane == 5u {
         textureStore(output_texture,vec2<i32>(cell.x * 7 + 5,cell.y),vec4<u32>(bitcast<vec3<u32>>(tile_receiver.position),u32(tile_receiver.valid)));
-        textureStore(output_texture,vec2<i32>(cell.x * 7 + 6,cell.y),bitcast<vec4<u32>>(textureLoad(normal_texture,pixel,0)));
+        textureStore(output_texture,vec2<i32>(cell.x * 7 + 6,cell.y),vec4<u32>(bitcast<vec3<u32>>(tile_receiver.geometric),0u));
     }
     if lane < 4u {
         let i = lane * 4u;
@@ -470,13 +382,13 @@ fn reflection_quad_lobe(corners: array<vec3<f32>,4>, receiver: ReflectionReceive
     for (var j = 0u; j < count; j++) {
         let p = polygon[j];
         let q = polygon[(j + 1u) % count];
-        center       += p;
+        center           += p;
         let mid = reflection_stretched_half(mix(p,q,0.5),n,view,surface.alpha);
         let b = reflection_stretched_half(q,n,view,surface.alpha);
         let c0 = cross(a,mid);let c1 = cross(mid,b);
         let l0 = dot(c0,c0);let l1 = dot(c1,c1);
-        projected       += dot(n,c0) * rtgi_spherical_edge_factor(dot(a,mid),l0);
-        projected       += dot(n,c1) * rtgi_spherical_edge_factor(dot(mid,b),l1);
+        projected           += dot(n,c0) * rtgi_spherical_edge_factor(dot(a,mid),l0);
+        projected           += dot(n,c1) * rtgi_spherical_edge_factor(dot(mid,b),l1);
         a = b;
     }
     let mass = saturate(abs(projected) * (0.5 / PI));
@@ -525,23 +437,23 @@ fn reflection_source_radiance(receiver: ReflectionReceiver, pixel: vec2<i32>, si
         cells[i] = cell;
         valid_masks[i] = valid;
         weights[i] = kernel.x * kernel.y;
-        if weights[i] > 0.0 {common_valid       &= valid;any_active       |= info.y;}
-        total       += weights[i];
+        if weights[i] > 0.0 {common_valid           &= valid;any_active           |= info.y;}
+        total           += weights[i];
     }
     let geometry_support = total >= 0.15;
     let possible_sources = select(0xffffffffu,~common_valid | any_active,geometry_support);
     var sum = vec3<f32>(0.0);
     var pending = possible_sources & (0xffffffffu >> (32u - count));
     while pending != 0u {
-        let i = firstTrailingBit(pending);pending     &= pending - 1u;
+        let i = firstTrailingBit(pending);pending         &= pending - 1u;
         let partner = reflection_far_partner(i);
         if !reflection_source_owner(i,partner) {continue;}
-        let light = emitters.lights[reflection_list_word(i + 1u)];
+        let light = emitters.lights[reflection_list_word(i + 1u) & 65535u];
         if dot(light.normal_area.xyz,light.position_radius.xyz - receiver.origin) >= 0.0 {continue;}
         let source = reflection_source(i,receiver.origin,light,partner,surface.roughness);
         let support = source.support;
         if support <= 0.0 {continue;}
-        if surface.layers.coat == 0.0 && surface.layers.sheen == 0.0 && surface.layers.anisotropy == 0.0 && reflection_material_bound(source,receiver.normal,view,surface) * support * (1.0 - smoothstep(0.5,0.7,surface.roughness)) < 0.001 / f32(max(count,1u)) {continue;}
+        if surface.layers.coat == 0.0 && surface.layers.sheen == 0.0 && surface.layers.anisotropy == 0.0 && reflection_material_bound(source,receiver.normal,view,surface) * support < 0.001 / f32(max(count,1u)) {continue;}
         let source_weights_raw = weights * vec4<f32>((valid_masks & vec4<u32>(1u << i)) != vec4<u32>(0u));
         let source_total = dot(source_weights_raw,vec4<f32>(1.0));
         let source_weights = source_weights_raw / max(source_total,1e-6);
@@ -562,7 +474,7 @@ fn reflection_source_radiance(receiver: ReflectionReceiver, pixel: vec2<i32>, si
             if !has_support {
                 var mask = 0u;
                 for (var j = 0u; j < 16u; j++) {
-                    if reflection_visible(receiver.origin,reflection_source_point(source,j).xyz) {mask       |= 1u << j;}
+                    if reflection_visible(receiver.origin,reflection_source_point(source,j).xyz) {mask           |= 1u << j;}
                 }
                 masks = vec4<u32>(mask);
             }
@@ -577,14 +489,14 @@ fn reflection_source_radiance(receiver: ReflectionReceiver, pixel: vec2<i32>, si
                     let visibility = dot(analytic_weights,vec4<f32>(countOneBits(masks & vec4<u32>(groups[j])))) * 0.25;
                     if visibility <= 0.0 {continue;}
                     let lo = vec2<f32>(f32(j & 1u),f32(j >> 1u)) * 0.5;
-                    value       += reflection_quad_lobe(reflection_quad_region(source,lo,lo + 0.5),receiver,surface,view) * visibility;
+                    value           += reflection_quad_lobe(reflection_quad_region(source,lo,lo + 0.5),receiver,surface,view) * visibility;
                 }
             }
-            sum       += value * source.light.radiance_weight.rgb * support;
+            sum           += value * source.light.radiance_weight.rgb * support;
             continue;
         }
 
-        let low_rate = smoothstep(0.30,0.36,surface.roughness) * f32(has_support);
+        let low_rate = smoothstep(0.30,0.36,surface.roughness);
         var integral = vec3<f32>(0.0);
         if low_rate < 1.0 {
             for (var j = 0u; j < 16u; j++) {
@@ -594,45 +506,50 @@ fn reflection_source_radiance(receiver: ReflectionReceiver, pixel: vec2<i32>, si
                 let point = reflection_source_point(source,j);
                 let weight = reflection_brdf_weight(source,point,receiver,surface,view);
                 if luminance(weight * source.light.radiance_weight.rgb * support) <= 1e-7 {continue;}
-                if has_support {integral         += weight * visibility;} else if reflection_visible(receiver.origin,point.xyz) {integral         += weight;}
+                if has_support {integral             += weight * visibility;} else if reflection_visible(receiver.origin,point.xyz) {integral             += weight;}
             }
-            integral         *= (1.0 - low_rate) / 16.0;
+            integral             *= (1.0 - low_rate) / 16.0;
         }
         if low_rate > 0.0 {
             let groups = array<u32,4>(0x33u,0xccu,0x3300u,0xcc00u);
             for (var j = 0u; j < 4u; j++) {
-                let visibility = dot(source_weights,vec4<f32>(countOneBits(masks & vec4<u32>(groups[j])))) * 0.25;
-                if visibility <= 0.0 {continue;}
                 let uv = vec2<f32>(f32(j & 1u),f32(j >> 1u)) * 0.577350269 + 0.2113248654;
                 let point = reflection_source_uv(source,uv);
-                integral         += reflection_brdf_weight(source,point,receiver,surface,view) * (visibility * low_rate * 0.25);
+                var visibility = 0.0;
+                if has_support {
+                    visibility = dot(source_weights,vec4<f32>(countOneBits(masks & vec4<u32>(groups[j])))) * 0.25;
+                } else {
+                    visibility = f32(reflection_visible(receiver.origin,point.xyz));
+                }
+                if visibility <= 0.0 {continue;}
+                integral             += reflection_brdf_weight(source,point,receiver,surface,view) * (visibility * low_rate * 0.25);
             }
         }
-        sum         += integral * source.light.radiance_weight.rgb * support;
+        sum             += integral * source.light.radiance_weight.rgb * support;
     }
-    return sum * (1.0 - smoothstep(0.5,0.7,surface.roughness));
+    return sum;
 }
 
 @compute @workgroup_size(8,4)
 fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let size = textureDimensions(output_texture);
-    if any(id.xy >= size) {return;}
-    let pixel = vec2<i32>(id.xy);
-    let residual = textureLoad(reflection_texture,pixel,0);
+    let sample_size = textureDimensions(output_texture);
+    if any(id.xy >= sample_size) {return;}
+    let size = textureDimensions(depth_texture);
+    let pixel = vec2<i32>(ssr_glossy_receiver(id.xy,size));
     let count = reflection_far_count();
     let smra = textureLoad(smra_texture,pixel,0);
     let n = textureLoad(normal_texture,pixel,0);
-    if count == 0u || smra.g <= REFLECTION_SOURCE_MIN_ROUGHNESS || ssr_strength(smra,n.xyz) == 0.0 || (smra.g <= 0.2 && layer_bits(n.w) != 0u) {
-        textureStore(output_texture,pixel,residual);return;
+    if count == 0u || smra.g <= PTGI_REFLECTION_MIN_ROUGHNESS || ssr_strength(smra,n.xyz) == 0.0 || (smra.g <= 0.2 && layer_bits(n.w) != 0u) {
+        textureStore(output_texture,id.xy,vec4<f32>(0.0));return;
     }
 
     bvh_stack_lane = lane;
     let receiver = reflection_receiver(pixel,size);
-    if !receiver.valid || !ssr_far_receiver_supported(receiver.normal,receiver.planar) {textureStore(output_texture,pixel,residual);return;}
+    if !receiver.valid || !ssr_far_receiver_supported(receiver.normal,receiver.planar) {textureStore(output_texture,id.xy,vec4<f32>(0.0));return;}
     blocker_valid = false;
     let view = safe_normalize(view_buffer[u32(frame_info.view_index)].view_position.xyz - receiver.position);
     let surface = prepare_surface(textureLoad(albedo_texture,pixel,0).rgb,smra,dot(receiver.normal,view),layer_bits(n.w));
     let direct = reflection_source_radiance(receiver,pixel,size,surface,view,count);
-    textureStore(output_texture,pixel,vec4<f32>(residual.rgb + direct,residual.a));
+    textureStore(output_texture,id.xy,vec4<f32>(direct,1.0));
 }
 #endif

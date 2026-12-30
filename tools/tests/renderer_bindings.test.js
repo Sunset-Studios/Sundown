@@ -3722,49 +3722,77 @@ test("indirect compute tasks retain argument-buffer graph dependencies in either
 });
 
 
-test("specular RC witness tags select only the source, reciprocal partner, or generic observations", () => {
+test("PTGI specular source admission retains the bounded highest ranks independently of arrival order", () => {
   const source = readFileSync(
-    "assets/engine/shaders/reflections/rtgi_reflection_emissive.wgsl",
+    "assets/engine/shaders/gi/rtgi_emissive_bin.wgsl",
     "utf8"
   );
-  const begin = source.indexOf("fn reflection_source_tag_mask");
-  const end = source.indexOf("// Same-frame", begin);
-  const helper = source.slice(begin, end);
-  const tags = [0, 1, 255, 2, 0, 3, 2, 255, 0, 0, 4, 255];
-  const packs = [0, 1, 2].map((i) =>
-    tags.slice(i * 4, i * 4 + 4).reduce((word, tag, j) => (word | (tag << (j * 8))) >>> 0, 0)
-  );
-  const expected = (count, slot, partner) =>
-    tags.reduce(
-      (mask, tag, i) =>
-        i < count && (tag === slot || tag === partner || tag === 255) ? mask | (1 << i) : mask,
-      0
-    );
-  const result = new Uint32Array(5);
+  const begin = source.indexOf("for (var slot = 0u; slot < PTGI_REFLECTION_SOURCE_CAP;");
+  const end = source.indexOf("#else", begin);
+  const loop = source.slice(begin, end);
   const code = `
-    const INVALID_IDX=0xffffffffu;
-    const SRC_FAR_PROBE_WITNESSES=12u;
+    const PTGI_REFLECTION_SOURCE_CAP = 32u;
+    @group(0) @binding(0) var<storage,read> ranks:array<u32>;
+    @group(0) @binding(1) var<storage,read_write> reservoirs:array<atomic<u32>>;
+    @compute @workgroup_size(1) fn insert(@builtin(global_invocation_id) id:vec3<u32>) {
+      let list_base = 0u;
+      var rank = ranks[id.x];
+      ${loop}
+    }
+  `;
+  const ranks = Array.from({ length: 97 }, (_, i) => ((0x80000000 + ((i * 31) % 97) * 65536 + i) >>> 0));
+  const expected = [...ranks].sort((a, b) => b - a).slice(0, 32);
+  for (const order of [ranks, [...ranks].reverse(), [...ranks.slice(50), ...ranks.slice(0, 50)]]) {
+    const result = new Uint32Array(33);
+    new WgslExec(new WgslParser().parse(code)).dispatchWorkgroups("insert", order.length, {
+      0: { 0: new Uint32Array(order), 1: result },
+    });
+    assert.deepEqual([...result.slice(1)], expected);
+  }
+});
+
+test("PTGI specular cutoff excludes partial priority groups", () => {
+  const source = readFileSync("assets/engine/shaders/gi/rtgi_far_pair.wgsl", "utf8");
+  const helper = source.match(/fn ptgi_reflection_selected_count[\s\S]*?\n}/)[0];
+  const code = `
+    const PTGI_REFLECTION_SOURCE_CAP = 32u;
+    @group(0) @binding(0) var<storage,read> ranks:array<u32>;
+    @group(0) @binding(1) var<storage,read_write> result:array<u32>;
+    fn far_list_word(word:u32)->u32 { return ranks[word - 1u]; }
     ${helper}
+    @compute @workgroup_size(1) fn check() {
+      result[0] = ptgi_reflection_selected_count(30u);
+      result[1] = ptgi_reflection_selected_count(65u);
+    }
+  `;
+  const ranks = new Uint32Array(Array.from({length:32}, (_, i) =>
+    i < 28 ? ((0x9000 - i) << 16) >>> 0 : ((0x7000 << 16) | (32 - i)) >>> 0
+  ));
+  const result = new Uint32Array(2);
+  new WgslExec(new WgslParser().parse(code)).dispatchWorkgroups("check", 1, { 0: { 0: ranks, 1: result } });
+  assert.deepEqual([...result], [30, 28]);
+});
+
+test("PTGI specular candidate count does not alias diffuse emitter dispatch count", () => {
+  const common = readFileSync("assets/engine/shaders/gi/rtgi_emissive_common.wgsl", "utf8");
+  const count = common.match(/fn ptgi_emitter_count_record[\s\S]*?\n}/)[0];
+  const code = `
+    const RTGI_FAR_LIST_RECORDS = 17u;
+    fn rtgi_far_list_base(records:u32)->u32 { return records - 100u; }
+    ${count}
     @group(0) @binding(0) var<storage,read_write> result:array<u32>;
-    @compute @workgroup_size(1) fn check(){
-      let h=vec4<u32>(12u,${packs.map((v) => v + "u").join(",")});
-      result[0]=reflection_source_tag_mask(h,0u,2u);
-      result[1]=reflection_source_tag_mask(h,0u,INVALID_IDX);
-      result[2]=reflection_source_tag_mask(vec4<u32>(5u,h.yzw),0u,2u);
-      result[3]=reflection_source_tag_mask(h,4u,INVALID_IDX);
-      result[4]=reflection_source_tag_mask(vec4<u32>(0u,h.yzw),0u,2u);
-    }`;
+    @compute @workgroup_size(1) fn check() {
+      result[0] = (ptgi_emitter_count_record(200u) - rtgi_far_list_base(200u)) * 8u + 7u;
+    }
+  `;
+  const result = new Uint32Array(1);
   new WgslExec(new WgslParser().parse(code)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
-  assert.deepEqual(
-    [...result],
-    [
-      expected(12, 0, 2),
-      expected(12, 0, 0xffffffff),
-      expected(5, 0, 2),
-      expected(12, 4, 0xffffffff),
-      0,
-    ]
-  );
+  assert.equal(result[0], 135);
+  assert.ok(result[0] > 128);
+  const prep = readFileSync("assets/engine/shaders/gi/surface_cache_prepare.wgsl", "utf8");
+  const shade = readFileSync("assets/engine/shaders/gi/rtgi_shade.wgsl", "utf8");
+  assert.match(prep, /ptgi_emitter_count_record\(arrayLength\(&ray_work\)\)\]\.sequence/);
+  assert.match(shade, /ptgi_emitter_count_record\(arrayLength\(&ray_work\)\)\]\.b\.w/);
 });
 
 test("RTGI axial emitter slab rejects only proven backfaces", () => {

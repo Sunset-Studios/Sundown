@@ -209,7 +209,9 @@ fn ssr_prepare(invocation: vec3<u32>) -> bool {
     let view_dir = safe_normalize(view_buffer[view_index].view_position.xyz - position);
 #if BVH_REFLECTIONS
     let far_count = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x;
-    let source_eligible = roughness > REFLECTION_SOURCE_MIN_ROUGHNESS && far_count > 0u && far_count <= REFLECTION_SOURCE_CAP && (roughness > 0.2 || layer_bits(textureLoad(gbuffer_normal,full_coord,0).w) == 0u);
+    let ranked_sources = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.y > 65535u;
+    let source_min_roughness = select(REFLECTION_SOURCE_MIN_ROUGHNESS, PTGI_REFLECTION_MIN_ROUGHNESS, ranked_sources);
+    let source_eligible = batch.reflection_mode == 1u && roughness > source_min_roughness && far_count > 0u && far_count <= REFLECTION_SOURCE_CAP && (roughness > 0.2 || layer_bits(textureLoad(gbuffer_normal,full_coord,0).w) == 0u);
     var receiver = SrcReceiver(normal,false);
     if source_eligible {receiver=src_receiver(full_coord,full_resolution,normal,depth,position,depth_texture,motion_texture);}
     let geometric = receiver.normal;

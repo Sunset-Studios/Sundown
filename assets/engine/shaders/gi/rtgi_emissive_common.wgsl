@@ -11,11 +11,17 @@ const RTGI_EMITTER_HOME_BUCKETS = 16384u;
 const RTGI_EMITTER_HEAD_RECORDS = 2048u;
 const RTGI_EMITTER_RECORDS = 133120u;
 const RTGI_FAR_LIST_CAP = 128u;
+const PTGI_REFLECTION_SOURCE_CAP = 32u;
 const RTGI_FAR_LIST_RECORDS = 17u;
 const RTGI_FAR_VERTEX_RECORDS = 256u;
 const RTGI_FAR_PAIR_RECORDS = 128u;
 fn rtgi_far_list_base(records: u32) -> u32 {
     return records - RTGI_EMITTER_RECORDS - RTGI_EMITTER_GRIDS - RTGI_EMITTER_ROW_RECORDS - RTGI_EMITTER_MEMBERSHIP_RECORDS - RTGI_FAR_LIST_RECORDS;
+}
+// The final word of the list tail is outside all 128 source indices.
+// PTGI uses it for the independent total-emitter count.
+fn ptgi_emitter_count_record(records: u32) -> u32 {
+    return rtgi_far_list_base(records) + RTGI_FAR_LIST_RECORDS - 1u;
 }
 fn rtgi_far_vertex_base(records: u32) -> u32 {
     return rtgi_far_list_base(records) - RTGI_FAR_VERTEX_RECORDS;
