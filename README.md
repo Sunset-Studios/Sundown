@@ -154,8 +154,11 @@ and report details.
   ray per visible G-buffer pixel. PTGI
   shares the same BVH, emitter and analytic-light samplers, world-space
   multibounce surface cache, and SSR/BVH reflection fallback. A geometry-aware
-  temporal and variance-guided wavelet reconstruction resolves the diffuse
-  estimate. RTGI remains selectable for comparison.
+  fresh-sample spatial reconstruction, finite eight-frame temporal window,
+  and variance-guided wavelet filtering resolve the diffuse estimate.
+  Mature world-space surface-cache cells guide the primary cosine samples
+  with a fully supported and PDF-compensated directional proposal.
+  RTGI remains selectable for comparison.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
   inspect the pixel result and the cache separately.
   With RTGI selected, press `=` and run `rtgi_stats` for live diffuse rays per frame (visible pixels

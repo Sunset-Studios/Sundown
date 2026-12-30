@@ -183,6 +183,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if traced.a.x != RTGI_INACTIVE {
         var lease = params.frame;
         if batch.cache_mode == 1u {
+#if PTGI_MODE
+            let training = max(dot(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+            ray_work[2u * batch.size + local_index].a.y = bitcast<u32>(min(training, 64.0));
+#endif
             shaded.b = vec4<u32>(bitcast<vec3<u32>>(bitcast<vec3<f32>>(shaded.b.xyz) + guided), shaded.b.w);
             let offset = surface_cache_queue_offset(local_index, update_queue[0], update_queue[1], params.cell_count);
             lease = cells[update_queue[offset]].lease & SURFACE_CACHE_FRAME_MASK;
@@ -198,7 +202,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
 #if PTGI_MODE
             let valid = traced.a.x != RTGI_INACTIVE;
-            let irradiance = safe_clamp_vec3_max(radiance + guided + local_guide, 65504.0);
+            let compensation = bitcast<f32>(ray_work[2u * batch.size + local_index].a.w);
+            let irradiance = safe_clamp_vec3_max(radiance * compensation + guided + local_guide, 65504.0);
             textureStore(ray_output, pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), f32(valid)));
 #else
             textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x == RTGI_WORLD_DEFERRED)));

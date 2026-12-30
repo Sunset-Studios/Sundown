@@ -1095,7 +1095,7 @@ test("RTGI planar lattice tracks camera pans and generic tickets keep light sequ
     const INVALID_IDX = 0xffffffffu;
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
-    ${prepare.slice(prepare.indexOf("@group(1) @binding(8) var<storage, read_write> ranges"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#(?:include|endif).*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8) var<storage, read_write> ranges"), prepare.indexOf("const INACTIVE_BIN")).replace(/#if PTGI_MODE[\s\S]*?#endif/g, "").replace(/^#(?:include|endif).*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
     @group(0) @binding(0) var<storage, read_write> result: array<vec2<u32>>;
     @compute @workgroup_size(1) fn check(){
       let pixel = vec2<i32>(7, 4);
@@ -1147,7 +1147,7 @@ test("RTGI distant direction mode agrees in prepare and deposit even on overflow
     const INVALID_IDX = 0xffffffffu;
     ${src_common}
     fn hash(x: u32) -> u32 {return x;}
-    ${prepare.slice(prepare.indexOf("@group(1) @binding(8) var<storage, read_write> ranges"), prepare.indexOf("const INACTIVE_BIN")).replace(/^#(?:include|endif).*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
+    ${prepare.slice(prepare.indexOf("@group(1) @binding(8) var<storage, read_write> ranges"), prepare.indexOf("const INACTIVE_BIN")).replace(/#if PTGI_MODE[\s\S]*?#endif/g, "").replace(/^#(?:include|endif).*$/gm, "").replace(/^@group\(1\) @binding\(14\).*$/gm, "")}
     @group(0) @binding(0) var<storage,read_write> result: array<vec4<u32>>;
     @compute @workgroup_size(1) fn check() {
       result[0]=vec4<u32>(src_ray_sequence(0u, vec2<i32>(0)),u32(src_use_stratified(8u,baseline_counter.probe_count)));
@@ -3669,7 +3669,7 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
     add_passes() {}
   }
   const PTGI = runInNewContext(
-    source.slice(source.indexOf("export class PTGI")).replace("export class", "class") + "\nPTGI;",
+    source.slice(source.indexOf("const ptgi_filter_shader")).replace("export class", "class") + "\nPTGI;",
     {
       SurfaceRadianceCache: Cache,
       PTGITraceBatch: Batch,
@@ -3730,9 +3730,13 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(first.inputs[2], second.outputs[0]);
   assert.equal(first.outputs[0], second.inputs[2]);
   assert.notEqual(first.key, second.key);
-  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 4);
-  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_filter_1");
-  assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], "ptgi_filter_1");
+  assert.equal(first.inputs[11], second.outputs[2]);
+  assert.equal(first.outputs[2], second.inputs[11]);
+  assert.equal(strategy.history_params[1], 8);
+  assert.equal(strategy.history_params[2], 1);
+  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 5);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_filter_0");
+  assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], "ptgi_filter_0");
   assert.ok(resources.every((name) => name.startsWith("ptgi_")));
   strategy.set_accumulation("off");
   assert.equal(add(), undefined);
@@ -3749,5 +3753,41 @@ test("PTGI is the default GI strategy and RTGI remains selectable", () => {
     assert.equal(CVarSystem.set(name, "ptgi"), GIStrategyType.PTGI);
   } finally {
     CVarSystem.set(name, GIStrategyType.PTGI);
+  }
+});
+
+test("PTGI learned cosine sectors preserve support and integrate constant radiance", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_guiding.wgsl", import.meta.url),
+    "utf8"
+  );
+  const shader = source + `
+    @group(0) @binding(0) var<storage, read_write> result: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let p = ptgi_guide_decode(pack4x8unorm(ptgi_guide_probabilities(vec4<f32>(1.0, 4.0, 2.0, 0.0))));
+      result[0] = dot(p, vec4<f32>(1.0));
+      var mass = vec4<f32>(0.0);
+      var integral = 0.0;
+      for (var i = 0u; i < 4096u; i++) {
+        let u = (f32(i) + 0.5) / 4096.0;
+        let sample = ptgi_guide_sample(u, p);
+        let sector = min(u32(sample * 4.0), 3u);
+        mass[sector] += 1.0;
+        integral += 1.0 / (4.0 * p[sector]);
+      }
+      result[1] = integral / 4096.0;
+      for (var i = 0u; i < 4u; i++) {
+        result[2u + i] = mass[i] / 4096.0 - p[i];
+        result[6u + i] = p[i];
+      }
+    }
+  `;
+  const result = new Float32Array(10);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.ok(Math.abs(result[0] - 1) < 1e-5);
+  assert.ok(Math.abs(result[1] - 1) < 0.001);
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(result[2 + i]) < 1 / 4096);
+    assert.ok(result[6 + i] >= 0.12);
   }
 });

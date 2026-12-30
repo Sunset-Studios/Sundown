@@ -5,6 +5,15 @@ import {
   SurfaceRadianceCache,
 } from "./radiance_caches/surface_cache.js";
 
+const ptgi_filter_shader = {
+  pipeline_shaders: { compute: { path: "gi/ptgi_atrous.wgsl" } },
+};
+const ptgi_filter_first_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/ptgi_atrous.wgsl", defines: { PTGI_WIDE_FIRST: true } },
+  },
+};
+
 /** Full-resolution cosine path integration with a world-space multibounce cache. */
 export class PTGI {
   constructor() {
@@ -14,6 +23,7 @@ export class PTGI {
     this.debug_level = -1;
     this.accumulation = "denoised";
     this.history_index = 0;
+    this.history_phase = 0;
     this.history_valid = false;
     this.bound_accumulation = null;
     this.width = 0;
@@ -24,6 +34,8 @@ export class PTGI {
     this.raw_config = image("ptgi_raw");
     this.history_configs = [image("ptgi_history_0"), image("ptgi_history_1")];
     this.moment_configs = [image("ptgi_moments_0"), image("ptgi_moments_1")];
+    this.block_configs = [image("ptgi_block_0"), image("ptgi_block_1")];
+    for (const block of this.block_configs) block.format = "rgba32uint";
     this.filter_configs = [image("ptgi_filter_0"), image("ptgi_filter_1")];
     this.black_config = {
       name: "ptgi_black",
@@ -42,15 +54,15 @@ export class PTGI {
       size: 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     };
-    this.history_params = new Uint32Array([0, 16, 0, 0]);
+    this.history_params = new Uint32Array([0, 8, 0, 0]);
     this.history_pass_keys = ["ptgi_temporal_0", "ptgi_temporal_1"];
     this.seed_keys = ["ptgi_seed_0", "ptgi_seed_1", "ptgi_seed_filtered"];
     this.history_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_temporal.wgsl" } } },
-      inputs: Array(11),
-      outputs: Array(2),
+      inputs: Array(13),
+      outputs: Array(3),
     };
-    this.filter_passes = [1, 2, 4, 8].map((step, index) => ({
+    this.filter_passes = [1, 2, 4, 8, 16].map((step, index) => ({
       data: new Uint32Array([step, 0, 0, 0]),
       keys: [`ptgi_atrous_${index}_0`, `ptgi_atrous_${index}_1`],
       config: {
@@ -58,7 +70,7 @@ export class PTGI {
         size: 4,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       },
-      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_atrous.wgsl" } } },
+      shader_setup: index === 0 ? ptgi_filter_first_shader : ptgi_filter_shader,
       inputs: Array(7),
       outputs: Array(1),
     }));
@@ -150,11 +162,15 @@ export class PTGI {
       this.resize_image(this.history_configs[next], force_recreate);
       this.resize_image(this.moment_configs[previous], force_recreate);
       this.resize_image(this.moment_configs[next], force_recreate);
+      this.resize_image(this.block_configs[previous], force_recreate);
+      this.resize_image(this.block_configs[next], force_recreate);
       frame.history_slot = previous;
       frame.history = graph.create_image(this.history_configs[previous]);
       frame.next_history = graph.create_image(this.history_configs[next]);
       frame.previous_moments = graph.create_image(this.moment_configs[previous]);
       frame.next_moments = graph.create_image(this.moment_configs[next]);
+      frame.previous_block = graph.create_image(this.block_configs[previous]);
+      frame.next_block = graph.create_image(this.block_configs[next]);
     } else {
       frame.history_slot = 2;
       frame.history = black;
@@ -196,7 +212,9 @@ export class PTGI {
   }
 
   add_denoise(graph, frame) {
+    if (!this.history_valid) this.history_phase = 0;
     this.history_params[0] = Number(this.history_valid);
+    this.history_params[2] = this.history_phase;
     this.history_buffer = graph.create_buffer(this.history_params_config);
     graph.add_pass(
       "ptgi_history_upload",
@@ -218,8 +236,11 @@ export class PTGI {
     inputs[8] = frame.motion;
     inputs[9] = pass.outputs[0] = frame.next_history;
     inputs[10] = pass.outputs[1] = frame.next_moments;
+    inputs[11] = frame.previous_block;
+    inputs[12] = pass.outputs[2] = frame.next_block;
     graph.add_pass("ptgi_temporal", RenderPassFlags.Compute, pass, this.dispatch);
     this.history_index ^= 1;
+    this.history_phase = (this.history_phase + 1) & 1;
     this.history_valid = true;
     if (this.accumulation === "temporal") return frame.next_history;
 

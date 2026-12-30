@@ -24,6 +24,7 @@ const WORLD_UPPER = false;
 #endif
 #if PTGI_PRIMARY
 const PTGI_COSINE_PRIMARY = true;
+#include "gi/ptgi_guiding.wgsl"
 #else
 const PTGI_COSINE_PRIMARY = false;
 #endif
@@ -569,6 +570,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let traced = ray_work[local_index];
     let cache = CACHE_RAYS;
     let world = WORLD_PACKET;
+#if PTGI_PRIMARY
+    let proposal = ptgi_guide_decode(ray_work[2u * batch.size + local_index].a.x);
+    let ratio = select(1.0, bitcast<f32>(ray_work[2u * batch.size + local_index].a.y), traced.a.x != RTGI_INACTIVE);
+    ray_work[2u * batch.size + local_index].a.w = bitcast<u32>(1.0 / max(ratio, 1e-5));
+#endif
     if emitters.header.light_count == 0u || traced.a.x == RTGI_INACTIVE || (traced.a.x == RTGI_WORLD_INTERVAL_SKIP && WORLD_UPPER) {
         ray_work[output_index] = result;
         return;
@@ -611,7 +617,10 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
         samples = 2u;
     }
     let hit_pdf = choice.hit_density / choice.total;
-    let primary_pdf = select(uniform_hemisphere_pdf(), cosine_hemisphere_pdf(normal, primary), cache || PTGI_COSINE_PRIMARY);
+    var primary_pdf = select(uniform_hemisphere_pdf(), cosine_hemisphere_pdf(normal, primary), cache || PTGI_COSINE_PRIMARY);
+#if PTGI_PRIMARY
+    primary_pdf *= ratio;
+#endif
     if hit_pdf > 0.0 {
         result.b.w = bitcast<u32>(mix(1.0, rtgi_primary_weight(hit_pdf, primary_pdf, samples) * (1.0 - choice.hit_local), choice.hit_support));
     }
@@ -702,7 +711,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
                     continue;
                 }
                 let pdf = probability * select(rtgi_triangle_pdf(distance_sq, light_cosine, light.normal_area.w), 1.0 / max(triangle.solid_angle, 1e-6), triangle.solid_angle > 0.0);
-                let spatial_score = (1.0 - local_fraction) * rtgi_guided_weight(pdf, select(uniform_hemisphere_pdf(), cosine_pdf, cache || PTGI_COSINE_PRIMARY), cosine_pdf, samples);
+                var competing_pdf = select(uniform_hemisphere_pdf(), cosine_pdf, cache || PTGI_COSINE_PRIMARY);
+#if PTGI_PRIMARY
+                competing_pdf *= ptgi_guide_ratio(normal, direction, proposal);
+#endif
+                let spatial_score = (1.0 - local_fraction) * rtgi_guided_weight(pdf, competing_pdf, cosine_pdf, samples);
                 let local_score = 0.0;
                 let score = spatial_score + local_score;
                 weight                                     += score;
@@ -734,7 +747,11 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     }
     let has_local = !cache && (any(local_base != vec3<f32>(0.0)) || selected_frac > 0.0);
     if has_local {
-        ray_work[2u * batch.size + local_index] = RTGIRayWork(vec4<u32>(bitcast<vec3<u32>>(local_base), 0u), vec4<u32>(bitcast<vec3<u32>>(selected_proxy), bitcast<u32>(selected_frac)));
+        var compensation = 0u;
+#if PTGI_PRIMARY
+        compensation = bitcast<u32>(1.0 / max(ratio, 1e-5));
+#endif
+        ray_work[2u * batch.size + local_index] = RTGIRayWork(vec4<u32>(bitcast<vec3<u32>>(local_base), compensation), vec4<u32>(bitcast<vec3<u32>>(selected_proxy), bitcast<u32>(selected_frac)));
     }
     result.b.z = bitcast<u32>(total) | select(0u, 0x80000000u, has_local);
     ray_work[output_index] = result;

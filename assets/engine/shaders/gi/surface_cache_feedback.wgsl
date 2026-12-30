@@ -17,6 +17,7 @@ const WORLD_PACKET = false;
 @group(1) @binding(6) var motion_texture: texture_2d<f32>;
 #if PTGI_MODE
 @group(1) @binding(7) var<storage, read> update_queue: array<u32>;
+@group(1) @binding(8) var<storage, read_write> cache_guides: array<vec4<f32>>;
 #else
 @group(1) @binding(7) var<storage, read_write> receiver_samples: array<u32>;
 @group(1) @binding(8) var<storage, read> update_queue: array<u32>;
@@ -88,6 +89,9 @@ fn surface_cache_allocate_level(position: vec3<f32>, packed_normal: u32, lease: 
     atomicStore(&cells[free_index].blocker, 0u);
     cells[free_index].key = key;
     cells[free_index].irradiance = vec3<f32>(0.0);
+#if PTGI_MODE
+    cache_guides[free_index] = vec4<f32>(0.0);
+#endif
     atomicStore(&cells[free_index].checksum, key_hash.checksum);
 }
 
@@ -160,6 +164,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let previous = cells[source_index].irradiance;
         let state = cells[source_index].sample_state;
+#if PTGI_MODE
+        let training = ray_work[2u * batch.size + local_index].a;
+        let sector = min(training.x, 3u);
+        let luminance = bitcast<f32>(training.y);
+        var observation = vec4<f32>(0.0);
+        observation[sector] = 4.0 * luminance;
+        let visits = min(f32(surface_cache_visit(state) + 1u), 16.0);
+        cache_guides[source_index] = mix(cache_guides[source_index], observation, 1.0 / visits);
+#endif
         let sample = safe_clamp_vec3_max(bitcast<vec3<f32>>(work.b.xyz), 64.0);
         let next = surface_cache_accumulate(previous, surface_cache_count(state), sample, params.history_limit);
         let endpoint = select(surface_cache_resolve(cells[source_index].filtered, previous, state, params.frame), next.rgb, surface_cache_count(state) == 0u);
