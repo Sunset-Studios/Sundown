@@ -20,7 +20,7 @@ fn cs(@builtin(local_invocation_index) lane: u32) {
         atomicStore(&compact[7],select(emissive_groups,0u,enabled));atomicStore(&compact[8],1u);atomicStore(&compact[9],1u);
         atomicStore(&compact[10],select(0u,emissive_groups,enabled));atomicStore(&compact[11],1u);atomicStore(&compact[12],1u);
         let witness_groups = dense_groups >> (2u * (max(batch.cache_mode, 3u) - 3u));
-        atomicStore(&compact[13], select(0u, witness_groups, enabled && batch.cache_mode > 2u));atomicStore(&compact[14], 1u);atomicStore(&compact[15], 1u);
+        atomicStore(&compact[13], select(0u, witness_groups, enabled && far_count > 32u && batch.cache_mode > 2u));atomicStore(&compact[14], 1u);atomicStore(&compact[15], 1u);
     }
     let pad = count + lane;
     if pad < min(batch.size,shade_groups * 128u) {ray_work[2u * batch.size + pad].trace_index = INVALID_IDX;}

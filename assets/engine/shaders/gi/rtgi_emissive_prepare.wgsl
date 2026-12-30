@@ -286,15 +286,29 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                         }
                         let i = rtgi_emitter_cell_sequence(layer, cell - grid, search_radius);
                         let key = rtgi_emitter_key(cell, width);
+                        let tag = rtgi_emitter_exact_tag(cell, width, key);
                         var bucket = INVALID_IDX;
-                        for (var probe = 0u; probe < RTGI_EMITTER_HASH_PROBES; probe++) {
-                            let candidate = rtgi_emitter_bucket(key, probe);
-                            let tag = ray_work[buckets + candidate + 1u].b.x;
-                            if tag == key {
-                                bucket = candidate;
-                                break;
+                        let home = rtgi_emitter_home(key);
+                        let heads = rtgi_emitter_heads(arrayLength(&ray_work));
+                        let head_record = ray_work[heads + (home >> 3u)];
+                        var link = select(head_record.a[home & 3u], head_record.b[home & 3u], (home & 4u) != 0u);
+                        // Every admitted cell has a collision-free descriptor
+                        // and belongs to precisely one home chain.
+                        while link != 0u {
+                            let candidate = (link - 1u) * 2u;
+                            let cell_meta = ray_work[buckets + candidate + 1u].b;
+                            if cell_meta.x == tag {
+                                var same = (tag & 0x80000000u) != 0u;
+                                if !same {
+                                    let first = emitters.lights[ray_work[buckets + candidate].a.x & 65535u];
+                                    same = rtgi_emitter_same_cell(first.position_radius.xyz, first.normal_area.w, cell, width);
+                                }
+                                if same {
+                                    bucket = candidate;
+                                    break;
+                                }
                             }
-                            if tag == 0u { break; }
+                            link = cell_meta.w;
                         }
                         if bucket == INVALID_IDX { continue; }
                         let max_radius = bitcast<f32>(ray_work[buckets + bucket + 1u].b.y);
@@ -302,6 +316,8 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                         let lo = cell_bounds[0];
                         let hi = cell_bounds[1];
                         let closest = clamp(position,lo,hi) - position;
+                        let farthest = max(abs(lo-position),abs(hi-position));
+                        let fully_supported = max(max(farthest.x,farthest.y),farthest.z) < 0.8999 * support_width;
                     // Reject the whole bucket only if no centroid can be
                     // supported, or no triangle can face the receiver.
                         if max(max(abs(closest.x),abs(closest.y)),abs(closest.z)) > support_width + 0.0001 {continue;}
@@ -322,6 +338,7 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                             if slot == 0u {
                                 break;
                             }
+                            if !rtgi_emitter_slot_may_face(slot,position,cell,width) {continue;}
                             let index = slot & 0xffffu;
                             let light = emitters.lights[index];
                             if local_only && !rtgi_near_emitter(light,position) {continue;}
@@ -334,10 +351,9 @@ fn rtgi_select_emitter_impl(position: vec3<f32>, normal: vec3<f32>, seed: u32, t
                             if dot(light.normal_area.xyz, delta) >= 0.0 || receiver_facing + select(0.0, light.position_radius.w, exact_geometry) <= 0.0 {
                                 continue;
                             }
-                            if rtgi_emitter_width(light.normal_area.w) != width || any(vec3<i32>(floor(center / width)) != cell) {
-                                continue;
-                            }
-                            let support = rtgi_emitter_support(delta, support_width);
+                            // Exact cell descriptors guarantee membership.
+                            var support = 1.0;
+                            if !fully_supported { support = rtgi_emitter_support(delta, support_width); }
                             if support == 0.0 { continue; }
                             let distance_sq = max(dot(delta, delta), 1e-6);
                             let direction = delta * inverseSqrt(distance_sq);

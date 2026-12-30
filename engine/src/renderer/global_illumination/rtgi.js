@@ -46,6 +46,9 @@ const far_receiver_fallback_shader = {
     compute: { path: "gi/rtgi_far_receiver.wgsl", defines: { RTGI_FAR_FALLBACK: true } },
   },
 };
+const source_trace_shader = {
+  pipeline_shaders: { compute: { path: "gi/src_source_trace.wgsl" } },
+};
 const shade_shader = { pipeline_shaders: { compute: { path: "gi/src_shade.wgsl" } } };
 
 /** Full-rate world-space Split Radiance Cascades with a recurrent multibounce cache. */
@@ -356,15 +359,55 @@ export class RTGI {
     this.merge_c0_pass = { shader_setup: merge_c0_shader, inputs: Array(5), outputs: Array(1) };
     this.far_visibility_dispatch_config = {
       name: "rtgi_far_visibility_dispatch",
-      size: 12,
+      size: 21,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     };
     this.far_visibility_dispatch_pass = {
       shader_setup: {
         pipeline_shaders: { compute: { path: "gi/rtgi_far_visibility_dispatch.wgsl" } },
       },
-      inputs: Array(4),
-      outputs: Array(2),
+      inputs: Array(6),
+      outputs: Array(4),
+    };
+    const source_usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
+    this.source_chart_config = {
+      name: "src_source_representatives",
+      size: 12 + PROBE_LIMITS[0] * (1 + 16 * 3),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
+    };
+    this.source_receiver_config = {
+      name: "src_source_receiver_geometry",
+      format: "r32uint",
+      width: 1,
+      height: 1,
+      usage: source_usage,
+    };
+    this.source_anchor_config = {
+      name: "src_source_anchors",
+      format: "rgba32uint",
+      width: 256,
+      height: PROBE_LIMITS[0] / 256,
+      usage: source_usage,
+    };
+    this.source_field_config = {
+      name: "src_source_field",
+      format: "r32uint",
+      width: 4096,
+      height: PROBE_LIMITS[0] / 256,
+      usage: source_usage,
+    };
+    const source_pass = (path, input_count, output_count) => ({
+      shader_setup: { pipeline_shaders: { compute: { path } } },
+      inputs: Array(input_count),
+      outputs: Array(output_count),
+    });
+    this.source_clear_pass = source_pass("gi/src_source_clear_charts.wgsl", 2, 1);
+    this.source_representative_pass = source_pass("gi/src_source_representative.wgsl", 15, 2);
+    this.source_anchor_pass = source_pass("gi/src_source_anchor.wgsl", 15, 2);
+    this.source_trace_pass = {
+      shader_setup: source_trace_shader,
+      inputs: Array(12),
+      outputs: Array(1),
     };
     this.far_pair_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_far_pair.wgsl" } } },
@@ -494,7 +537,7 @@ export class RTGI {
       inputs: Array(5),
       outputs: Array(1),
     };
-    this.shade_pass = { shader_setup: shade_shader, inputs: Array(13), outputs: Array(1) };
+    this.shade_pass = { shader_setup: shade_shader, inputs: Array(19), outputs: Array(1) };
 
     this.init_parent_passes = [0, 1, 2].map((level) => ({
       name: `rtgi_src_init_parent_${level}`,
@@ -631,7 +674,8 @@ export class RTGI {
     emissive_lights,
     draw_count,
     _hzb,
-    force_recreate = false
+    force_recreate = false,
+    source_geometry = null
   ) {
     if (draw_count <= 0 || width <= 0 || height <= 0) {
       this.reset();
@@ -665,6 +709,8 @@ export class RTGI {
     frame.index_buffer = index_buffer;
     frame.dense_lights = dense_lights;
     frame.emissive_lights = emissive_lights;
+    frame.source_geometry = source_geometry;
+    frame.transforms = _transforms;
 
     const pixel_count = width * height;
     this.indices_config.force = force_recreate;
@@ -1167,7 +1213,7 @@ export class RTGI {
       RenderPassFlags.Compute,
       {
         shader_setup: { pipeline_shaders: { compute: { path: "gi/src_far_witness_clear.wgsl" } } },
-        inputs: [frame.far_probe_witnesses],
+        inputs: [frame.far_probe_witnesses, this.radiance_cache.ray_work],
         outputs: [frame.far_probe_witnesses],
       },
       (g, f) => g.get_physical_pass(f.current_pass).dispatch(32, 11, 1)
@@ -1293,13 +1339,15 @@ export class RTGI {
       e.clearBuffer(g.get_physical_buffer(c0_demand).buffer);
       e.clearBuffer(g.get_physical_buffer(c0_args).buffer);
     });
-    this.far_visibility_dispatch_pass.inputs = [
-      this.radiance_cache.params,
-      this.radiance_cache.ray_work,
-      visibility_args,
-      fallback_args,
-    ];
-    this.far_visibility_dispatch_pass.outputs = [visibility_args, fallback_args];
+    this.source_chart_config.force = frame.force_recreate;
+    frame.source_charts = graph.create_buffer(this.source_chart_config);
+    const visibility = this.far_visibility_dispatch_pass;
+    visibility.inputs[0] = this.radiance_cache.params;
+    visibility.inputs[1] = visibility.outputs[2] = this.radiance_cache.ray_work;
+    visibility.inputs[2] = visibility.outputs[0] = visibility_args;
+    visibility.inputs[3] = visibility.outputs[1] = fallback_args;
+    visibility.inputs[4] = this.counters[0];
+    visibility.inputs[5] = visibility.outputs[3] = frame.source_charts;
     graph.add_pass(
       "rtgi_far_visibility_dispatch",
       RenderPassFlags.Compute,
@@ -1428,7 +1476,7 @@ export class RTGI {
       (g, f) =>
         g
           .get_physical_pass(f.current_pass)
-          .dispatch_indirect(g.get_physical_buffer(visibility_args), 0)
+          .dispatch_indirect(g.get_physical_buffer(visibility_args), 48)
     );
     this.far_resolve_pass.inputs = [
       this.radiance_cache.params,
@@ -1474,6 +1522,7 @@ export class RTGI {
           .get_physical_pass(f.current_pass)
           .dispatch_indirect(g.get_physical_buffer(fallback_args), 4)
     );
+    this.add_native_source_field(graph, frame, common, visibility_args);
     const resolve_c0 = this.resolve_c0_pass.inputs;
     resolve_c0[0] = this.hashmaps;
     resolve_c0[1] = this.probes;
@@ -1503,6 +1552,12 @@ export class RTGI {
     shade[10] = frame.emitter_influence;
     shade[11] = direct;
     shade[12] = this.radiance_cache.ray_work;
+    shade[13] = frame.emissive_lights;
+    shade[14] = frame.source_anchors;
+    shade[15] = frame.source_field;
+    shade[16] = frame.source_receiver_geometry;
+    shade[17] = frame.source_charts;
+    shade[18] = frame.albedo;
     graph.add_pass(
       "rtgi_src_shade",
       RenderPassFlags.Compute,
@@ -1517,6 +1572,79 @@ export class RTGI {
     pressure.outputs[0] = frame.capacity;
     graph.add_pass("rtgi_src_capacity_upper_pressure", RenderPassFlags.Compute, pressure, (g, f) =>
       g.get_physical_pass(f.current_pass).dispatch(1, 1, 1)
+    );
+  }
+
+  add_native_source_field(graph, frame, common, args) {
+    const geometry = frame.source_geometry;
+    const representatives = frame.source_charts;
+    this.source_receiver_config.width = this.raw_config.width;
+    this.source_receiver_config.height = this.raw_config.height;
+    this.source_receiver_config.force =
+      this.source_anchor_config.force =
+      this.source_field_config.force =
+        frame.force_recreate;
+    const receiver_geometry = graph.create_image(this.source_receiver_config);
+    const anchors = graph.create_image(this.source_anchor_config);
+    const field = graph.create_image(this.source_field_config);
+    frame.source_receiver_geometry = receiver_geometry;
+    frame.source_field = field;
+    frame.source_anchors = anchors;
+    frame.source_hashmaps = this.hashmaps;
+    frame.source_probes = this.probes;
+
+    const clear = this.source_clear_pass;
+    clear.inputs[0] = this.counters[0];
+    clear.inputs[1] = clear.outputs[0] = representatives;
+    graph.add_pass("src_source_clear_charts", RenderPassFlags.Compute, clear, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(args), 72)
+    );
+    const rep = this.source_representative_pass;
+    rep.inputs[0] = frame.depth;
+    rep.inputs[1] = frame.normal;
+    rep.inputs[2] = frame.motion;
+    rep.inputs[3] = this.hashmaps;
+    rep.inputs[4] = this.probes;
+    rep.inputs[5] = this.radiance_cache.params;
+    rep.inputs[6] = frame.emitter_influence;
+    rep.inputs[7] = rep.outputs[0] = representatives;
+    rep.inputs[8] = geometry.visibility_entity_image;
+    rep.inputs[9] = geometry.visibility_surface_image;
+    rep.inputs[10] = frame.transforms;
+    rep.inputs[11] = geometry.meshlet_buffer;
+    rep.inputs[12] = geometry.meshlet_vertex_buffer;
+    rep.inputs[13] = geometry.meshlet_triangle_buffer;
+    rep.inputs[14] = rep.outputs[1] = receiver_geometry;
+    graph.add_pass("src_source_representative", RenderPassFlags.Compute, rep, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(args), 60)
+    );
+    const anchor = this.source_anchor_pass;
+    anchor.inputs[0] = this.probes;
+    anchor.inputs[1] = frame.world_anchors;
+    anchor.inputs[2] = anchor.outputs[1] = representatives;
+    anchor.inputs[3] = this.counters[0];
+    anchor.inputs[4] = frame.depth;
+    anchor.inputs[5] = frame.normal;
+    anchor.inputs[6] = frame.motion;
+    anchor.inputs[7] = frame.albedo;
+    anchor.inputs[8] = geometry.visibility_entity_image;
+    anchor.inputs[9] = geometry.visibility_surface_image;
+    anchor.inputs[10] = frame.transforms;
+    anchor.inputs[11] = geometry.meshlet_buffer;
+    anchor.inputs[12] = geometry.meshlet_vertex_buffer;
+    anchor.inputs[13] = geometry.meshlet_triangle_buffer;
+    anchor.inputs[14] = anchor.outputs[0] = anchors;
+    graph.add_pass("src_source_anchor", RenderPassFlags.Compute, anchor, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch_indirect(g.get_physical_buffer(args), 72)
+    );
+    const trace = this.source_trace_pass;
+    for (let i = 0; i < 10; i++) trace.inputs[i] = common[i];
+    trace.inputs[10] = anchors;
+    trace.inputs[11] = trace.outputs[0] = field;
+    graph.add_pass("src_source_trace", RenderPassFlags.Compute, trace, (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch_indirect(g.get_physical_buffer(representatives), PROBE_DISPATCH_OFFSET)
     );
   }
 

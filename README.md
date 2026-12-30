@@ -131,8 +131,12 @@ and report details.
   at half its radius, multiply intensity by `0.16 * radius * radius`.
   RTGI traces a hemisphere ray per visible pixel each frame. Nearby receivers share emissive
   triangle candidates within 6 m per axis (32 m for triangles of at least 3 m²)
+  using deterministic physical-cell admission and stable triangle identities,
   and test visibility independently, with extra samples
-  for bright emitters and newly exposed receivers. Multiple importance
+  for bright emitters and newly exposed receivers. For supported broad emissive
+  sources, a geometry-aware world-space visibility field supplies diffuse and
+  specular transport from the same source strata; larger source lists retain
+  the existing sampling paths. Multiple importance
   sampling combines those samples with hemisphere rays on both visible
   surfaces and cached bounces. Analytic lights are sampled by estimated
   contribution. World-space Split Radiance Cascades adjust camera LODs for

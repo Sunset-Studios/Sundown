@@ -16,12 +16,22 @@
 @group(1) @binding(9) var<storage, read> cells: array<SurfaceCacheCell>;
 @group(1) @binding(10) var emitter_influence: texture_2d<u32>;
 @group(1) @binding(11) var far_direct_texture: texture_2d<f32>;
-@group(1) @binding(12) var<storage,read> far_work: array<RTGIRayWork>;
+@group(1) @binding(12) var<storage,read> ray_work: array<RTGIRayWork>;
+@group(1) @binding(13) var<storage,read> emitters: EmissiveLightsBuffer;
+@group(1) @binding(14) var anchors: texture_2d<u32>;
+@group(1) @binding(15) var source_field: texture_2d<u32>;
+@group(1) @binding(16) var receiver_geometry: texture_2d<u32>;
+@group(1) @binding(17) var<storage,read> chart_words: array<u32>;
+@group(1) @binding(18) var albedo_texture: texture_2d<f32>;
 #include "gi/src_emitter_refinement.wgsl"
 
 #include "gi/surface_cache_lookup.wgsl"
 
 #include "gi/src_lookup.wgsl"
+#include "gi/src_source_common.wgsl"
+#include "gi/rtgi_far_receiver_common.wgsl"
+#include "gi/src_source_lookup.wgsl"
+#include "gi/src_source_diffuse.wgsl"
 
 // Atlas RGB and alpha carry the numerator and denominator of the same integral.
 fn src_atlas_tap(grid: vec3<i32>, key: u32, oct_local: vec2<f32>) -> vec4<f32> {
@@ -90,7 +100,7 @@ fn src_sample_emitter_footprint(pixel: vec2<i32>, size: vec2<u32>, position: vec
         let t = numerator / denominator;
         if t <= 0.0 { continue; }
         let sample = src_sample_lod(camera + ray * t, oct_local, key);
-        sum           += vec4<f32>(sample.rgb * sample.w, sample.w) * 0.25;
+        sum               += vec4<f32>(sample.rgb * sample.w, sample.w) * 0.25;
     }
     if sum.w <= 1e-6 { return src_sample_lod(position, oct_local, key); }
     return vec4<f32>(sum.rgb / sum.w,sum.w);
@@ -169,9 +179,13 @@ fn src_resolve(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
         estimate = src_blend_lod(estimate, hi, lod.blend);
     }
     let local_guide = src_decode_signed_radiance(receiver_samples[size.x * size.y + u32(pixel.y) * size.x + u32(pixel.x)]);
-    let far_count = far_work[rtgi_far_list_base(arrayLength(&far_work))].a.x;
+    let far_count = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x;
     var far = vec4<f32>(0.0);
-    if far_count > 0u && far_count <= RTGI_FAR_LIST_CAP {far = textureLoad(far_direct_texture,pixel,0);}
+    if far_count > 0u && far_count <= SRC_SOURCE_CAP {
+        let source_receiver = FarReceiver(raster_position,normal,receiver.normal,motion.z,max(-textureLoad(albedo_texture,pixel,0).a,0.0),true,receiver.planar);
+        src_source_build_taps(pixel,size,source_receiver);
+        if tap_count > 0u {far = vec4<f32>(source_resolve_radiance(source_receiver),1.0);}
+    } else if far_count > 0u && far_count <= RTGI_FAR_LIST_CAP {far = textureLoad(far_direct_texture,pixel,0);}
     let direct = select(vec3<f32>(0.0),far.rgb,far.w > 0.0 && (SRC_LIGHTING_VIEW == 0u || SRC_LIGHTING_VIEW == 2u || SRC_LIGHTING_VIEW == 6u));
     var irr = estimate.rgb;
     let support_weight = estimate.w;
