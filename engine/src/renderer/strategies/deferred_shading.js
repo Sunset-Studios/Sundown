@@ -756,7 +756,14 @@ export class DeferredShadingStrategy {
           emissive_lights,
           draw_count,
           main_hzb_image,
-          this.force_recreate
+          this.force_recreate,
+          {
+            visibility_entity_image,
+            visibility_surface_image,
+            meshlet_buffer,
+            meshlet_vertex_buffer,
+            meshlet_triangle_buffer,
+          }
         );
       } else {
         this.gi.reset();

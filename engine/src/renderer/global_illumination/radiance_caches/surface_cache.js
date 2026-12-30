@@ -18,10 +18,15 @@ const TRACE_WORKGROUP_SIZE = 64;
 // The pixel wavefront uses bounded batches and reuses their records for cache tracing.
 export const RTGI_PIXEL_BATCH_SIZE = 262144;
 // Each twelve-slot bucket spans two ray records in the reserved tail.
-const EMITTER_BUCKET_RECORDS = 8192;
+const EMITTER_BUCKET_RECORDS = 133120;
+const EMITTER_CELL_RECORDS = 131072;
+const EMITTER_HEAD_RECORDS = 2048;
 // One cell-bounds record per grid lets both trace modes skip empty neighborhoods.
 const EMITTER_RECORDS = EMITTER_BUCKET_RECORDS + 2 + 2048 + 4096 + 17 + 256 + 128;
 
+const emitter_bin_finalize_shader = {
+  pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin_finalize.wgsl" } },
+};
 const trace_shader = { pipeline_shaders: { compute: { path: "gi/rtgi_trace.wgsl" } } };
 const world_trace_shader = {
   pipeline_shaders: {
@@ -515,10 +520,20 @@ export class SurfaceRadianceCache {
       size: 0,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     };
+    this.emitter_next_config = {
+      name: "rtgi_emitter_next",
+      size: 65537,
+      usage: GPUBufferUsage.STORAGE,
+    };
+    this.bin_finalize = {
+      shader_setup: emitter_bin_finalize_shader,
+      inputs: Array(3),
+      outputs: Array(1),
+    };
     this.bin_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/rtgi_emissive_bin.wgsl" } } },
-      inputs: Array(6),
-      outputs: Array(1),
+      inputs: Array(7),
+      outputs: Array(2),
     };
     this.bin_emitters = (graph, frame_data) =>
       graph.get_physical_pass(frame_data.current_pass).dispatch(this.bin_groups, 1, 1);
@@ -539,7 +554,17 @@ export class SurfaceRadianceCache {
     this.upload = (graph, _frame_data, encoder) => {
       graph.get_physical_buffer(this.params).write_raw(this.params_data);
       const work = graph.get_physical_buffer(this.ray_work).buffer;
-      encoder.clearBuffer(work, work.size - EMITTER_RECORDS * RAY_WORDS * 4);
+      const recordBytes = RAY_WORDS * 4;
+      encoder.clearBuffer(
+        work,
+        work.size - EMITTER_RECORDS * recordBytes,
+        (EMITTER_RECORDS - EMITTER_BUCKET_RECORDS) * recordBytes
+      );
+      encoder.clearBuffer(
+        work,
+        work.size - EMITTER_HEAD_RECORDS * recordBytes,
+        EMITTER_HEAD_RECORDS * recordBytes
+      );
     };
     this.update_batch = new SurfaceCacheTraceBatch("surface_cache_update", 0, true);
     this.update_batch.set_size(CELL_COUNT / UPDATE_SLICES);
@@ -601,7 +626,19 @@ export class SurfaceRadianceCache {
     this.bin_pass.inputs[4] = this.materials.material_palette_buffer;
     this.bin_pass.inputs[5] = compact_transforms;
     graph.add_pass("surface_cache_upload_params", RenderPassFlags.GraphLocal, {}, this.upload);
+    const next = graph.create_buffer(this.emitter_next_config);
+    this.bin_pass.inputs[6] = this.bin_pass.outputs[1] = next;
     graph.add_pass("rtgi_emissive_bin", RenderPassFlags.Compute, this.bin_pass, this.bin_emitters);
+    this.bin_finalize.inputs = [this.bin_pass.inputs[0], this.ray_work, next];
+    this.bin_finalize.outputs[0] = this.ray_work;
+    this.bin_finalize.outputs[1] = next;
+    graph.add_pass(
+      "rtgi_emissive_bin_finalize",
+      RenderPassFlags.Compute,
+      this.bin_finalize,
+      (g, f) =>
+        g.get_physical_pass(f.current_pass).dispatch((EMITTER_HEAD_RECORDS * RAY_WORDS) / 64, 1, 1)
+    );
   }
 
   add_passes(graph, frame) {

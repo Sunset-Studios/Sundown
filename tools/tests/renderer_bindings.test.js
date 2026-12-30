@@ -749,41 +749,149 @@ test("RTGI far batch dispatch selects exactly one shader and preserves overflow 
     ${common}
     ${dispatch.replace(/^#include.*$/gm, "")}`;
   const records = 200000;
-  const work = new Uint32Array(records*8);
-  const list = records-8192-2-4096-2048-17;
+  const work = new Uint32Array(records * 8);
+  const bucketRecords = Number(common.match(/const RTGI_EMITTER_RECORDS = (\d+)u/)[1]);
+  const list = records - bucketRecords - 2 - 4096 - 2048 - 17;
   const executor = new WgslExec(new WgslParser().parse(source));
   for (const count of [0, 1, 128, 129]) {
-    work[list*8] = count;
+    work[list * 8] = count;
     const args = new Uint32Array(12);
-    executor.dispatchWorkgroups("cs", 1, { 1: { 0: new Uint32Array([0,1030,0,0]), 1: work, 2: args } });
+    executor.dispatchWorkgroups("cs", 1, {
+      1: { 0: new Uint32Array([0, 1030, 0, 0]), 1: work, 2: args },
+    });
     const far = count > 0 && count <= 128;
-    assert.deepEqual([...args], [far?0:2,1,1,far?2:0,1,1,far?0:17,1,1,far?17:0,1,1]);
+    assert.deepEqual(
+      [...args],
+      [far ? 0 : 2, 1, 1, far ? 2 : 0, 1, 1, far ? 0 : 17, 1, 1, far ? 17 : 0, 1, 1]
+    );
   }
 });
 
-test("RTGI visibility dispatch is zero for empty and overflowing source lists", () => {
-  const dir=new URL("../../assets/engine/shaders/gi/",import.meta.url);
-  const common=readFileSync(new URL("rtgi_emissive_common.wgsl",dir),"utf8");
-  const shader=readFileSync(new URL("rtgi_far_visibility_dispatch.wgsl",dir),"utf8");
-  const source=`
+test("RTGI native source routing preserves overflow and compacts reciprocal pairs", () => {
+  const dir = new URL("../../assets/engine/shaders/gi/", import.meta.url);
+  const common = readFileSync(new URL("rtgi_emissive_common.wgsl", dir), "utf8");
+  const shader = readFileSync(new URL("rtgi_far_visibility_dispatch.wgsl", dir), "utf8");
+  const source = `
     const INVALID_IDX=0xffffffffu;
     fn hash(x:u32)->u32{return x;}
     struct SurfaceCacheParams { resolution:vec2<u32> };
     struct RTGIRayWork { a:vec4<u32>,b:vec4<u32> };
+    struct SrcCounter { probe_count:u32, thread_dispatch_x:u32, probe_dispatch_x:u32, probe_dispatch_y:u32, probe_dispatch_z:u32 };
     ${common}
-    ${shader.replace(/^#include.*$/gm,"")}
+    ${shader.replace(/^#include.*$/gm, "")}
   `;
-  const records=20000,work=new Uint32Array(records*8);
-  const list=records-8192-2-4096-2048-17;
-  const executor=new WgslExec(new WgslParser().parse(source));
-  for(const count of [0,1,128,129]) {
-    work[list*8]=count;
-    const args=new Uint32Array(12),fallback=new Uint32Array(4).fill(0xffffffff);
-    executor.dispatchWorkgroups("cs",1,{1:{0:new Uint32Array([855,460]),1:work,2:args,3:fallback}});
-    const active=count>0&&count<=128;
-    assert.deepEqual([...args],[active?27:0,29,1,active?107:0,58,1,active?32:0,11,1,active?32:0,64,1]);
-    assert.deepEqual([...fallback],[0,0,1,1]);
+  const bucketRecords = Number(common.match(/const RTGI_EMITTER_RECORDS = (\d+)u/)[1]);
+  const records = bucketRecords + 20000,
+    work = new Uint32Array(records * 8);
+  const list = records - bucketRecords - 2 - 4096 - 2048 - 17,
+    pair = list - 256 - 128;
+  const executor = new WgslExec(new WgslParser().parse(source));
+  for (const count of [0, 1, 24, 32, 33, 128, 129]) {
+    work.fill(0);
+    work[list * 8] = count;
+    if (count === 24) {
+      work[pair * 8] = 2;
+      work[(pair + 1) * 8] = 1;
+      work[pair * 8 + 4] = 11;
+      work[(pair + 1) * 8 + 4] = 10;
+    }
+    const args = new Uint32Array(21),
+      fallback = new Uint32Array(4).fill(0xffffffff),
+      charts = new Uint32Array(12);
+    const c0 = new Uint32Array([123, 2, 62, 2, 1]);
+    executor.dispatchWorkgroups("cs", 1, {
+      1: {
+        0: new Uint32Array([855, 460]),
+        1: work,
+        2: args,
+        3: fallback,
+        4: c0,
+        5: charts,
+      },
+    });
+    const native = count > 0 && count <= 32,
+      legacy = count > 32 && count <= 128;
+    assert.deepEqual(
+      [...args],
+      [
+        legacy ? 27 : 0,
+        29,
+        1,
+        legacy ? 107 : 0,
+        58,
+        1,
+        legacy ? 32 : 0,
+        11,
+        1,
+        legacy ? 32 : 0,
+        64,
+        1,
+        legacy ? 27 : 0,
+        29,
+        1,
+        native ? 107 : 0,
+        58,
+        1,
+        native ? 2 : 0,
+        1,
+        1,
+      ]
+    );
+    assert.deepEqual([...fallback], [0, 0, 1, 1]);
+    assert.equal(charts[0], 123);
+    assert.deepEqual([...charts.slice(8, 11)], [native ? 62 : 0, 2, 1]);
+    if (native) {
+      assert.equal(work[(pair + 127) * 8 + 3], count === 24 ? 23 : count);
+      assert.equal(work[pair * 8 + 3], count === 24 ? 2 : 1);
+    }
   }
+});
+
+test("SRC source field packs independent sixteen-stratum masks", () => {
+  const src = readFileSync("assets/engine/shaders/gi/src_source_common.wgsl", "utf8");
+  const mask = src.slice(
+    src.indexOf("fn src_source_mask"),
+    src.indexOf("fn src_source_anchor_normal")
+  );
+  const source = `${mask}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    @compute @workgroup_size(1) fn check(){
+      let packed=0x8001005au;
+      result[0]=src_source_mask(packed,0u);
+      result[1]=src_source_mask(packed,1u);
+      result[2]=src_source_mask(packed,30u);
+      result[3]=src_source_mask(packed,31u);
+      result[4]=src_source_mask(0xffffffffu,3u);
+      result[5]=src_source_mask(0u,4u);
+    }`;
+  const result = new Uint32Array(6);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [90, 32769, 90, 32769, 65535, 0]);
+});
+
+test("SRC source chart records and atlas slots are disjoint at full capacity", () => {
+  const chart = readFileSync("assets/engine/shaders/gi/src_source_chart_common.wgsl", "utf8");
+  const common = readFileSync("assets/engine/shaders/gi/src_source_common.wgsl", "utf8");
+  const layout = chart.slice(0, chart.indexOf("fn src_chart_normal"));
+  const coord = common.slice(
+    common.indexOf("fn src_source_coord"),
+    common.indexOf("fn src_source_mask")
+  );
+  const source = `const SRC_SOURCE_CAP=32u; const SRC_SOURCE_COLS=256u;
+    ${layout}
+${coord}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    @compute @workgroup_size(1) fn check(){
+      result[0]=src_chart_primary(0u);
+      result[1]=src_chart_record(0u,15u);
+      result[2]=src_chart_primary(1u);
+      result[3]=src_chart_record(65535u,15u);
+      let c=src_source_coord(65535u,31u);
+      result[4]=u32(c.x); result[5]=u32(c.y);
+    }`;
+  const result = new Uint32Array(6);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [12, 58, 61, 12 + 65536 * 49 - 3, 4095, 255]);
 });
 
 test("SRC far witness atlas maps all upper cascade slots without aliasing", () => {
@@ -1176,11 +1284,13 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
     fn vertex_position(p: vec3<f32>) -> vec3<f32> { return p; }
     fn transform_local_point_from_instance(t: u32, p: vec3<f32>) -> vec3<f32> { return p; }
     fn safe_normalize(v: vec3<f32>) -> vec3<f32> { return v / max(length(v), 1e-12); }
-    struct Lights { lights: array<Light, 3> }
+    struct Lights { lights: array<Light, 4> }
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
-    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+    ${prepare
+      .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
+      .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
@@ -1198,7 +1308,8 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
       result[0] = f32(choice.index);
       result[1] = choice.weight / choice.total;
       result[2] = choice.hit_density / choice.total;
-      emitters.lights[1] = Light(hit.a, vec4<f32>(up * 14.0, 0.0), vec4<f32>(-up, 19.2), vec4<f32>(1.0));
+      emitters.lights[1].triangle = vec4<u32>(4u);
+      emitters.lights[3] = Light(hit.a, vec4<f32>(up * 14.0, 0.0), vec4<f32>(-up, 19.2), vec4<f32>(1.0));
       let before = rtgi_select_emitter(vec3<f32>(-0.001, 0.0, 0.0), up, 0u, hit, up, true, false, false, false);
       let after = rtgi_select_emitter(vec3<f32>(0.001, 0.0, 0.0), up, 0u, hit, up, true, false, false, false);
       result[3] = before.hit_support;
@@ -1217,10 +1328,16 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   tail.fill(0x7fffffff, 0, 3);
   tail.fill(0x80000000, 4, 7);
   tail.copyWithin(words, 0, words);
-  tail.fill(0x01000000, 2 * words, 3 * words + 3);
-  tail[2 * words] = 1;
-  tail[3 * words + 3] = 2;
-  tail[3 * words + 4] = 1; // Cell tag with the deterministic hash stub.
+  work[work.length - 2048 * words] = 1; // home 0 -> descriptor 0
+  tail[2 * words] = 0x000d0001;
+  tail[2 * words + 1] = 0x000d0002;
+  tail[3 * words + 4] = 0xa0080200; // reversible cell (0,0,0), fine grid // Cell tag with the deterministic hash stub.
+  // A separate large-grid descriptor in the same home. The shader test
+  // sets the distinct large-grid emitter for its next query.
+  tail[3 * words + 7] = 2;
+  tail[4 * words] = 0x000d0003;
+  tail[5 * words + 4] = 0xe0080200;
+
   const result = new Float32Array(8);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_candidates", 1, {
     0: { 0: work, 1: result },
@@ -1236,15 +1353,16 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   const nativeStructs = prepare
     .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
-      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "");
+    .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "");
   const nativeSelector = prepare
     .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
     .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
-      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
-    .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)");
-  const enabled = (wgsl) => wgsl
     .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
-    .replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
+    .replaceAll("firstTrailingBit(remaining)", "test_trailing_bit(remaining)");
+  const enabled = (wgsl) =>
+    wgsl
+      .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")
+      .replace(/^#(?:if RTGI_WORLD_SHARED_EMITTERS|endif).*$/gm, "");
   const sharedSource = source
     .replace(
       "const INVALID_IDX = 0xffffffffu;",
@@ -1298,16 +1416,24 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
   // Include a real nearby non-degenerate triangle, whose solid-angle
   // conditional PDF and local transfer fraction must survive sharing.
   const variedSource = sharedSource
-    .replace("fn hash(x: u32) -> u32 { return 0u; }", `
+    .replace(
+      "fn hash(x: u32) -> u32 { return 0u; }",
+      `
       fn hash(x: u32) -> u32 { return 0u; }
       fn rng(x: u32) -> u32 { return ((x * 1664525u + 1013904223u) >> 8u) & 65535u; }
       struct TestParams { max_ray_length: f32 }
       var<private> params: TestParams;
-    `)
-    .replace("fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }", "fn uint_to_normalized_float(x: u32) -> f32 { return f32(x) / 65536.0; }")
+    `
+    )
+    .replace(
+      "fn uint_to_normalized_float(x: u32) -> f32 { return 0.0; }",
+      "fn uint_to_normalized_float(x: u32) -> f32 { return f32(x) / 65536.0; }"
+    )
     .replace("hash(seed + i * RTGI_EMITTER_SLOTS + j)", "rng(seed + i * RTGI_EMITTER_SLOTS + j)")
     .replace("hash(seed + candidate.ordinal)", "rng(seed + candidate.ordinal)")
-    .replace(/@compute @workgroup_size\(1\) fn check_candidates\(\) \{[\s\S]*$/, `
+    .replace(
+      /@compute @workgroup_size\(1\) fn check_candidates\(\) \{[\s\S]*$/,
+      `
       @compute @workgroup_size(1) fn check_varied() {
         let up = vec3<f32>(0.0, 1.0, 0.0);
         params.max_ray_length = 128.0;
@@ -1337,7 +1463,8 @@ test("RTGI primary emission uses the full candidate distribution even when anoth
         result[1] = f32(selected_mask);
         result[2] = shared_candidates[0].solid_angle;
         result[3] = shared_candidates[0].local_fraction;
-      }`);
+      }`
+    );
   const variedResult = new Float32Array(4);
   new WgslExec(new WgslParser().parse(variedSource)).dispatchWorkgroups("check_varied", 1, {
     0: { 0: work, 1: variedResult },
@@ -1370,7 +1497,9 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
     var<private> emitters: Lights;
     fn emissive_projected_area(l: Light, dir: vec3<f32>, d: f32) -> f32 { return 1.0; }
     ${common}
-    ${prepare.slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample")).replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
+    ${prepare
+      .slice(prepare.indexOf("struct EmitterChoice"), prepare.indexOf("fn rtgi_extra_sample"))
+      .replace(/#if RTGI_WORLD_SHARED_EMITTERS[\s\S]*?#endif/g, "")
       .replace(/#if RTGI_FAR_DIRECT[\s\S]*?#endif/g, "")}
     ${prepare
       .slice(prepare.indexOf("fn rtgi_emitter_row"), prepare.indexOf("@compute"))
@@ -1401,7 +1530,7 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
       result[13] = rtgi_emitter_support(vec3<f32>(0.0,18.1,0.0),rtgi_emitter_support_width(6.0,true));
       result[14] = rtgi_emitter_support(vec3<f32>(0.0,17.1,0.0),rtgi_emitter_support_width(6.0,true));
     }`;
-  const records = 8192,
+  const records = Number(common.match(/const RTGI_EMITTER_RECORDS = (\d+)u/)[1]),
     words = 8;
   const row_words = 4096 * words;
   const membership_words = 2048 * words;
@@ -1413,8 +1542,9 @@ test("RTGI cache emitter PDF covers distant fine-grid lights without changing pi
   tail[1] = 0x7fffffff;
   tail[4] = tail[6] = 0x80000000;
   tail[5] = 0x80000000;
-  tail[2 * words] = 1;
-  tail[3 * words + 4] = 1;
+  work[work.length - 2048 * words] = 1; // home 0 -> descriptor 0
+  tail[2 * words] = 0x000d0001;
+  tail[3 * words + 4] = 0xa0080200; // reversible cell (0,0,0), fine grid
   const result = new Float32Array(15);
   new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("check_far", 1, {
     0: { 0: work, 1: result },
@@ -1961,7 +2091,19 @@ test("RTGI rotates three independent world-space streams and discards expired ob
     replayed.length = 0;
     order.length = 0;
     gi.bind_interval_history(graph, 13 * 11);
-    gi.add_deposit_merge_and_shade(graph, {world_parent_budgets:[0,1,2],world_dispatches:[0,1,2,3],world_packets:[0,1,2,3],native_counters:[0,1,2,3]});
+    gi.add_deposit_merge_and_shade(graph, {
+      world_parent_budgets: [0, 1, 2],
+      world_dispatches: [0, 1, 2, 3],
+      world_packets: [0, 1, 2, 3],
+      native_counters: [0, 1, 2, 3],
+      source_geometry: {
+        visibility_entity_image: "entity",
+        visibility_surface_image: "surface",
+        meshlet_buffer: "meshlets",
+        meshlet_vertex_buffer: "meshlet_vertices",
+        meshlet_triangle_buffer: "meshlet_triangles",
+      },
+    });
     assert.ok(order.indexOf("surface_cache_seed") > order.indexOf("rtgi_src_shade"));
     const start = Math.max(frame >= 8 ? 8 : 0, frame - 3);
     assert.deepEqual(
@@ -2947,7 +3089,7 @@ test("RTGI emissive cells with structured signed-coordinate aliases get differen
     return (x ^ (x >>> 16)) >>> 0;
   };
   const key_body = emissive
-    .slice(emissive.indexOf("fn rtgi_emitter_key("), emissive.indexOf("fn rtgi_emitter_bucket("))
+    .slice(emissive.indexOf("fn rtgi_emitter_key("), emissive.indexOf("fn rtgi_emitter_exact_tag("))
     .replace(/^fn rtgi_emitter_key[^\{]+/, "function key(cell, width)")
     .replace("bitcast<vec3<u32>>(cell)", "cell")
     .replace(/(0x[0-9a-f]+|\d+)u\b/g, "$1");
@@ -2970,62 +3112,75 @@ test("RTGI emissive cells with structured signed-coordinate aliases get differen
   assert.ok(keys.every((k) => k !== 0));
   assert.notEqual(keys[4], key(cells[4], 32) >>> 0);
   const prepare = readFileSync(new URL("gi/rtgi_emissive_prepare.wgsl", shader_dir), "utf8");
-  assert.match(prepare, /let tag = ray_work\[buckets \+ candidate \+ 1u\]\.b\.x/);
-  assert.match(prepare, /if tag == key/);
-  assert.match(prepare, /if tag == 0u/);
+  assert.match(prepare, /rtgi_emitter_home\(key\)/);
+  assert.match(
+    prepare,
+    /rtgi_emitter_same_cell\(first.position_radius.xyz,\s*first.normal_area.w,\s*cell,\s*width\)/
+  );
+  assert.match(prepare, /link\s*=\s*cell_meta.w/);
 });
 
-test("RTGI emissive bucket collision and weak CAS keep distinct cell reservations reachable", () => {
-  const source = readFileSync(
-    new URL("../../assets/engine/shaders/gi/rtgi_emissive_bin.wgsl", import.meta.url),
-    "utf8"
-  );
-  // Execute actual insertion control flow with an intentionally shared starting
-  // bucket and a spurious CAS failure to test the early-empty lookup invariant.
-  const s = source.slice(
-    source.indexOf("    var start = INVALID_IDX;"),
-    source.indexOf("    // Bound every triangle")
-  );
-  assert.ok(s.includes("atomicCompareExchangeWeak"));
-  const body = s
-    .replace(
-      "let base = arrayLength(&reservoirs) - RTGI_EMITTER_RECORDS * RTGI_EMITTER_RECORD_WORDS;",
-      "let base = 0;"
-    )
-    .replace("atomicCompareExchangeWeak(&reservoirs[tag], 0u, key)", "cas(tag,key)")
-    .replace("if start == INVALID_IDX { return; }", "return start;")
-    .replace(/(\d)u\b/g, "$1")
-    .replace(/if ([^\n{]+) \{/g, "if ($1) {");
-  const insert = runInNewContext(
-    `(function(key,cas,rtgi_emitter_bucket,RTGI_EMITTER_RECORD_WORDS,RTGI_EMITTER_TAG_WORD,RTGI_EMITTER_HASH_PROBES,INVALID_IDX) {${body}})`
-  );
-  const tags = new Map();
-  const attempts = [];
-  let fail = true;
-  const cas = (tag, key) => {
-    attempts.push(tag);
-    const old_value = tags.get(tag) || 0;
-    if (!old_value && fail && key === 17) {
-      fail = false;
-      return { exchanged: false, old_value };
-    }
-    if (old_value) return { exchanged: false, old_value };
-    tags.set(tag, key);
-    return { exchanged: true, old_value };
+test("RTGI exact emitter-cell chains preserve collisions and rank ties", () => {
+  const dir = new URL("../../assets/engine/shaders/gi/", import.meta.url);
+  const bin = readFileSync(new URL("rtgi_emissive_bin.wgsl", dir), "utf8");
+  const common = readFileSync(new URL("rtgi_emissive_common.wgsl", dir), "utf8");
+  const finalize = readFileSync(new URL("rtgi_emissive_bin_finalize.wgsl", dir), "utf8");
+  assert.match(bin, /emitter_next\[index\]\s*=\s*atomicExchange/);
+  assert.match(finalize, /start\s*=\s*base\s*\+\s*allocated\s*\*\s*CELL_WORDS/);
+  assert.match(finalize, /rtgi_emitter_same_cell/);
+  assert.match(finalize, /rtgi_far_identity_before/);
+  assert.equal(Number(common.match(/const RTGI_EMITTER_CELL_CAP = (\d+)u/)[1]), 65536);
+  assert.equal(Number(common.match(/const RTGI_EMITTER_RECORDS = (\d+)u/)[1]), 2 * 65536 + 2048);
+  // Exact integer reference: same home and even identical hash keys are
+  // harmless, and 11/12/13 candidates have a stable physical cutoff.
+  const hash = (x) => {
+    x ^= x >>> 16;
+    x = Math.imul(x, 0x85ebca6b);
+    x ^= x >>> 13;
+    x = Math.imul(x, 0xc2b2ae35);
+    return (x ^ (x >>> 16)) >>> 0;
   };
-  const bucket = (_key, probe) => 2 * probe;
-  const allocate = (key) => insert(key, cas, bucket, 8, 12, 8, 0xffffffff);
-  assert.equal(allocate(17), 0);
-  assert.deepEqual(attempts, [12, 12]);
-  assert.equal(allocate(39), 16);
-  assert.equal(allocate(17), 0);
-  assert.equal(tags.get(12), 17);
-  assert.equal(tags.get(28), 39);
-  // Persistent spurious failures must not allow insertion past an empty tag.
-  assert.equal(
-    insert(55, () => ({ exchanged: false, old_value: 0 }), bucket, 8, 12, 8, 0xffffffff),
-    0xffffffff
-  );
+  const seed = (t) => {
+    const h = hash(t[0] ^ hash(t[1] ^ hash(t[2] ^ hash(t[3]))));
+    return (((h & 0xff0000) << 8) | ((h & 0xff000000) >>> 8) | (h & 65535)) >>> 0;
+  };
+  const lex = (a, b) => {
+    for (let i = 0; i < 4; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  };
+  const source = [];
+  let next = 0;
+  for (let cell = 0; cell < 20; cell++)
+    for (let i = 0; i < 11 + (cell % 3); i++) {
+      let id;
+      do {
+        const j = ++next;
+        id = [cell, j * 3, j * 3 + 1, j * 3 + 2];
+      } while (seed(id) >>> 24 !== 0x91);
+      source.push({ cell, home: 0, tag: 1, id });
+    }
+  const collect = (order) => {
+    const cells = new Map();
+    for (const e of order) {
+      if (!cells.has(e.cell)) cells.set(e.cell, []);
+      cells.get(e.cell).push(e.id);
+    }
+    return [...cells.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([c, ids]) => [c, ids.sort((a, b) => seed(b) - seed(a) || lex(a, b)).slice(0, 12)]);
+  };
+  const expected = collect(source);
+  assert.equal(expected.length, 20);
+  for (let i = 0; i < 8; i++)
+    assert.deepEqual(
+      collect(
+        source
+          .slice(i * 17)
+          .concat(source.slice(0, i * 17))
+          .reverse()
+      ),
+      expected
+    );
 });
 
 test("Hybrid reflection prepare and trace share the exact indirect dispatch buffer", () => {
@@ -3232,8 +3387,7 @@ test("SSR builds a current-depth nearest hierarchy with per-mip view dependencie
     {
       GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2 },
       RenderPassFlags: { Compute: 1 },
-      ssr_emissive_shader: {},
-      ssr_emissive_coarse_shader: {},
+      ssr_source_field_shader: {},
     }
   );
   const passes = [];
@@ -3450,4 +3604,36 @@ test("specular RC witness tags select only the source, reciprocal partner, or ge
       0,
     ]
   );
+});
+
+test("RTGI axial emitter slab rejects only proven backfaces", () => {
+  const common = readFileSync(
+    new URL("../../assets/engine/shaders/gi/rtgi_emissive_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const functions = common.slice(
+    common.indexOf("fn rtgi_emitter_slot_metadata("),
+    common.indexOf("// Convert the conditional area density")
+  );
+  const source = `
+    ${functions}
+    @group(0) @binding(0) var<storage,read_write> result:array<u32>;
+    @compute @workgroup_size(1) fn cs(){
+      let pos=vec3<f32>(-1.1, 2.0, 3.0);
+      let cell=vec3<i32>(-1,0,0);
+      let plus=rtgi_emitter_slot_metadata(17u,pos,vec3<f32>(1.0,0,0),6.0);
+      let minus=rtgi_emitter_slot_metadata(17u,pos,vec3<f32>(-1.0,0,0),6.0);
+      let general=rtgi_emitter_slot_metadata(17u,pos,vec3<f32>(0.7,0.7,0),6.0);
+      result[0]=plus&65535u;
+      result[1]=u32(rtgi_emitter_slot_may_face(plus,vec3<f32>(-2.0,2,3),cell,6.0));
+      result[2]=u32(rtgi_emitter_slot_may_face(plus,vec3<f32>(-0.5,2,3),cell,6.0));
+      result[3]=u32(rtgi_emitter_slot_may_face(minus,vec3<f32>(-2.0,2,3),cell,6.0));
+      result[4]=u32(rtgi_emitter_slot_may_face(minus,vec3<f32>(-0.5,2,3),cell,6.0));
+      result[5]=u32(rtgi_emitter_slot_may_face(general,vec3<f32>(-2.0,2,3),cell,6.0));
+      result[6]=u32(rtgi_emitter_slot_may_face(plus,pos,cell,6.0));
+      result[7]=u32(rtgi_emitter_slot_may_face(minus,pos,cell,6.0));
+    }`;
+  const result = new Uint32Array(8);
+  new WgslExec(new WgslParser().parse(source)).dispatchWorkgroups("cs", 1, { 0: { 0: result } });
+  assert.deepEqual([...result], [17, 0, 1, 1, 0, 1, 1, 1]);
 });

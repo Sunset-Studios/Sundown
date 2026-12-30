@@ -3,7 +3,13 @@ const RTGI_LARGE_EMITTER_CELL_SIZE = 32.0;
 const RTGI_CACHE_FINE_EMITTER_RADIUS = 3;
 const RTGI_EMITTER_SLOTS = 12u;
 const RTGI_EMITTER_RECORD_WORDS = 8u;
-const RTGI_EMITTER_RECORDS = 8192u;
+// Each admitted compact emitter can represent at most one distinct cell.
+// Reserve a descriptor per possible emitter, then one head per hash home.
+// Descriptor storage is sparse; only linked descriptors are reachable.
+const RTGI_EMITTER_CELL_CAP = 65536u;
+const RTGI_EMITTER_HOME_BUCKETS = 16384u;
+const RTGI_EMITTER_HEAD_RECORDS = 2048u;
+const RTGI_EMITTER_RECORDS = 133120u;
 const RTGI_FAR_LIST_CAP = 128u;
 const RTGI_FAR_LIST_RECORDS = 17u;
 const RTGI_FAR_VERTEX_RECORDS = 256u;
@@ -23,11 +29,9 @@ fn rtgi_far_reach(v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>, max_distance: f32
     return 1.0 - smoothstep(max_distance - 2.0,max_distance,farthest);
 }
 
-const RTGI_EMITTER_BUCKETS = RTGI_EMITTER_RECORDS / 2u;
-// The four words after the 12 ranked triangles are unused by the sampler.
-// One stores a nonzero cell key so unrelated cells cannot evict each other.
+// Four metadata words follow the ranked slots: tag, radius, centroid mask, next cell.
 const RTGI_EMITTER_TAG_WORD = RTGI_EMITTER_SLOTS;
-const RTGI_EMITTER_HASH_PROBES = 8u;
+
 
 // Two records immediately before the buckets. Bias signed coordinates into
 // unsigned order and invert minima so a zero clear makes both extrema empty.
@@ -82,10 +86,52 @@ fn rtgi_emitter_key(cell: vec3<i32>, width: f32) -> u32 {
     return hash(hash(c.x + 0x9e3779b9u) ^ hash(c.y + 0x85ebca6bu) ^ hash(c.z + 0xc2b2ae35u) ^ salt) | 1u;
 }
 
-fn rtgi_emitter_bucket(key: u32, probe: u32) -> u32 {
-    return ((hash(key) + probe) % RTGI_EMITTER_BUCKETS) * 2u;
+// Reversible signed 10-bit cell coordinates cover ordinary scenes. Use
+// an unambiguous exact tag when representable; larger coordinates retain
+// the hash tag and verify their representative's full physical cell.
+fn rtgi_emitter_exact_tag(cell: vec3<i32>, width: f32, key: u32) -> u32 {
+    if all(cell >= vec3<i32>(-512)) && all(cell <= vec3<i32>(511)) {
+        let c = vec3<u32>(cell + vec3<i32>(512));
+        return 0x80000000u | (u32(width == RTGI_LARGE_EMITTER_CELL_SIZE) << 30u) | (c.z << 20u) | (c.y << 10u) | c.x;
+    }
+    return key & 0x7fffffffu;
+}
+fn rtgi_emitter_home(key: u32) -> u32 {
+    return hash(key) % RTGI_EMITTER_HOME_BUCKETS;
+}
+fn rtgi_emitter_heads(records: u32) -> u32 {
+    return records - RTGI_EMITTER_HEAD_RECORDS;
+}
+fn rtgi_emitter_same_cell(position: vec3<f32>, area: f32, cell: vec3<i32>, width: f32) -> bool {
+    return rtgi_emitter_width(area) == width && all(vec3<i32>(floor(position / width)) == cell);
 }
 
+// Final slot metadata encodes an axial emitter's conservative
+// centroid slab. General normals always go through the exact test.
+// Keep the low 16-bit compact index and a nonzero validity bit.
+fn rtgi_emitter_slot_metadata(index: u32, position: vec3<f32>, normal: vec3<f32>, width: f32) -> u32 {
+    var code = 6u;
+    var slice = 0u;
+    for (var axis = 0u; axis < 3u; axis++) {
+        // Zero transverse components guarantee exact axial facing.
+        if normal[axis] != 0.0 && normal[(axis + 1u) % 3u] == 0.0 && normal[(axis + 2u) % 3u] == 0.0 {
+            code = axis * 2u + u32(normal[axis] < 0.0);
+            slice = min(15u,u32(fract(position[axis] / width) * 16.0));
+        }
+    }
+    return index | 0x10000u | (code << 17u) | (slice << 20u);
+}
+fn rtgi_emitter_slot_may_face(slot: u32, position: vec3<f32>, cell: vec3<i32>, width: f32) -> bool {
+    let code = (slot >> 17u) & 7u;
+    if code >= 6u {return true;}
+    let axis = code >> 1u;
+    let slice = (slot >> 20u) & 15u;
+    let start = f32(cell[axis]) * width;
+    let eps = abs(start) * 0.000001 + 0.001;
+    let lo = start + f32(slice) * width * 0.0625 - eps;
+    let hi = start + f32(slice + 1u) * width * 0.0625 + eps;
+    return select(position[axis] >= lo,position[axis] <= hi,(code & 1u) != 0u);
+}
 // Convert the conditional area density to solid angle before applying the
 // receiver's discrete triangle probability.
 fn rtgi_triangle_pdf(distance_sq: f32, facing: f32, area: f32) -> f32 {
