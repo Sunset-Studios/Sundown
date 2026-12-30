@@ -255,7 +255,7 @@ fn trace_sample_index(index: u32) -> u32 {
 fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
 #if PTGI_MODE
     if group.x == 0u && lane == 0u {
-        let has_emitters = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x != 0u;
+        let has_emitters = ray_work[ptgi_emitter_count_record(arrayLength(&ray_work))].sequence != 0u;
         let groups = select(0u, (batch.size + 63u) / 64u, has_emitters);
         emissive_dispatch[0] = groups;
         emissive_dispatch[1] = 1u;

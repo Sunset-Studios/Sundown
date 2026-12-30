@@ -19,20 +19,31 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     if index == 0u {
         emitter_next[RTGI_EMITTER_CELL_CAP] = 0u;
 #if PTGI_MODE
-        atomicStore(&reservoirs[rtgi_far_list_base(arrayLength(&reservoirs) / RTGI_EMITTER_RECORD_WORDS) * RTGI_EMITTER_RECORD_WORDS], emitters.header.light_count);
+        atomicStore(&reservoirs[ptgi_emitter_count_record(arrayLength(&reservoirs) / RTGI_EMITTER_RECORD_WORDS) * RTGI_EMITTER_RECORD_WORDS + 7u], emitters.header.light_count);
 #endif
     }
     if index >= min(65536u, min(emitters.header.light_count, arrayLength(&emitters.lights))) {
         return;
     }
     let light = emitters.lights[index];
-#if PTGI_MODE
-#else
     if light.normal_area.w >= 16.0 && light.radiance_weight.w >= 128.0 {
         let section = u32(vertex_section_index(vertex_buffer[light.triangle.y]));
         let material = material_params[material_palette[material_table_offset[light.triangle.x] + section]];
         if material.texture_flags1.x == 0.0 && material.texture_flags2.w == 0.0 {
             let list_base = rtgi_far_list_base(arrayLength(&reservoirs) / 8u) * 8u;
+#if PTGI_MODE
+            // Bounded top-K admission by flux and identity priority. Unselected
+            // emitters remain in the ordinary reflection estimator.
+            atomicAdd(&reservoirs[list_base], 1u);
+            let power = u32(clamp(128.0 + 8.0 * log2(light.radiance_weight.w), 1.0, 255.0));
+            let identity = rtgi_emitter_triangle_hash(light.triangle) & 255u;
+            var rank = (power << 24u) | (identity << 16u) | index;
+            for (var slot = 0u; slot < PTGI_REFLECTION_SOURCE_CAP; slot++) {
+                let old = atomicMax(&reservoirs[list_base + slot + 1u], rank);
+                rank = min(old, rank);
+                if rank == 0u { break; }
+            }
+#else
             let slot = atomicAdd(&reservoirs[list_base],1u);
             if slot < RTGI_FAR_LIST_CAP {
                 atomicStore(&reservoirs[list_base + slot + 1u],index);
@@ -47,9 +58,9 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                     atomicStore(&reservoirs[base + 8u + j],v2[j]);
                 }
             }
+#endif
         }
     }
-#endif
     let membership = arrayLength(&reservoirs) - (RTGI_EMITTER_RECORDS + RTGI_EMITTER_GRIDS + RTGI_EMITTER_MEMBERSHIP_RECORDS) * RTGI_EMITTER_RECORD_WORDS;
     let h = rtgi_emitter_triangle_hash(light.triangle);
     let b0 = h & RTGI_EMITTER_MEMBERSHIP_MASK;

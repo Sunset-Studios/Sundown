@@ -73,6 +73,11 @@ const ptgi_cache_emissive_shader = {
     },
   },
 };
+const ptgi_reflection_sources_shader = {
+  pipeline_shaders: {
+    compute: { path: "gi/rtgi_far_pair.wgsl", defines: { PTGI_MODE: true } },
+  },
+};
 const ptgi_tree_assign_shader = {
   pipeline_shaders: {
     compute: { path: "gi/ptgi_light_tree_build.wgsl", defines: { PTGI_TREE_ASSIGN: true } },
@@ -750,6 +755,11 @@ export class SurfaceRadianceCache {
       size: 65537,
       usage: GPUBufferUsage.STORAGE,
     };
+    this.reflection_sources = {
+      shader_setup: ptgi_reflection_sources_shader,
+      inputs: Array(3),
+      outputs: Array(1),
+    };
     this.tree_passes = ptgi_tree_shaders.map((shader_setup) => ({
       shader_setup,
       inputs: Array(2),
@@ -889,6 +899,15 @@ export class SurfaceRadianceCache {
         g.get_physical_pass(f.current_pass).dispatch((EMITTER_HEAD_RECORDS * RAY_WORDS) / 64, 1, 1)
     );
     if (this.ptgi) {
+      this.reflection_sources.inputs[0] = this.reflection_sources.outputs[0] = this.ray_work;
+      this.reflection_sources.inputs[1] = emissive_lights;
+      this.reflection_sources.inputs[2] = compact_transforms;
+      graph.add_pass(
+        "ptgi_reflection_sources",
+        RenderPassFlags.Compute,
+        this.reflection_sources,
+        (g, f) => g.get_physical_pass(f.current_pass).dispatch(1, 1, 1)
+      );
       const names = ["ptgi_tree_assign", "ptgi_tree_leaves", "ptgi_tree_root"];
       for (let i = 0; i < 3; i++) {
         const pass = this.tree_passes[i];

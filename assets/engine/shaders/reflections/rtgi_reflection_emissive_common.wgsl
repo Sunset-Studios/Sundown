@@ -50,9 +50,13 @@ fn reflection_far_partner(slot: u32) -> u32 {
 
 fn reflection_far_slot_weight(slot: u32, origin: vec3<f32>, roughness: f32, max_distance: f32) -> f32 {
     let partner = reflection_far_partner(slot);
-    if partner == INVALID_IDX {return reflection_far_weight(reflection_far_vertices(slot,origin),roughness,max_distance);}
-    let low = REFLECTION_SOURCE_MIN_ROUGHNESS;
-    let high = 0.16;
+    let ranked_sources = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.y > 65535u;
+    let low = select(REFLECTION_SOURCE_MIN_ROUGHNESS, PTGI_REFLECTION_MIN_ROUGHNESS, ranked_sources);
+    let high = select(0.16, 0.34, ranked_sources);
+    if partner == INVALID_IDX {
+        if ranked_sources { return reflection_far_weight_range(reflection_far_vertices(slot,origin),roughness,max_distance,low,high); }
+        return reflection_far_weight(reflection_far_vertices(slot,origin),roughness,max_distance);
+    }
     let weight = reflection_far_weight_range(reflection_far_vertices(slot,origin),roughness,max_distance,low,high);
     return min(weight,reflection_far_weight_range(reflection_far_vertices(partner,origin),roughness,max_distance,low,high));
 }

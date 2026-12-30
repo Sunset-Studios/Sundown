@@ -17,6 +17,11 @@ const ssr_resolve_shader_setup = {
   },
 };
 
+const ptgi_ssr_resolve_shader_setup = {
+  pipeline_shaders: {
+    compute: { path: "reflections/ssr_resolve.wgsl", defines: { PTGI_REFLECTION_SOURCE: true } },
+  },
+};
 const ssr_temporal_shader_setup = {
   pipeline_shaders: {
     compute: { path: "reflections/ssr_temporal.wgsl" },
@@ -81,6 +86,26 @@ const ssr_emissive_image_config = {
 };
 const ssr_source_field_shader = {
   pipeline_shaders: { compute: { path: "reflections/rtgi_reflection_source_field.wgsl" } },
+};
+const ptgi_emissive_samples_config = {
+  ...ssr_emissive_image_config,
+  name: "ptgi_reflection_samples",
+};
+const ptgi_emissive_coarse_config = {
+  ...ssr_emissive_image_config,
+  name: "ptgi_reflection_visibility",
+  format: "rgba32uint",
+};
+const ptgi_emissive_coarse_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "reflections/rtgi_reflection_emissive.wgsl",
+      defines: { REFLECTION_EMISSIVE_COARSE: true },
+    },
+  },
+};
+const ptgi_emissive_shader = {
+  pipeline_shaders: { compute: { path: "reflections/rtgi_reflection_emissive.wgsl" } },
 };
 const ssr_temporal_image_config = {
   name: "ssr_temporal",
@@ -171,6 +196,60 @@ export class SSR {
   batches = [];
   reflection_texture = null;
   emissive_pass = { shader_setup: ssr_source_field_shader, inputs: Array(17), outputs: Array(1) };
+
+  add_ptgi_emissives(graph, rtgi, width, height, depth, normal, motion, albedo, smra, force) {
+    const cache = rtgi.radiance_cache;
+    const frame = rtgi.frame;
+    const coarse_pass = (this.ptgi_coarse_pass ??= {
+      shader_setup: ptgi_emissive_coarse_shader,
+      inputs: Array(16),
+      outputs: Array(1),
+    });
+    const direct_pass = (this.ptgi_direct_pass ??= {
+      shader_setup: ptgi_emissive_shader,
+      inputs: Array(17),
+      outputs: Array(1),
+    });
+    const inputs = direct_pass.inputs;
+    inputs[0] = cache.params;
+    inputs[1] = cache.ray_work;
+    inputs[2] = frame.tlas_bounds;
+    inputs[3] = frame.tlas_info;
+    inputs[4] = frame.blas_nodes;
+    inputs[5] = frame.blas_directory;
+    inputs[6] = frame.compact_transforms;
+    inputs[7] = frame.index_buffer;
+    inputs[8] = cache.entity_index_lookup;
+    inputs[9] = frame.emissive_lights;
+    inputs[10] = depth;
+    inputs[11] = normal;
+    inputs[12] = motion;
+    inputs[13] = albedo;
+    inputs[14] = smra;
+    ptgi_emissive_coarse_config.width = Math.ceil(width / 12) * 7;
+    ptgi_emissive_coarse_config.height = Math.ceil(height / 12);
+    ptgi_emissive_coarse_config.force = force;
+    const coarse = graph.create_image(ptgi_emissive_coarse_config);
+    for (let i = 0; i < 15; i++) coarse_pass.inputs[i] = inputs[i];
+    coarse_pass.inputs[15] = coarse_pass.outputs[0] = coarse;
+    graph.add_pass("ptgi_reflection_visibility", RenderPassFlags.Compute, coarse_pass, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch(Math.ceil(width / 12), Math.ceil(height / 12), 1)
+    );
+    const half_width = Math.ceil(width / 2);
+    const half_height = Math.ceil(height / 2);
+    ptgi_emissive_samples_config.width = half_width;
+    ptgi_emissive_samples_config.height = half_height;
+    ptgi_emissive_samples_config.force = force;
+    const samples = graph.create_image(ptgi_emissive_samples_config);
+    inputs[15] = coarse;
+    inputs[16] = direct_pass.outputs[0] = samples;
+    graph.add_pass("ptgi_reflection_integrate", RenderPassFlags.Compute, direct_pass, (g, f) =>
+      g
+        .get_physical_pass(f.current_pass)
+        .dispatch(Math.ceil(half_width / 8), Math.ceil(half_height / 4), 1)
+    );
+    return samples;
+  }
 
   add_depth_pyramid(render_graph, width, height, depth_texture, force_recreate) {
     ssr_nearest_depth_config.width = Math.max(1, width >> 1);
@@ -280,23 +359,46 @@ export class SSR {
       );
     }
 
-    render_graph.add_pass(
-      `ssr_resolve_${ping_pong_frame}`,
-      RenderPassFlags.Compute,
-      {
-        inputs: [
-          ssr_raycast_texture,
-          gbuffer_normal,
+    const has_ptgi_sources = rtgi && rtgi.debug_level < 0 && rtgi.radiance_cache.ptgi;
+    const source_samples = has_ptgi_sources
+      ? this.add_ptgi_emissives(
+          render_graph,
+          rtgi,
+          width,
+          height,
           depth_texture,
-          gbuffer_smra,
-          lighting_history_texture,
+          gbuffer_normal,
           gbuffer_motion_emissive,
           gbuffer_albedo,
-          ssr_resolve_texture,
-        ],
-        outputs: [ssr_resolve_texture],
-        shader_setup: ssr_resolve_shader_setup,
-      },
+          gbuffer_smra,
+          force_recreate
+        )
+      : null;
+    const resolve_pass = has_ptgi_sources
+      ? (this.ptgi_resolve_pass ??= {
+          shader_setup: ptgi_ssr_resolve_shader_setup,
+          inputs: Array(9),
+          outputs: Array(1),
+        })
+      : (this.resolve_pass ??= {
+          shader_setup: ssr_resolve_shader_setup,
+          inputs: Array(8),
+          outputs: Array(1),
+        });
+    const resolve_inputs = resolve_pass.inputs;
+    resolve_inputs[0] = ssr_raycast_texture;
+    resolve_inputs[1] = gbuffer_normal;
+    resolve_inputs[2] = depth_texture;
+    resolve_inputs[3] = gbuffer_smra;
+    resolve_inputs[4] = lighting_history_texture;
+    resolve_inputs[5] = gbuffer_motion_emissive;
+    resolve_inputs[6] = gbuffer_albedo;
+    resolve_inputs[7] = resolve_pass.outputs[0] = ssr_resolve_texture;
+    if (has_ptgi_sources) resolve_inputs[8] = source_samples;
+    render_graph.add_pass(
+      has_ptgi_sources ? `ssr_resolve_ptgi_${ping_pong_frame}` : `ssr_resolve_${ping_pong_frame}`,
+      RenderPassFlags.Compute,
+      resolve_pass,
       (g, fd) => {
         const pass = g.get_physical_pass(fd.current_pass);
         pass.dispatch(Math.ceil(width / 8), Math.ceil(height / 8), 1);

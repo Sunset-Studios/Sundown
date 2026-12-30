@@ -1,6 +1,7 @@
 const SSR_MIRROR_ROUGHNESS = 0.05;
 const REFLECTION_SOURCE_CAP = 32u;
 const REFLECTION_SOURCE_MIN_ROUGHNESS = 0.08;
+const PTGI_REFLECTION_MIN_ROUGHNESS = 0.24;
 
 fn ssr_far_receiver_supported(normal: vec3<f32>, planar: bool) -> bool {
     return planar || normal.y >= 0.9;

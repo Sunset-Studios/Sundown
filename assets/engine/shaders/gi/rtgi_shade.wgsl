@@ -135,7 +135,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 #if PTGI_MODE
-    let has_emitters = ray_work[rtgi_far_list_base(arrayLength(&ray_work))].a.x != 0u;
+    let has_emitters = ray_work[ptgi_emitter_count_record(arrayLength(&ray_work))].b.w != 0u;
 #else
     let has_emitters = true;
 #endif
