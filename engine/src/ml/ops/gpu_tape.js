@@ -1,4 +1,5 @@
 import { Tensor } from "../math/tensor.js";
+import { attention_shape } from "../math/attention.js";
 import { MLOpType as Op, op_type_names } from "./op_types.js";
 
 export const GPU_TAPE_PARAM_WORDS = 32;
@@ -415,6 +416,87 @@ export class GPUTape {
         const cmd = command();
         cmd.words.set([a.offset, b.offset], 3);
         cmd.words[8] = b.tensor.shape.at(-1);
+        break;
+      }
+      case Op.ATTENTION:
+      case Op.ATTENTION_BACKWARD: {
+        const q = input(0),
+          k = input(1),
+          v = input(2);
+        const mask = p(4) < 0 ? null : input(4);
+        const bias = p(5) < 0 ? null : input(5);
+        const backward = type === Op.ATTENTION_BACKWARD;
+        const grad = backward ? input(6) : null;
+        const shape = attention_shape(
+          q.tensor,
+          k.tensor,
+          v.tensor,
+          p(3),
+          mask?.tensor,
+          bias?.tensor,
+          grad?.tensor
+        );
+        const { queries, keys, heads, head_width, value_head, batches } = shape;
+        const rows = queries * heads * batches;
+        const weights = this.allocate(rows * keys);
+        const initialize = (cmd) => {
+          cmd.words.set(
+            [
+              q.offset,
+              k.offset,
+              v.offset,
+              mask?.offset ?? 0,
+              bias?.offset ?? 0,
+              queries,
+              keys,
+              heads,
+              head_width,
+              value_head,
+              batches,
+            ],
+            3
+          );
+          cmd.words.set(
+            [
+              mask?.tensor.shape.length === 3 ? queries * keys : 0,
+              mask?.tensor.batch_size > 1 ? mask.tensor.size : 0,
+              bias?.tensor.shape.length === 3 ? queries * keys : 0,
+              bias?.tensor.batch_size > 1 ? bias.tensor.size : 0,
+            ],
+            14
+          );
+          cmd.words[22] = weights;
+          cmd.words[28] = Number(Boolean(mask)) | (Number(Boolean(bias)) << 1);
+          return cmd.words;
+        };
+        initialize(this.dispatch(43, rows, 0, rowwise));
+        if (!backward) {
+          initialize(this.dispatch(44, n, dst));
+          break;
+        }
+        const grad_k = input(7, "write");
+        const grad_v = input(8, "write");
+        const grad_bias = p(9) < 0 ? null : input(9, "write");
+        const score_grad = this.allocate(rows * keys);
+        const g_words = initialize(this.dispatch(45, rows, 0, rowwise));
+        g_words[18] = grad.offset;
+        g_words[23] = score_grad;
+        const counts = [
+          n,
+          grad_k.tensor.batched_length,
+          grad_v.tensor.batched_length,
+          grad_bias?.tensor.batched_length ?? 0,
+        ];
+        const words = initialize(
+          this.dispatch(
+            46,
+            counts.reduce((a, b) => a + b),
+            dst
+          )
+        );
+        words.set([grad.offset, grad_k.offset, grad_v.offset, grad_bias?.offset ?? 0], 18);
+        words[23] = score_grad;
+        words.set(counts, 24);
         break;
       }
       case Op.SOFTMAX:

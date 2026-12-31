@@ -237,7 +237,8 @@ fn rtgi_extra_sample(pixel: vec2<i32>, normal: vec3<f32>, importance: f32) -> bo
         return true;
     }
     let prev = uv_to_coord(prev_uv, params.resolution);
-    return textureLoad(history_texture, prev, 0).w < 0.15 || dot(normal, textureLoad(prev_normal_texture, prev, 0).xyz) < 0.94;
+    let history_pixel = select(prev, prev / 2, params.primary_sampling == 3u);
+    return textureLoad(history_texture, history_pixel, 0).w < 0.15 || dot(normal, textureLoad(prev_normal_texture, prev, 0).xyz) < 0.94;
 }
 
 // Integrate the local visible fraction using fixed spherical quadrature.
@@ -557,7 +558,7 @@ fn rtgi_far_primary_suppression(traced:RTGIRayWork,origin:vec3<f32>) -> f32 {
 #if PTGI_PROPOSAL_BUILD
 @compute @workgroup_size(64)
 fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x < ptgi_packet_count(params.resolution.x, batch.start, batch.size) { ptgi_build_proposal(gid.x); }
+    if gid.x < ptgi_packet_count(ptgi_sample_resolution(params).x, batch.start, batch.size) { ptgi_build_proposal(gid.x); }
 }
 #else
 @compute @workgroup_size(BVH_TRAVERSAL_WORKGROUP_SIZE, 1, 1)
@@ -591,7 +592,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_i
     let receiver = ray_work[output_index];
     var result = RTGIRayWork(vec4<u32>(INVALID_IDX), vec4<u32>(0u, receiver.b.y, 0u, bitcast<u32>(1.0)));
     let index = batch.start + local_index;
-    let pixel = src_ray_pixel(index, params.resolution.x);
+    let pixel = ptgi_sample_pixel(index, params, batch);
     let traced = ray_work[local_index];
     let cache = CACHE_RAYS;
     let world = WORLD_PACKET;

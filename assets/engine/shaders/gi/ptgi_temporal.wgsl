@@ -6,7 +6,7 @@
 struct PtgiHistoryParams {
     history_valid: u32,
     history_limit: u32,
-    _pad0: u32,
+    sample_layout: u32,
     _pad1: u32,
 };
 
@@ -96,7 +96,7 @@ fn ptgi_reproject(uv: vec2<f32>, size: vec2<u32>, position: vec3<f32>, normal: v
         for (var j = 0u; j < 7u; j++) {
             let record = ptgi_unpack_sample(select(words[j & 3u], tail[j & 3u], j >= 4u));
             if record.w == 0.0 { continue; }
-            result[j]       += record * w;
+            result[j]           += record * w;
         }
     }
     for (var j = 0u; j < 7u; j++) {
@@ -134,8 +134,8 @@ fn ptgi_fresh_reconstruction(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f
             let kernel = select(0.5, 0.8, x == 0 || y == 0);
             let w = kernel * exp(-gap / tolerance);
             let rgb = max(ray.rgb, vec3<f32>(0.0));
-            sum         += rgb * w;
-            total         += w;
+            sum             += rgb * w;
+            total             += w;
         }
     }
     return max(sum / total, vec3<f32>(0.0));
@@ -149,7 +149,8 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     let current = textureLoad(current_texture, pixel, 0);
     let depth = textureLoad(depth_texture, pixel, 0).r;
     let normal_data = textureLoad(normal_texture, pixel, 0);
-    if current.w <= 0.0 || depth >= 1.0 || normal_data.w <= 0.0 {
+    let reject_missing = current.w <= 0.0 && params.sample_layout == 0u;
+    if reject_missing || depth >= 1.0 || normal_data.w <= 0.0 {
         textureStore(output_history, pixel, vec4<f32>(0.0));
         textureStore(output_moments, pixel, vec4<f32>(0.0));
         textureStore(output_block, pixel, vec4<u32>(0u));
@@ -161,21 +162,26 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     let position = visibility_reconstruct_corrected_position(uv, depth, motion.z, u32(frame_info.view_index));
     let normal = src_receiver(pixel, size, safe_normalize(normal_data.xyz), depth, position, depth_texture, motion_texture).normal;
     let samples = ptgi_reproject(uv + motion.xy * vec2<f32>(-0.5, 0.5), size, position, normal);
-    let color = ptgi_fresh_reconstruction(pixel, size, position, normal, max(current.rgb, vec3<f32>(0.0)));
+    let fresh = current.w > 0.0;
+    var color = vec3<f32>(0.0);
+    if fresh {
+        color = max(current.rgb, vec3<f32>(0.0));
+        color = ptgi_fresh_reconstruction(pixel, size, position, normal, color);
+    }
     let luma = ptgi_log_luminance(color);
-    var sum = vec4<f32>(color, 1.0);
+    var sum = vec4<f32>(color, f32(fresh));
     var mean_luma = luma;
     var deviation = 0.0;
-    var words = vec4<u32>(ptgi_pack_sample(vec4<f32>(color, 1.0)), 0u, 0u, 0u);
+    var words = vec4<u32>(ptgi_pack_sample(vec4<f32>(color, f32(fresh))), 0u, 0u, 0u);
     var tail = vec4<u32>(0u);
     let limit = min(max(params.history_limit, 1u) - 1u, 7u);
     for (var j = 0u; j < limit; j++) {
         let sample = samples[j];
         let sample_luma = ptgi_log_luminance(sample.rgb);
-        sum       += vec4<f32>(sample.rgb * sample.w, sample.w);
+        sum           += vec4<f32>(sample.rgb * sample.w, sample.w);
         let delta = sample_luma - mean_luma;
-        mean_luma   += delta * sample.w / sum.w;
-        deviation   += delta * (sample_luma - mean_luma) * sample.w;
+        mean_luma       += delta * sample.w / max(sum.w, 1e-6);
+        deviation       += delta * (sample_luma - mean_luma) * sample.w;
         if j < 3u {
             words[j + 1u] = ptgi_pack_sample(sample);
         } else if j < 6u {
@@ -185,7 +191,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(output_history, pixel, vec4<f32>(sum.rgb / max(sum.w, 1.0), sum.w));
     // Store variance directly, rather than two half-float moments whose
     // subtraction loses small deviations on bright receivers.
-    textureStore(output_moments, pixel, vec4<f32>(mean_luma, max(deviation / sum.w, 0.0), encode_octahedral_normalized(normal)));
+    textureStore(output_moments, pixel, vec4<f32>(mean_luma, max(deviation / max(sum.w, 1e-6), 0.0), encode_octahedral_normalized(normal)));
     textureStore(output_block, pixel, words);
     tail.w = bitcast<u32>(motion.z);
     textureStore(output_tail, pixel, tail);

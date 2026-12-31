@@ -22,7 +22,12 @@ export class HopAPIAdapter {
     return Layer.create(LayerType.INPUT, { capacity, batch_size }, parent);
   }
 
-  static set_input_channel_provider(source_layer_id, channel = DataChannel.INPUT, provider_or_kind = null, options = {}) {
+  static set_input_channel_provider(
+    source_layer_id,
+    channel = DataChannel.INPUT,
+    provider_or_kind = null,
+    options = {}
+  ) {
     const input_layer = Layer.get(source_layer_id);
     if (!input_layer || input_layer.type !== LayerType.INPUT) {
       throw new Error("Source layer is not an input layer");
@@ -36,6 +41,8 @@ export class HopAPIAdapter {
 
     if (type === LayerType.FULLY_CONNECTED) {
       layer = Layer.create(type, { output_size, ...options }, parent, params);
+    } else if (type === LayerType.MULTIHEAD_ATTENTION) {
+      layer = Layer.create(type, { ...options }, parent, params);
     }
 
     return layer;
@@ -66,9 +73,7 @@ export class HopAPIAdapter {
       throw new Error("Source layer is not an input layer");
     }
 
-    const input_tensor = data
-      ? Tensor.create(data, shape, batch_size, data.constructor)
-      : null;
+    const input_tensor = data ? Tensor.create(data, shape, batch_size, data.constructor) : null;
     const target_tensor = target_data
       ? Tensor.create(
           target_data,
@@ -99,7 +104,7 @@ export class HopAPIAdapter {
     }
 
     if (root) {
-      Layer.set_layer_context_property(root, 'optimizer', optimizer);
+      Layer.set_layer_context_property(root, "optimizer", optimizer);
     }
 
     return optimizer;
@@ -116,7 +121,7 @@ export class HopAPIAdapter {
 
   /**
    * Connects one layer to another layer
-   * 
+   *
    * @param {number} source_layer_id - ID of the layer to be connected
    * @param {number} target_layer_id - ID of the layer to connect to as a parent
    * @returns {boolean} True if the operation was successful
@@ -124,10 +129,10 @@ export class HopAPIAdapter {
   static connect_layer(source_layer_id, target_layer_id) {
     return Layer.connect(source_layer_id, target_layer_id);
   }
-  
+
   /**
    * Disconnects a layer from its parent
-   * 
+   *
    * @param {number} parent_id - ID of the parent layer
    * @param {number} layer_id - ID of the layer to disconnect
    * @returns {boolean} True if the operation was successful
@@ -138,17 +143,17 @@ export class HopAPIAdapter {
 
   /**
    * Disconnects a layer from all its parents
-   * 
+   *
    * @param {number} layer_id - ID of the layer to disconnect
    * @returns {boolean} True if the operation was successful
    */
   static disconnect_layer_from_all(layer_id) {
     return Layer.disconnect_all(layer_id);
   }
-  
+
   /**
    * Reorders a layer within its parent's children
-   * 
+   *
    * @param {number} layer_id - ID of the layer to reorder
    * @param {number} target_index - New index for the layer
    * @returns {boolean} True if the operation was successful

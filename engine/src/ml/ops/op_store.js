@@ -1,4 +1,5 @@
 import { Tensor } from "../math/tensor.js";
+import { attention_shape } from "../math/attention.js";
 import { MLOp, MLHop, MLOpParams, MLOpType, MLHopType } from "./op_types.js";
 import { FrameAllocator, RandomAccessAllocator } from "../../memory/allocator.js";
 import { HopAPIAdapter } from "./hop_api_adapter.js";
@@ -175,6 +176,53 @@ export class MLOpStore {
     this.params.add(grad_weights.id);
     this.notify_observers(op);
     return result;
+  }
+
+  scaled_dot_product_attention(q, k, v, heads = 1, { mask = null, bias = null } = {}) {
+    const shape = attention_shape(q, k, v, heads, mask, bias);
+    const result = Tensor.zeros([shape.queries, shape.value_width], shape.batches);
+    const op = this.ops.allocate();
+    op.type = MLOpType.ATTENTION;
+    op.result = result.id;
+    op.param_start = this.params.length;
+    op.param_count = 6;
+    this.params.add([q.id, k.id, v.id, heads, mask?.id ?? -1, bias?.id ?? -1]);
+    this.notify_observers(op);
+    return result;
+  }
+
+  scaled_dot_product_attention_backward(
+    q,
+    k,
+    v,
+    grad,
+    heads = 1,
+    { mask = null, bias = null } = {}
+  ) {
+    attention_shape(q, k, v, heads, mask, bias, grad);
+    const query = Tensor.zeros(q.shape, q.batch_size);
+    const key = Tensor.zeros(k.shape, k.batch_size);
+    const value = Tensor.zeros(v.shape, v.batch_size);
+    const bias_grad = bias ? Tensor.zeros(bias.shape, bias.batch_size) : null;
+    const op = this.ops.allocate();
+    op.type = MLOpType.ATTENTION_BACKWARD;
+    op.result = query.id;
+    op.param_start = this.params.length;
+    op.param_count = 10;
+    this.params.add([
+      q.id,
+      k.id,
+      v.id,
+      heads,
+      mask?.id ?? -1,
+      bias?.id ?? -1,
+      grad.id,
+      key.id,
+      value.id,
+      bias_grad?.id ?? -1,
+    ]);
+    this.notify_observers(op);
+    return { query, key, value, bias: bias_grad };
   }
 
   transpose(a) {

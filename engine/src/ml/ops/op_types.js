@@ -40,6 +40,8 @@ export const MLOpType = Object.freeze({
   DOT: 37,
   DENSE_BACKWARD: 38,
   LOGITS_LOSS: 39,
+  ATTENTION: 43,
+  ATTENTION_BACKWARD: 44,
 });
 
 // An enum of all supported high-level operations.

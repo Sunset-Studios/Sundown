@@ -115,7 +115,8 @@ fn prepare_ray(local_index: u32) -> u32 {
         receiver.normal = surface_cache_normal(cells[source_index].packed_normal);
         cell_level = u32(cells[source_index].key.w) >> 3u;
     } else {
-        pixel = src_ray_pixel(source_index, params.resolution.x);
+        pixel = ptgi_sample_pixel(source_index, params, batch);
+        source_index = u32(pixel.y) * params.resolution.x + u32(pixel.x);
         if any(vec2<u32>(pixel) >= params.resolution) {
             ray_work[local_index].a.x = RTGI_INACTIVE;
             return INACTIVE_BIN;
@@ -239,7 +240,7 @@ fn prepare_ray(local_index: u32) -> u32 {
 // Transpose complete 32-row bands to keep origins nearby within each sort.
 // Leave partial bands linear so even a short final batch is a permutation.
 fn trace_sample_index(index: u32) -> u32 {
-    let stride = params.resolution.x;
+    let stride = ptgi_sample_resolution(params).x;
     let band_size = stride * 32u;
     let base = index / band_size * band_size;
     if batch.cache_mode != 0u || base + band_size > batch.size {
@@ -261,7 +262,7 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
         emissive_dispatch[1] = 1u;
         emissive_dispatch[2] = 1u;
         if arrayLength(&emissive_dispatch) >= 6u {
-            emissive_dispatch[3] = select(0u, (ptgi_packet_count(params.resolution.x, batch.start, batch.size) + 63u) / 64u, has_emitters);
+            emissive_dispatch[3] = select(0u, (ptgi_packet_count(ptgi_sample_resolution(params).x, batch.start, batch.size) + 63u) / 64u, has_emitters);
             emissive_dispatch[4] = 1u;
             emissive_dispatch[5] = 1u;
         }

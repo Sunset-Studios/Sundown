@@ -210,7 +210,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Keep directional radiance unweighted until cascade integration.
     // Deferred lighting applies the visible pixel's albedo.
     if batch.cache_mode == 0u {
-        let pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
+        let pixel = ptgi_sample_pixel(batch.start + local_index, params, batch);
         if all(vec2<u32>(pixel) < params.resolution) {
             let radiance = min(bitcast<vec3<f32>>(shaded.b.xyz), vec3<f32>(65504.0));
 #if PTGI_MODE
@@ -238,7 +238,8 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(ray_output, pixel, vec4<f32>(select(vec3<f32>(0.0), base, valid), f32(valid)));
 #else
             let irradiance = safe_clamp_vec3_max(radiance * compensation + guided + local_guide, 65504.0);
-            textureStore(ray_output, pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), f32(valid)));
+            let output_pixel = src_ray_pixel(batch.start + local_index, ptgi_sample_resolution(params).x);
+            textureStore(ray_output, output_pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), f32(valid)));
 #endif
 #else
             textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x == RTGI_WORLD_DEFERRED)));

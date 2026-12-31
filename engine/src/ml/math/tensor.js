@@ -279,6 +279,16 @@ export class Tensor {
     return MLOps.softmax_backward(this, grad);
   }
 
+  /** Scaled dot-product attention over token-major query, key and value tensors. */
+  scaled_dot_product_attention(key, value, heads = 1, options = {}) {
+    return MLOps.scaled_dot_product_attention(this, key, value, heads, options);
+  }
+
+  /** Vector-Jacobian product for scaled dot-product attention. */
+  scaled_dot_product_attention_backward(key, value, grad, heads = 1, options = {}) {
+    return MLOps.scaled_dot_product_attention_backward(this, key, value, grad, heads, options);
+  }
+
   /**
    * Utility to fill a tensor with a specific value.
    *

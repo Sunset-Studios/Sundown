@@ -16,6 +16,7 @@ import { ReLU } from "./layers/relu.js";
 import { Tanh } from "./layers/tanh.js";
 import { Sigmoid } from "./layers/sigmoid.js";
 import { Softmax } from "./layers/softmax.js";
+import { MultiheadAttention } from "./layers/multihead_attention.js";
 
 import { deep_clone } from "../utility/object.js";
 import { log, warn } from "../utility/logging.js";
@@ -36,6 +37,7 @@ class LayerData {
   training_context = null;
   loss = null;
   logits_gradient = null;
+  attention_cache = null;
 }
 
 /**
@@ -76,6 +78,7 @@ export class Layer {
     Layer.register_handler(LayerType.INPUT, Input);
 
     Layer.register_handler(LayerType.FULLY_CONNECTED, FullyConnected);
+    Layer.register_handler(LayerType.MULTIHEAD_ATTENTION, MultiheadAttention);
 
     Layer.register_handler(LayerType.RELU, ReLU);
     Layer.register_handler(LayerType.TANH, Tanh);
@@ -264,6 +267,7 @@ export class Layer {
     Layer.all_layers.delete(id);
     Layer.roots.delete(id);
     layer.logits_gradient = null;
+    layer.attention_cache = null;
     layer.training_context = layer.params = layer.grad_params = layer.loss = null;
     layer.cached_input = layer.cached_output = layer.training_queue = null;
     layer.current_input_batch = layer.current_target_batch = null;

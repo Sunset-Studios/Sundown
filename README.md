@@ -158,6 +158,10 @@ and report details.
   and variance-guided wavelet filtering resolve the diffuse estimate.
   Mature world-space surface-cache cells guide the primary cosine samples
   with a fully supported and PDF-compensated directional proposal.
+  Experimental quarter-rate PTGI attention reconstruction is available via
+  `renderer.gi.ptgi.transformer=adaptive`; it remains disabled by default.
+  See [quarter-sampled PTGI research](.agents/docs/renderer/gi/ptgi_transformer.md)
+  for quality/performance tradeoffs.
   PTGI skips emitter preparation when the current frame has no emitters.
   A GPU-built Morton light hierarchy provides the source clusters for
   primary and cache-ray emitter sampling. Primary receiver tiles build a
@@ -205,6 +209,8 @@ and report details.
   Reset both from matched initial weights. Run `npm run test:example` and
   `npm run test:ml:gpu` to validate CPU gradients and native WebGPU parity. See
   [the ML backend guide](.agents/docs/ml/gpu.md) for integration and lifetime details.
+  Reusable masked scaled dot-product attention and trainable multihead attention
+  are supported by both CPU and resident WebGPU MLOps.
 
 ## Showcase
 

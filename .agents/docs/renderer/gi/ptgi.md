@@ -143,6 +143,13 @@ receiver and endpoint RGBA32Uint, guide R32Uint, secondary and resolved
 RGBA16Float. No extra history is allocated. The zero-emitter dispatch
 optimization is independent of this option and runs in default mode too.
 
+## Experimental quarter-rate attention
+The opt-in `renderer.gi.ptgi.transformer` control selects the adaptive research profile
+for sparse primary sampling and local attention. Default is `off`; the
+full-rate path and history budget are unchanged. The [quarter-rate
+attention research guide](ptgi_transformer.md) documents the exact ray lattice,
+reusable attention math, training, temporal ordering ablations and benchmarks.
+
 ## Source map and validation
 
 - `engine/src/renderer/global_illumination/ptgi.js`: strategy, trace queue,

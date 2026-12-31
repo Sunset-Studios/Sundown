@@ -1,3 +1,6 @@
+#include "ml/attention_common.wgsl"
+#include "ml/tape_attention.wgsl"
+
 // Packed tape parameters. All offsets address f32 elements in one arena.
 struct TapeParams {
     words: array<vec4<u32>, 8>,
@@ -205,6 +208,8 @@ fn elementwise(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups)
         case 36u: { values[dst] = values[a + arg(8u)]; }
         case 38u: { dense_backward(i, dst, a, b, c); }
         case 42u: { validate_value(i); }
+        case 44u: { values[dst + i] = attention_output(i); }
+        case 46u: { attention_gradient(i, dst); }
         case 41u: { values[dst + i] = values[dst + i] * values[a]; }
         default: {}
     }
@@ -298,6 +303,10 @@ fn rowwise(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) gro
         for (var i = lane; i < width; i = i + 64u) { total = total + values[a + i] * values[b + i]; }
         let result = sum_group(total, lane);
         if lane == 0u { values[arg(2u) + row] = result; }
+    } else if arg(0u) == 43u {
+        attention_weights(row, lane);
+    } else if arg(0u) == 45u {
+        attention_score_gradient(row, lane);
     } else {
         row_softmax(row, lane);
     }

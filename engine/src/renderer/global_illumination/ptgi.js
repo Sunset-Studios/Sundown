@@ -22,6 +22,14 @@ const ptgi_filter_second_shader = {
   },
 };
 
+const ptgi_transformer_adaptive_shader = {
+  pipeline_shaders: {
+    compute: {
+      path: "gi/ptgi_transformer_adaptive.wgsl",
+      defines: { PTGI_TRANSFORMER_TRAIN: true },
+    },
+  },
+};
 /** Full-resolution cosine path integration with a world-space multibounce cache. */
 export class PTGI {
   constructor() {
@@ -30,6 +38,7 @@ export class PTGI {
     this.batches = [];
     this.reuse_batches = [];
     this.spatial_reuse = null;
+    this.transformer = 0;
     this.debug_level = -1;
     this.accumulation = "denoised";
     this.history_index = 0;
@@ -41,6 +50,58 @@ export class PTGI {
       GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
     const image = (name) => ({ name, width: 0, height: 0, format: "rgba16float", usage });
     this.raw_config = image("ptgi_raw");
+    this.sparse_config = image("ptgi_sparse_primary");
+    this.sparse_debug_config = image("ptgi_sparse_debug");
+    this.sparse_debug_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_sparse_debug.wgsl" } } },
+      inputs: Array(3),
+      outputs: Array(1),
+    };
+    this.transformer_output_config = image("ptgi_transformer_output");
+    this.transformer_grad_config = {
+      name: "ptgi_transformer_gradients",
+      size: 10,
+      usage: GPUBufferUsage.STORAGE,
+    };
+    this.transformer_update_config = {
+      name: "ptgi_transformer_update_params",
+      size: 4,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    };
+    this.transformer_update_data = new Uint32Array(4);
+    this.transformer_adaptive_config = {
+      name: "ptgi_transformer_adaptive_model",
+      size: 156,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    };
+    this.transformer_adaptive_initial = new Float32Array(156);
+    for (let h = 0; h < 2; h++) {
+      for (let c = 0; c < 4; c++) this.transformer_adaptive_initial[h * 19 + c * 5] = 1;
+      this.transformer_adaptive_initial[h * 19 + 16] = h === 0 ? -3.68 : -0.88;
+      this.transformer_adaptive_initial[h * 19 + 17] = 0;
+      this.transformer_adaptive_initial[h * 19 + 18] = -1;
+    }
+    this.transformer_adaptive_update = {
+      shader_setup: {
+        pipeline_shaders: { compute: { path: "gi/ptgi_transformer_adaptive_update.wgsl" } },
+      },
+      inputs: Array(3),
+      outputs: Array(1),
+      b_force_keep_pass: true,
+    };
+    this.transformer_pass = {
+      shader_setup: ptgi_transformer_adaptive_shader,
+      inputs: Array(9),
+      outputs: Array(2),
+    };
+    this.transformer_upload = (g) =>
+      g.get_physical_buffer(this.transformer_model).write_raw(this.transformer_adaptive_initial);
+    this.transformer_update_upload = (g) =>
+      g
+        .get_physical_buffer(this.transformer_update_uniform)
+        .write_raw(this.transformer_update_data);
+    this.transformer_batches = [];
+    this.transformer_init = true;
     this.reuse_receivers_config = image("ptgi_reuse_receivers");
     this.reuse_receivers_config.format = "rgba32uint";
     this.reuse_guides_config = image("ptgi_reuse_guides");
@@ -166,7 +227,14 @@ export class PTGI {
     }
     this.width = width;
     this.height = height;
-    const use_spatial = CVarSystem.get(EngineCVars.Renderer.PTGISpatialReuse, false);
+    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, 0);
+    if (mode !== this.transformer) {
+      this.transformer = mode;
+      this.transformer_init = true;
+      this.history_valid = false;
+      graph.mark_pass_cache_bind_groups_dirty(true);
+    }
+    const use_spatial = mode === 0 && CVarSystem.get(EngineCVars.Renderer.PTGISpatialReuse, false);
     if (this.spatial_reuse !== use_spatial) {
       this.spatial_reuse = use_spatial;
       this.history_valid = false;
@@ -191,6 +259,12 @@ export class PTGI {
     frame.force_recreate = force_recreate;
     this.resize_image(this.raw_config, force_recreate);
     frame.output = graph.create_image(this.raw_config);
+    if (mode !== 0) {
+      this.sparse_config.width = Math.ceil(width / 2);
+      this.sparse_config.height = Math.ceil(height / 2);
+      this.sparse_config.force = force_recreate;
+      frame.output = frame.sparse_output = graph.create_image(this.sparse_config);
+    }
     if (use_spatial) {
       this.resize_image(this.reuse_receivers_config, force_recreate);
       this.resize_image(this.reuse_guides_config, force_recreate);
@@ -239,7 +313,9 @@ export class PTGI {
       frame.history = black;
     }
 
-    const count = width * height;
+    const count = mode === 0 ? width * height : Math.ceil(width / 2) * Math.ceil(height / 2);
+    this.radiance_cache.params_data[11] = mode !== 0 ? 2 : 0;
+    this.primary_sample_count = count;
     this.radiance_cache.begin_frame(
       graph,
       width,
@@ -248,10 +324,15 @@ export class PTGI {
       emissive_lights,
       compact_transforms
     );
-    const batches = use_spatial ? this.reuse_batches : this.batches;
+    const batches =
+      mode !== 0 ? this.transformer_batches : use_spatial ? this.reuse_batches : this.batches;
     for (let i = 0, start = 0; start < count; ++i, start += RTGI_PIXEL_BATCH_SIZE) {
       const batch = (batches[i] ??= new PTGITraceBatch(
-        use_spatial ? `ptgi_reuse_pixels_${i}` : `ptgi_pixels_${i}`,
+        mode !== 0
+          ? `ptgi_sparse_pixels_${i}`
+          : use_spatial
+            ? `ptgi_reuse_pixels_${i}`
+            : `ptgi_pixels_${i}`,
         start,
         false,
         use_spatial
@@ -261,6 +342,20 @@ export class PTGI {
     }
     this.radiance_cache.add_passes(graph, frame);
     if (use_spatial) this.add_spatial_reuse(graph, frame);
+    if (mode !== 0) {
+      if (!denoise) {
+        this.resize_image(this.sparse_debug_config, frame.force_recreate);
+        const output = graph.create_image(this.sparse_debug_config);
+        const debug = this.sparse_debug_pass;
+        debug.inputs[0] = this.radiance_cache.params;
+        debug.inputs[1] = frame.sparse_output;
+        debug.inputs[2] = debug.outputs[0] = output;
+        graph.add_pass("ptgi_sparse_debug", RenderPassFlags.Compute, debug, this.dispatch);
+        frame.output = output;
+      } else {
+        this.add_transformer(graph, frame);
+      }
+    }
     let diffuse = frame.output;
     if (denoise) {
       diffuse = this.add_denoise(graph, frame);
@@ -314,6 +409,7 @@ export class PTGI {
 
   add_denoise(graph, frame) {
     this.history_params[0] = Number(this.history_valid);
+    this.history_params[2] = Number(this.transformer !== 0);
     this.history_buffer = graph.create_buffer(this.history_params_config);
     graph.add_pass(
       "ptgi_history_upload",
@@ -374,6 +470,62 @@ export class PTGI {
     return diffuse;
   }
 
+  /** Reconstruct sparse primary observations with geometry-masked local attention. */
+  add_transformer(graph, frame) {
+    this.resize_image(this.transformer_output_config, frame.force_recreate);
+    const output = graph.create_image(this.transformer_output_config);
+    const model_config = this.transformer_adaptive_config;
+    model_config.force = this.transformer_init;
+    this.transformer_model = graph.create_buffer(model_config);
+    this.transformer_word_count = model_config.size;
+    if (this.transformer_init) {
+      graph.add_pass(
+        "ptgi_transformer_initialize",
+        RenderPassFlags.GraphLocal,
+        {},
+        this.transformer_upload
+      );
+      this.transformer_init = false;
+    }
+    const groups = Math.ceil(this.width / 8) * Math.ceil(this.height / 8);
+    const grad_words = groups * 40;
+    this.transformer_grad_config.force = grad_words > this.transformer_grad_config.size;
+    this.transformer_grad_config.size = Math.max(grad_words, this.transformer_grad_config.size);
+    const gradients = graph.create_buffer(this.transformer_grad_config);
+    const pass = this.transformer_pass;
+    pass.inputs[0] = this.radiance_cache.params;
+    pass.inputs[1] = frame.sparse_output;
+    pass.inputs[2] = frame.depth;
+    pass.inputs[3] = frame.normal;
+    pass.inputs[4] = frame.motion;
+    pass.inputs[5] = frame.albedo;
+    pass.inputs[6] = this.transformer_model;
+    pass.inputs[7] = pass.outputs[0] = output;
+    pass.inputs[8] = pass.outputs[1] = gradients;
+    graph.add_pass(
+      `ptgi_transformer_${this.transformer}`,
+      RenderPassFlags.Compute,
+      pass,
+      this.dispatch
+    );
+    this.transformer_update_data[0] = groups;
+    this.transformer_update_uniform = graph.create_buffer(this.transformer_update_config);
+    graph.add_pass(
+      "ptgi_transformer_update_upload",
+      RenderPassFlags.GraphLocal,
+      {},
+      this.transformer_update_upload
+    );
+    const update = this.transformer_adaptive_update;
+    update.inputs[0] = this.transformer_update_uniform;
+    update.inputs[1] = update.outputs[0] = this.transformer_model;
+    update.inputs[2] = gradients;
+    graph.add_pass("ptgi_transformer_update", RenderPassFlags.Compute, update, (g, f) =>
+      g.get_physical_pass(f.current_pass).dispatch(39, 1, 1)
+    );
+    frame.output = output;
+  }
+
   add_debug_passes(graph, _width, _height, _normal, _depth, scene_color, debug_view) {
     this.debug_texture =
       debug_view === DebugDrawType.GI_SurfaceCache && this.final_gi_texture_indirect_diffuse != null
@@ -385,6 +537,7 @@ export class PTGI {
   reset() {
     if (this.final_gi_texture_indirect_diffuse != null) this.radiance_cache.invalidate();
     this.history_valid = false;
+    this.transformer_init = true;
     this.final_gi_texture_direct = null;
     this.final_gi_texture_indirect_diffuse = null;
     this.final_gi_texture_indirect_specular = null;
