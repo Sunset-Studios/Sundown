@@ -127,16 +127,85 @@ models may be faster on CPU. Reset waits for pending GPU work, then restarts
 both backends with matched seeds. Leaving the scene releases models,
 optimizer state and GPU resources, including during async initialization.
 
+## Attention and transformer blocks
+
+`MLOps.scaled_dot_product_attention` is a shared tape operation on both CPU
+and WebGPU. It supports cross-attention as well as self-attention: queries
+and keys can have different token counts, and the values can use a different
+head width. Use the tensor `batch_size` for independent sequences or image
+windows. Each tensor's per-sample shape is token-major (the contiguous axis
+contains the concatenated heads). No conversion to head-major data is needed.
+
+```js
+// Q: [query_count, heads * key_width]
+// K: [key_count,   heads * key_width]
+// V: [key_count,   heads * value_width]
+// All Q/K/V tensors have the same batch_size.
+const context = MLOps.scaled_dot_product_attention(q, k, v, heads, { mask, bias });
+// context: [query_count, heads * value_width]
+
+const grads = MLOps.scaled_dot_product_attention_backward(
+  q, k, v, context_gradient, heads, { mask, bias }
+);
+// grads.query, grads.key, grads.value, grads.bias (null without bias)
+// The equivalent tensor methods start on q.
+```
+
+Masks and score biases are optional. Both accept `[queries, keys]` (shared
+across all heads) or `[heads, queries, keys]`; a batch size of one shares
+the mask/bias across all windows. Mask values strictly greater than zero
+admit a pair; all other pairs contribute zero. Bias is an additive finite
+logit term, not a probability. Softmax subtracts the row maximum for
+numerical stability, and fully masked rows produce zero output and zero
+gradients. The backward op computes the exact vector-Jacobian product
+for Q, K, V, and bias (including batch/head broadcast reduction). The
+mask is nondifferentiable.
+
+A trainable shape-preserving self-attention graph layer can be built using
+`Layer.create(LayerType.MULTIHEAD_ATTENTION, { heads: 2 }, parent)` or
+`model.store.add_layer(LayerType.MULTIHEAD_ATTENTION, null, parent, { heads: 2 })`.
+Its samples are rank-two `[tokens, embedding]` matrices; embedding width must
+be divisible by head count. It has Q/K/V/output dense projections with
+bias, initialized as a packed `[4, embedding + 1, embedding]` persistent
+parameter tensor. Its gradients use the same graph handler and Adam
+optimizer as existing dense layers. A common key bias cancels exactly in
+softmax, so its gradient is zero by construction, avoiding numerical
+round-off in the optimizer. Feedforward and residual connections are
+composable from existing dense, activation and add operations. This layer
+does not add implicit positional encoding, causal masks, layer normalization,
+or dropout; use the primitive for custom cross-attention, location-dependent
+biases and masks.
+
+GPU execution computes a row-wise stable softmax and then weighted value
+aggregation. Backward recomputes probabilities, produces score derivatives,
+and independently accumulates output-element gradients (no atomic
+floating-point accumulation or CPU transfers). The temporary GPU probability
+matrix occupies `batch * heads * queries * keys * 4` bytes, with another
+same-sized score-gradient matrix for training. Bound image attention to local
+windows; this general-purpose implementation is not a full-frame quadratic
+attention denoiser or a FlashAttention implementation. The renderer may also
+include `ml/attention_common.wgsl` for fused attention, using the same scaled
+dot-product and stable exponent/online-softmax math without materializing
+the probability matrix.
+
 ## Verification
 
 - `npm run test:example` covers CPU finite differences, stable logits,
-  tied weights, scope isolation and chained inference.
+  tied weights, scope isolation and chained inference. Attention tests check
+  masked and extreme logits, every Q/K/V and broadcast bias gradient, and all
+  four projected self-attention matrices against central differences.
 - `npm run test:ml:gpu` opens a private Electron WebGPU audit and checks every
   numerical MLOpType, batched/transposed products, awkward tiled boundaries,
   extreme logits, aliasing, recycled tensor generations, optimizer state,
   independent CPU/GPU training convergence and inference, arena growth with
   a live resident tensor, host edits, no-readback nonfinite detection, queue
-  lifetimes, and uninterrupted versus midway-read Adam state. It also records
+  lifetimes, and uninterrupted versus midway-read Adam state. Attention
+  coverage includes variable query/key lengths, masked rows, head/batch
+  broadcast biases and 129-key multi-lane softmax. A 24-step resident
+  two-head training fixture compares final parameters and Adam moments with
+  CPU results; its loss decreases from 0.08545 to 0.00278 on Apple WebGPU,
+  with no steady-state tensor uploads and only a 4-byte validity readback.
+  It also records
   warmed end-to-end 512x512 matmul and repeated 512x128 dense training timings
   including synchronization and actual transfer bytes.
 - Cook shaders with `node tools/shader_preprocessor.js`, build, and run

@@ -1,4 +1,5 @@
 import { Tensor } from "../math/tensor.js";
+import { attention_cpu } from "../math/attention.js";
 import { MLOpType, op_type_names } from "./op_types.js";
 import { MLOpStore } from "./op_store.js";
 import { Name } from "../names.js";
@@ -92,6 +93,14 @@ export class MLOps {
 
   static mat_mul(a, b) {
     return this.runtime_store.mat_mul(a, b);
+  }
+
+  static scaled_dot_product_attention(q, k, v, heads = 1, options = {}) {
+    return this.runtime_store.scaled_dot_product_attention(q, k, v, heads, options);
+  }
+
+  static scaled_dot_product_attention_backward(q, k, v, grad, heads = 1, options = {}) {
+    return this.runtime_store.scaled_dot_product_attention_backward(q, k, v, grad, heads, options);
   }
 
   static transpose(a) {
@@ -1369,6 +1378,26 @@ export class MLOpsCPU {
             tensors[this.store.params.get_element(params_start + 1)]
           );
           break;
+        case MLOpType.ATTENTION:
+        case MLOpType.ATTENTION_BACKWARD: {
+          const p = (i) => this.store.params.get_element(params_start + i);
+          const tensor = (i) => (p(i) < 0 ? null : tensors[p(i)]);
+          const backward = op.type === MLOpType.ATTENTION_BACKWARD;
+          attention_cpu(
+            tensors[op.result],
+            tensor(0),
+            tensor(1),
+            tensor(2),
+            p(3),
+            tensor(4),
+            tensor(5),
+            backward ? tensor(6) : null,
+            backward ? tensor(7) : null,
+            backward ? tensor(8) : null,
+            backward ? tensor(9) : null
+          );
+          break;
+        }
         case MLOpType.SOFTMAX:
           this.softmax(tensors[op.result], tensors[this.store.params.get_element(params_start)]);
           break;

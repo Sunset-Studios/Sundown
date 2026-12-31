@@ -1267,6 +1267,13 @@ test("PTGI receiver packets cover partial tiles and batch boundaries without a h
     common.indexOf("// A cache proposal")
   );
   const index_routine = cut.slice(cut.indexOf("fn ptgi_packet_index"));
+  const cache = readFileSync(
+    new URL("../../assets/engine/shaders/gi/surface_cache_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const sample_resolution = cache
+    .slice(cache.indexOf("fn ptgi_sample_resolution"), cache.indexOf("fn ptgi_sample_phase"))
+    .replaceAll("SurfaceCacheParams", "Params");
   const fixtures = [
     [13, 0, 31],
     [13, 31, 47],
@@ -1276,11 +1283,12 @@ test("PTGI receiver packets cover partial tiles and batch boundaries without a h
   ];
   for (const [width, start, size] of fixtures) {
     const shader = `
-      struct Params { resolution: vec2<u32> }
+      struct Params { resolution: vec2<u32>, primary_sampling: u32 }
       struct Batch { start: u32, size: u32 }
       var<private> params: Params;
       var<private> batch: Batch;
       ${tile_routines}
+      ${sample_resolution}
       ${index_routine}
       @group(0) @binding(0) var<storage, read_write> output: array<u32>;
       @compute @workgroup_size(1) fn check() {
@@ -1312,6 +1320,54 @@ test("PTGI receiver packets cover partial tiles and batch boundaries without a h
     const allocated = columns * (Math.ceil(Math.min(16384, Math.ceil(262144 / width) + 1) / 4) + 1);
     assert.ok(count <= allocated);
   }
+});
+
+test("quarter PTGI compacts odd receiver extents and cycles one actual ray per tile", () => {
+  const cache = readFileSync(
+    new URL("../../assets/engine/shaders/gi/surface_cache_common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const common = readFileSync(
+    new URL("../../assets/engine/shaders/common.wgsl", import.meta.url),
+    "utf8"
+  );
+  const hash = common.slice(common.indexOf("fn hash("), common.indexOf("// Convert uint to float"));
+  const helpers = cache.slice(
+    cache.indexOf("struct SurfaceCacheParams"),
+    cache.indexOf("// The read and write views")
+  );
+  const shader = `
+    ${hash}
+    ${helpers}
+    @group(0) @binding(0) var<storage, read_write> output: array<u32>;
+    @compute @workgroup_size(1) fn check(@builtin(global_invocation_id) id: vec3<u32>) {
+        var p: SurfaceCacheParams;
+        p.resolution = vec2<u32>(13, 9);
+        p.primary_sampling = 2u;
+        p.frame = id.x / 35u;
+        var b: RTGIBatch;
+        let index = id.x % 35u;
+        let pixel = ptgi_sample_pixel(index,p,b);
+        output[id.x] = u32(pixel.x + pixel.y * 13);
+    }
+  `;
+  const output = new Uint32Array(4 * 35);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", output.length, {
+    0: { 0: output },
+  });
+  for (let f = 0; f < 4; f++) {
+    const pixels = output.subarray(f * 35, (f + 1) * 35);
+    assert.equal(new Set(pixels).size, 35);
+    for (let i = 0; i < 35; i++) {
+      const p = pixels[i],
+        x = p % 13,
+        y = Math.floor(p / 13);
+      assert.equal(Math.floor(x / 2), i % 7);
+      assert.equal(Math.floor(y / 2), Math.floor(i / 7));
+      assert.ok(p < 13 * 9);
+    }
+  }
+  assert.equal(new Set(output).size, 13 * 9);
 });
 
 test("PTGI clustered proposal CDF uses consistent discrete masses for sampling and hit PDFs", () => {
@@ -3847,13 +3903,23 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
     add_passes() {}
   }
   let spatial_enabled = true;
+  let transformer_mode = 0;
   const PTGI = runInNewContext(
-    source.slice(source.indexOf("const ptgi_filter_shader")).replace("export class", "class") + "\nPTGI;",
+    source.slice(source.indexOf("const ptgi_filter_shader")).replace("export class", "class") +
+      "\nPTGI;",
     {
       SurfaceRadianceCache: Cache,
       PTGITraceBatch: Batch,
-      CVarSystem: { get: () => spatial_enabled },
-      EngineCVars: { Renderer: { PTGISpatialReuse: "renderer.gi.ptgi.spatial_reuse" } },
+      CVarSystem: {
+        get: (name) =>
+          name === "renderer.gi.ptgi.transformer" ? transformer_mode : spatial_enabled,
+      },
+      EngineCVars: {
+        Renderer: {
+          PTGISpatialReuse: "renderer.gi.ptgi.spatial_reuse",
+          PTGITransformer: "renderer.gi.ptgi.transformer",
+        },
+      },
       RTGI_PIXEL_BATCH_SIZE: 128,
       GPUTextureUsage: { STORAGE_BINDING: 1, TEXTURE_BINDING: 2, COPY_SRC: 4 },
       GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, UNIFORM: 4 },
@@ -3932,6 +3998,23 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(add(), undefined);
   assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_raw");
   assert.ok(!passes.some((pass) => pass.name === "ptgi_spatial_reuse"));
+  strategy.set_accumulation("denoised");
+  transformer_mode = 4;
+  assert.equal(add().inputs[1], "ptgi_transformer_output");
+  assert.equal(strategy.primary_sample_count, 32);
+  assert.equal(strategy.radiance_cache.params_data[11], 2);
+  assert.equal(strategy.history_params[1], 8);
+  assert.ok(passes.some((pass) => pass.name === "ptgi_transformer_update"));
+  transformer_mode = 0;
+  assert.equal(add().inputs[1], "ptgi_raw");
+  assert.equal(strategy.primary_sample_count, 128);
+  assert.equal(strategy.history_configs[0].width, 16);
+  transformer_mode = 4;
+  strategy.set_accumulation("off");
+  assert.equal(add(), undefined);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_sparse_debug");
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_transformer_update"));
+
 });
 
 test("PTGI is the default GI strategy and RTGI remains selectable", () => {

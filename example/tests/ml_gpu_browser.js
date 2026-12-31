@@ -3,6 +3,8 @@ import { MLOpsGPU } from "../../engine/src/ml/ops/gpu_backend.js";
 import { Tensor } from "../../engine/src/ml/math/tensor.js";
 import { TrainingDemo } from "../samples/ml_models.js";
 import { MLOpType } from "../../engine/src/ml/ops/op_types.js";
+import { MultiheadAttention } from "../../engine/src/ml/layers/multihead_attention.js";
+import { Adam } from "../../engine/src/ml/optimizers/adam.js";
 
 const assert = (value, message) => {
   if (!value) throw new Error(message);
@@ -133,6 +135,74 @@ function operation_fixture(backend) {
   result.large_reduction = MLOps.mse_loss(large, large.scale(2));
   result.wide_softmax = large.softmax();
 
+  // Independent windows, unequal query/key lengths, two heads and value width.
+  const aq = Tensor.create(
+    Float32Array.from({ length: 2 * 3 * 4 }, (_, i) => Math.sin(i * 0.37) * 2),
+    [3, 4],
+    2
+  );
+  const ak = Tensor.create(
+    Float32Array.from({ length: 2 * 5 * 4 }, (_, i) => Math.cos(i * 0.43) * 2),
+    [5, 4],
+    2
+  );
+  const av = Tensor.create(
+    Float32Array.from({ length: 2 * 5 * 6 }, (_, i) => Math.sin(i * 0.51)),
+    [5, 6],
+    2
+  );
+  const ag = Tensor.create(
+    Float32Array.from({ length: 2 * 3 * 6 }, (_, i) => Math.cos(i * 0.73)),
+    [3, 6],
+    2
+  );
+  const mask = Tensor.create(
+    Float32Array.from({ length: 15 }, (_, i) => Number(i >= 5 && i % 3 !== 1)),
+    [3, 5]
+  );
+  const bias = Tensor.create(
+    Float32Array.from({ length: 2 * 2 * 3 * 5 }, (_, i) => Math.sin(i * 0.73) * 3),
+    [2, 3, 5],
+    2
+  );
+  result.attention = MLOps.scaled_dot_product_attention(aq, ak, av, 2, { mask, bias });
+  const a_grad = MLOps.scaled_dot_product_attention_backward(aq, ak, av, ag, 2, { mask, bias });
+  result.attention_q = a_grad.query;
+  result.attention_k = a_grad.key;
+  result.attention_v = a_grad.value;
+  result.attention_bias = a_grad.bias;
+  const broadcast_bias = Tensor.create(
+    Float32Array.from({ length: 15 }, (_, i) => Math.sin(i * 0.7)),
+    [3, 5]
+  );
+  result.attention_broadcast_bias = MLOps.scaled_dot_product_attention_backward(aq, ak, av, ag, 2, {
+    bias: broadcast_bias,
+  }).bias;
+  result.attention_unmasked = MLOps.scaled_dot_product_attention(aq, ak, av, 2);
+  const large_q = Tensor.create([1000, -1000], [1, 2]);
+  const large_k = Tensor.create([1000, -1000, -1000, 1000], [2, 2]);
+  result.attention_stable = MLOps.scaled_dot_product_attention(
+    large_q,
+    large_k,
+    Tensor.create([7, 9], [2, 1])
+  );
+
+  const aq_long = Tensor.create([0.3, -0.5, 0.7, 0.2], [2, 2]);
+  const ak_long = Tensor.create(
+    Float32Array.from({ length: 129 * 2 }, (_, i) => Math.cos(i * 0.53)),
+    [129, 2]
+  );
+  const av_long = Tensor.create(
+    Float32Array.from({ length: 129 * 3 }, (_, i) => Math.sin(i * 0.271)),
+    [129, 3]
+  );
+  const ag_long = Tensor.create([0.2, 0.3, 0.1, -0.4, 0.5, 0.7], [2, 3]);
+  result.attention_long = aq_long.scaled_dot_product_attention(ak_long, av_long);
+  const long_grad = aq_long.scaled_dot_product_attention_backward(ak_long, av_long, ag_long);
+  result.attention_q_long = long_grad.query;
+  result.attention_k_long = long_grad.key;
+  result.attention_v_long = long_grad.value;
+
   const types = new Set();
   for (let i = 0; i < MLOps.runtime_store.ops.length; i++)
     types.add(MLOps.runtime_store.ops.get(i).type);
@@ -216,6 +286,74 @@ async function benchmark_training(backend, steps = 32, midway_read = false) {
   };
 }
 // Cross-tape coherence, arena growth, host edits, sparse observation, deferred sample lifetime.
+async function train_attention(backend, steps = 24) {
+  MLOps.set_backend(backend);
+  MLOps.reset();
+  const gpu = backend instanceof MLOpsGPU ? backend : null;
+  const shape = [8, 8];
+  const layer = {
+    properties: { heads: 2, input_shape: shape },
+    params: Tensor.create(
+      Float32Array.from({ length: 4 * 9 * 8 }, (_, i) => 0.2 * Math.sin(i * 0.31)),
+      [4, 9, 8]
+    ),
+  };
+  MultiheadAttention.initialize(layer);
+  const input = Tensor.create(
+    Float32Array.from({ length: 4 * 64 }, (_, i) => Math.sin(i * 0.123)),
+    shape,
+    4
+  );
+  const target = Tensor.create(
+    Float32Array.from({ length: 4 * 64 }, (_, i) => {
+      const base = Math.floor(i / 64) * 64 + (i % 8);
+      let mean = 0;
+      for (let token = 0; token < 8; token++) mean += input.data[base + token * 8] / 8;
+      return 0.2 + mean;
+    }),
+    shape,
+    4
+  );
+  input.persistent = target.persistent = true;
+  await gpu?.upload([input, target, layer.params]);
+  const optimizer = new Adam();
+  let first_loss, last_loss, transfers;
+  for (let i = 0; i < steps; i++) {
+    MLOps.reset();
+    const output = MultiheadAttention.forward(layer, input);
+    const loss = MLOps.mse_loss(target, output);
+    MultiheadAttention.backward(layer, MLOps.mse_loss_prime(target, output));
+    MultiheadAttention.update_parameters(layer, 0.01, optimizer);
+    if (i === 0 || i === steps - 1) gpu?.request_readback(loss);
+    MLOps.compile();
+    await MLOps.run();
+    if (i === 0) first_loss = loss.data[0];
+    if (i === steps - 1) last_loss = loss.data[0];
+    if (i === steps - 2 && gpu) transfers = { ...gpu.stats };
+  }
+  if (gpu)
+    await gpu.download([
+      layer.params,
+      optimizer.m.get(layer.params.id),
+      optimizer.v.get(layer.params.id),
+    ]);
+  const trained = {
+    first_loss,
+    last_loss,
+    parameters: [...layer.params.data],
+    m: [...optimizer.m.get(layer.params.id).data],
+    v: [...optimizer.v.get(layer.params.id).data],
+    transfers,
+  };
+  layer.params.dispose();
+  optimizer.dispose();
+  input.dispose();
+  target.dispose();
+  MLOps.reset();
+  MLOps.set_backend(MLOpsCPU);
+  return trained;
+}
+
 async function verify_residency(gpu) {
   MLOps.set_backend(gpu);
   MLOps.reset();
@@ -324,7 +462,10 @@ export async function run_gpu_audit() {
   const device = await adapter.requestDevice();
   const messages = [];
   device.addEventListener("uncapturederror", (e) => messages.push(e.error.message));
-  const code = await (await fetch("/assets/engine/shaders/ml/tape.wgsl")).text();
+  const base = "/assets/engine/shaders/";
+  let code = await (await fetch(base + "ml/tape.wgsl")).text();
+  for (const match of code.matchAll(/^#include "([^"]+)"$/gm))
+    code = code.replace(match[0], await (await fetch(base + match[1])).text());
   const gpu = await MLOpsGPU.create(device, device.createShaderModule({ code }), {
     readback_all: true,
   });
@@ -376,6 +517,22 @@ export async function run_gpu_audit() {
   MLOps.reset();
   gpu.readback_all = false;
   const residency = await verify_residency(gpu);
+  const cpu_attention = await train_attention(MLOpsCPU);
+  const gpu_attention = await train_attention(gpu);
+  close(
+    [gpu_attention.first_loss, gpu_attention.last_loss],
+    [cpu_attention.first_loss, cpu_attention.last_loss],
+    "attention training losses"
+  );
+  close(gpu_attention.parameters, cpu_attention.parameters, "attention training parameters");
+  close(gpu_attention.m, cpu_attention.m, "attention training Adam m");
+  close(gpu_attention.v, cpu_attention.v, "attention training Adam v");
+  assert(
+    gpu_attention.last_loss < gpu_attention.first_loss * 0.9,
+    "attention training did not converge"
+  );
+  assert(gpu_attention.transfers.tensor_upload_bytes === 0, "resident attention weights uploaded");
+  assert(gpu_attention.transfers.readback_bytes <= 4, "attention training read back device state");
 
   const count = Tensor.persistent_flags.filter(Boolean).length;
   const cpu_demo = new TrainingDemo({ backend: MLOpsCPU, seed: 42, live_inference: true });
@@ -538,6 +695,11 @@ export async function run_gpu_audit() {
     results,
     stats,
     residency,
+    attention_training: {
+      first_loss: gpu_attention.first_loss,
+      last_loss: gpu_attention.last_loss,
+      transfers: gpu_attention.transfers,
+    },
     nonfinite_without_readback_rejected: rejected,
     midpoint_read_adam_matches: true,
     mirrored_training_512x128: mirrored_training,

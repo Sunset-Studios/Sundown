@@ -48,7 +48,8 @@ fn ptgi_cut_reachable(node: PtgiLightNode, receivers: PtgiReceiverBounds) -> boo
 
 fn ptgi_build_proposal(slot: u32) {
     let header = ptgi_proposal_header(slot);
-    let width = params.resolution.x;
+    let resolution = ptgi_sample_resolution(params);
+    let width = resolution.x;
     let columns = ptgi_packet_columns(width);
     let row = (batch.start / width) / 4u + slot / columns;
     let column = slot % columns;
@@ -61,7 +62,7 @@ fn ptgi_build_proposal(slot: u32) {
     for (var i = 0u; i < 16u; i++) {
         let lane = (i + 10u) & 15u;
         let pixel = origin_pixel + vec2<u32>(lane & 3u, lane >> 2u);
-        if pixel.x >= width || pixel.y >= params.resolution.y { continue; }
+        if pixel.x >= width || pixel.y >= resolution.y { continue; }
         let global_index = pixel.y * width + pixel.x;
         if global_index < batch.start || global_index >= batch.start + batch.size { continue; }
         let candidate = global_index - batch.start;

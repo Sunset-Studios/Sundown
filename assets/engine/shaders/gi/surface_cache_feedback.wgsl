@@ -134,7 +134,15 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     if batch.cache_mode == 0u {
-        surface_cache_observe_receiver(batch.start + local_index);
+        var pixel = src_ray_pixel(batch.start + local_index, params.resolution.x);
+        if params.primary_sampling != 0u {
+            let tile = src_ray_pixel(batch.start + local_index, ptgi_sample_resolution(params).x);
+            let phase = u32(frame_info.frame_index) & 3u;
+            pixel = tile * 2 + vec2<i32>(i32(phase & 1u), i32(phase >> 1u));
+        }
+        if all(vec2<u32>(pixel) < params.resolution) {
+            surface_cache_observe_receiver(u32(pixel.y) * params.resolution.x + u32(pixel.x));
+        }
 #if PTGI_MODE
 #else
         receiver_samples[params.resolution.x * params.resolution.y + batch.start + local_index] = src_encode_signed_radiance(bitcast<vec3<f32>>(ray_work[batch.size + local_index].a.xyz));

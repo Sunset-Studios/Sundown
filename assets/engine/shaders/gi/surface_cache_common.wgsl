@@ -23,7 +23,7 @@ struct SurfaceCacheParams {
     world_mode: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
+    primary_sampling: u32,
 };
 
 struct RTGIBatch {
@@ -32,6 +32,26 @@ struct RTGIBatch {
     cache_mode: u32,
     reflection_mode: u32,
 };
+
+// A quarter-rate PTGI lattice owns one rotating sample per 2x2 receiver block.
+fn ptgi_sample_resolution(p: SurfaceCacheParams) -> vec2<u32> {
+    return select(p.resolution, (p.resolution + 1u) / 2u, p.primary_sampling != 0u);
+}
+
+fn ptgi_sample_phase(tile: vec2<u32>, p: SurfaceCacheParams) -> u32 {
+    let scramble = select(0u, hash(tile.x ^ hash(tile.y)), p.primary_sampling >= 2u);
+    return (p.frame + scramble) & 3u;
+}
+
+fn ptgi_sample_pixel(index: u32, p: SurfaceCacheParams, b: RTGIBatch) -> vec2<i32> {
+    let width = ptgi_sample_resolution(p).x;
+    if p.primary_sampling == 0u || b.cache_mode != 0u {
+        return vec2<i32>(i32(index % p.resolution.x), i32(index / p.resolution.x));
+    }
+    let tile = vec2<u32>(index % width, index / width);
+    let phase = ptgi_sample_phase(tile, p);
+    return vec2<i32>(min(tile * 2u + vec2<u32>(phase & 1u, phase >> 1u), p.resolution - 1u));
+}
 
 // The read and write views have identical layouts (64 bytes). Read passes are
 // separate from feedback so no ray can observe a partly initialized payload.

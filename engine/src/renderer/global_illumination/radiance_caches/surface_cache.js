@@ -854,9 +854,14 @@ export class SurfaceRadianceCache {
     // Reuse one bounded wavefront across all pixel batches and the cache slice.
     const ray_capacity = Math.max(2 * this.update_batch.data[1], 3 * RTGI_PIXEL_BATCH_SIZE);
     // After feedback, reuse the wavefront for one packed irradiance sample per traced pixel.
+    const sample_width = this.params_data[11] ? Math.ceil(width / 2) : width;
+    const sample_height = this.params_data[11] ? Math.ceil(height / 2) : height;
     const proposal_records = this.ptgi
-      ? Math.ceil(width / 4) *
-        (Math.ceil(Math.min(height, Math.ceil(RTGI_PIXEL_BATCH_SIZE / width) + 1) / 4) + 1) *
+      ? Math.ceil(sample_width / 4) *
+        (Math.ceil(
+          Math.min(sample_height, Math.ceil(RTGI_PIXEL_BATCH_SIZE / sample_width) + 1) / 4
+        ) +
+          1) *
         (PTGI_PROPOSAL_PACKET_WORDS / RAY_WORDS)
       : 0;
     const work_size =

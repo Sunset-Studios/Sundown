@@ -17,6 +17,7 @@ export const EngineCVars = Object.freeze({
     GIEnabled: "renderer.gi.enabled",
     GIStrategy: "renderer.gi.strategy",
     PTGISpatialReuse: "renderer.gi.ptgi.spatial_reuse",
+    PTGITransformer: "renderer.gi.ptgi.transformer",
     SSSEnabled: "renderer.sss.enabled",
     AOEnabled: "renderer.ao.enabled",
     AOStrategy: "renderer.ao.strategy",
@@ -86,6 +87,17 @@ export const engine_cvar_config = Object.freeze({
         svlm: GIStrategyType.SVLM,
       },
       description: "Selects the global illumination strategy.",
+    },
+    {
+      name: EngineCVars.Renderer.PTGITransformer,
+      type: CVarType.Enum,
+      default_value: 0,
+      values: {
+        off: 0,
+        adaptive: 4,
+      },
+      description:
+        "Experimental quarter-rate primary transport and cross-attention reconstruction.",
     },
     {
       name: EngineCVars.Renderer.PTGISpatialReuse,

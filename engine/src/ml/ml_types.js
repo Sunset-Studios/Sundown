@@ -16,6 +16,7 @@ export const LayerType = Object.freeze({
   TANH: 9,
   SIGMOID: 10,
   SOFTMAX: 11,
+  MULTIHEAD_ATTENTION: 12,
 });
 
 export const InputType = Object.freeze({
@@ -23,4 +24,3 @@ export const InputType = Object.freeze({
   NUMERIC: 1,
   TEXT: 2,
 });
-
