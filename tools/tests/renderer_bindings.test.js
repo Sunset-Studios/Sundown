@@ -3926,6 +3926,7 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
     }
   );
   const strategy = new PTGI();
+  assert.equal(strategy.transformer, 9);
   assert.equal(strategy.radiance_cache.params_data[3], 64);
   const passes = [];
   const resources = [];
@@ -4133,19 +4134,21 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.ok(!passes.some((pass) => pass.name === "ptgi_transformer_update"));
 });
 
-test("PTGI is the default GI strategy and RTGI remains selectable", () => {
+test("PTGI defaults to hit-distance reconstruction and RTGI remains selectable", () => {
   const name = EngineCVars.Renderer.GIStrategy;
   const reconstruction = EngineCVars.Renderer.PTGITransformer;
-  assert.equal(CVarSystem.get_definition(reconstruction).default_value, 7);
-  assert.equal(CVarSystem.get(reconstruction), 7);
+  assert.equal(CVarSystem.get_definition(reconstruction).default_value, 9);
+  assert.equal(CVarSystem.get(reconstruction), 9);
   assert.equal(CVarSystem.get_definition(reconstruction).values.variance, 8);
   assert.equal(CVarSystem.get_definition(reconstruction).values.hit_distance, 9);
   assert.equal(CVarSystem.get_definition(name).default_value, GIStrategyType.PTGI);
   assert.equal(CVarSystem.get(name), GIStrategyType.PTGI);
   try {
+    assert.equal(CVarSystem.set(reconstruction, "online_full"), 7);
     assert.equal(CVarSystem.set(name, "rtgi"), GIStrategyType.RTGI);
     assert.equal(CVarSystem.set(name, "ptgi"), GIStrategyType.PTGI);
   } finally {
+    CVarSystem.set(reconstruction, "hit_distance");
     CVarSystem.set(name, GIStrategyType.PTGI);
   }
 });
@@ -5084,12 +5087,30 @@ test("PTGI limits moving radiance feedback while allowing confirmed light change
     fn evaluate(speed: f32, change: f32, persistence: f32, step_size: f32, light_level: f32) -> vec2<f32> {
       let index = 0;
       let guided = false;
+      let previous_shadow = 0.0;
+      let attenuation = 0.0;
       tile[index].speed = speed;
       let previous = vec4<f32>(light_level, 0, 0, persistence);
       let result = vec4<f32>(light_level + step_size, 0, 0, 4);
+      let filtered = result;
       let candidate = result.rgb;
       let current = vec4<f32>(2, 0, 0, 4);
       let young = 0.0;
+      ${feedback}
+      return vec2<f32>(light.x, seed.x);
+    }
+    fn reveal_light(neighbor: f32, age: f32, shadow: f32, occlusion: f32, persistence: f32, guided: bool) -> vec2<f32> {
+      let index = 0;
+      tile[index].speed = 5;
+      let previous_shadow = shadow;
+      let attenuation = occlusion;
+      let previous = vec4<f32>(1, 0, 0, persistence);
+      let result = vec4<f32>(1, 0, 0, age);
+      let filtered = vec4<f32>(neighbor, 0, 0, age);
+      let candidate = filtered.rgb;
+      let current = vec4<f32>(3, 0, 0, age);
+      let young = 1.0 - smoothstep(1.0, 3.0, age);
+      let change = 0.0;
       ${feedback}
       return vec2<f32>(light.x, seed.x);
     }
@@ -5105,9 +5126,17 @@ test("PTGI limits moving radiance feedback while allowing confirmed light change
       values[7] = evaluate(5, 0, 0.95, 0.05, 0.1);
       values[8] = evaluate(50, 0, 0.95, 0.05, 1);
       values[9] = evaluate(50, 1, 0.95, 0.05, 1);
+      values[10] = reveal_light(2, 1, 0, 0, 0.9, true);
+      values[11] = reveal_light(2, 2, 0, 0, 0.9, true);
+      values[12] = reveal_light(2, 3, 0, 0, 0.9, true);
+      values[13] = reveal_light(2, 1, 0.1, 0, 0.9, true);
+      values[14] = reveal_light(2, 1, 0, 0.1, 0.9, true);
+      values[15] = reveal_light(2, 1, 0, 0, 0, true);
+      values[16] = reveal_light(2, 1, 0, 0, 0.9, false);
+      values[17] = reveal_light(1.01, 1, 0, 0, 0.9, true);
     }
   `;
-  const values = new Float32Array(20).fill(NaN);
+  const values = new Float32Array(36).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
   const spatial_weight = 0.26 * 0.75 ** 2 * (3 - 2 * 0.75);
   const expected = (limit) =>
@@ -5129,4 +5158,12 @@ test("PTGI limits moving radiance feedback while allowing confirmed light change
   assert.equal(values[9], values[8]);
   assert.equal(values[10], values[2]);
   assert.equal(values[11], values[3]);
+  assert.ok(values[20] > 1.5 && values[20] < 2);
+  assert.equal(values[20], values[21]);
+  assert.ok(values[22] > 1.1 && values[22] < values[20]);
+  for (const index of [24, 26, 28, 32]) {
+    assert.ok(values[index] >= 1 && values[index] < 1.02);
+  }
+  assert.equal(values[30], 2);
+  assert.ok(Math.abs(values[34] - values[26]) < 1e-6);
 });

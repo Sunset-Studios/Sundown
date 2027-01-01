@@ -148,10 +148,11 @@ optimization is independent of this option and runs in default mode too.
 
 ## Reconstruction modes
 
-`renderer.gi.ptgi.transformer` defaults to `online_full` (1 spp). Select `online`
-for the same self-supervised spatial and temporal kernel at ¼ spp or
-`variance` for deterministic reconstruction of the same sparse ray lattice.
-Use `hit_distance` for blue-noise directions and visibility-weighted reuse. Select `adaptive` for local attention, `neural`
+`renderer.gi.ptgi.transformer` defaults to `hit_distance` (¼ spp) for
+blue-noise directions and visibility-weighted reuse. Use `variance` for
+variance filtering at the same rate. Select `online_full` (1 spp) or
+`online` (¼ spp) for self-supervised spatial and temporal reconstruction.
+Select `adaptive` for local attention, `neural`
 for attention with a supervised gate or `off` for full-rate tracing without the model.
 The `off` and `adaptive` modes end at the finite temporal estimate. The
 [PTGI reconstruction guide](ptgi_transformer.md) documents the exact ray lattice,
