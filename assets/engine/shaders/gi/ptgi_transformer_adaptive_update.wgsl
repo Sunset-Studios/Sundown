@@ -1,6 +1,6 @@
 struct UpdateParams {
     count: u32,
-    _pad0: u32,
+    online: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -31,9 +31,9 @@ fn cs(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) 
         model[group.x + 117u] = step;
         let update = momentum / max(1.0 - pow(0.9,step),1e-6) / (sqrt(variance / max(1.0 - pow(0.99,step),1e-6)) + 1e-5);
         let coefficient = group.x % 19u;
-        let is_relative = group.x < 38u && coefficient >= 16u;
+        let is_relative = params.online == 0u && group.x < 38u && coefficient >= 16u;
         let lower = select(-4.0,-12.0,is_relative);
         let upper = select(4.0,0.0,is_relative);
-        model[group.x] = clamp(model[group.x] - 0.005 * update, lower, upper);
+        model[group.x] = clamp(model[group.x] - select(0.005,0.025,params.online != 0u) * update, lower, upper);
     }
 }

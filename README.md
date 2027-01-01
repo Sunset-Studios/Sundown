@@ -158,8 +158,12 @@ and report details.
   and variance-guided wavelet filtering resolve the diffuse estimate.
   Mature world-space surface-cache cells guide the primary cosine samples
   with a fully supported and PDF-compensated directional proposal.
-  Experimental quarter-rate PTGI attention reconstruction is available via
-  `renderer.gi.ptgi.transformer=adaptive`; it remains disabled by default.
+  Set `renderer.gi.ptgi.transformer=online` with denoised PTGI for one primary
+  sample per 2×2 tile. One GPU model learns spatial upscaling, history weighting
+  and noise estimates during rendering without pretrained weights. A tiled
+  resolve uses nearby geometry for contact shadows and newly visible surfaces.
+  Use `neural` for the supervised temporal gate, `adaptive` for spatial attention or
+  `off` for full rate (default).
   See [quarter-sampled PTGI research](.agents/docs/renderer/gi/ptgi_transformer.md)
   for quality/performance tradeoffs.
   PTGI skips emitter preparation when the current frame has no emitters.

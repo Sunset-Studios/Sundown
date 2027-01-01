@@ -95,6 +95,8 @@ export const engine_cvar_config = Object.freeze({
       values: {
         off: 0,
         adaptive: 4,
+        neural: 5,
+        online: 6,
       },
       description:
         "Experimental quarter-rate primary transport and cross-attention reconstruction.",

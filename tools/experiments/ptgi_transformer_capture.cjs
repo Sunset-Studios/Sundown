@@ -7,7 +7,7 @@ const [port, scene, out, mode = "interval", countArg = "120"] = process.argv.sli
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
-async function prepare(scene, mode, count, strategy) {
+async function prepare(scene, mode, count, strategy, training) {
   const resource = (s) =>
     performance.getEntriesByType("resource").find((e) => e.name.includes(s)).name;
   const { Renderer } = await import(resource("/renderer/renderer.js"));
@@ -24,7 +24,17 @@ async function prepare(scene, mode, count, strategy) {
   console.log("WALK: renderer ready", r.get_frame_number());
   while (!are_engine_assets_ready()) await raf();
   console.log("WALK: assets ready");
-  r.set_taa_enabled(true);
+  if (mode === "train") {
+    const { train_gate } = await import("/tools/experiments/ptgi_train_gate.js");
+    return train_gate(new Float32Array(Uint8Array.fromBase64(training).buffer));
+  }
+  if (new URLSearchParams(location.search).has("clean")) {
+    const { SceneSettingsPanel } = await import(resource("/scene_settings_panel.js"));
+    SceneSettingsPanel.prototype.post_update = function () {};
+  }
+  const dataset = mode === "reference" || mode === "pairs";
+  let dataset_pose = 0;
+  r.set_taa_enabled(!dataset);
   r.set_sss_enabled(!new URLSearchParams(location.search).has("noSSS"));
   r.set_gi_enabled(true);
   r.set_gi_strategy_type(strategy);
@@ -36,8 +46,9 @@ async function prepare(scene, mode, count, strategy) {
   while (r.get_frame_number() < f + 24) await raf();
   await d.queue.onSubmittedWorkDone();
   const camera = () => SharedViewBuffer.get_view_data(SharedFrameInfoBuffer.get_view_index());
+  const warmup = new URLSearchParams(location.search).has("cold") ? 0 : 120;
   let budget = 0,
-    i = -120,
+    i = -warmup,
     audit_index = 1000;
   const oldUpdate = SimulationCore.update,
     oldRender = r.render,
@@ -94,10 +105,12 @@ async function prepare(scene, mode, count, strategy) {
     ];
   }
   function pose(idx) {
-    const t = Math.max(
-        0,
-        Math.min(1, new URLSearchParams(location.search).has("fixed") ? 0 : idx / count)
-      ),
+    const t = dataset
+        ? [0.08, 0.36, 0.67, 0.92][dataset_pose]
+        : Math.max(
+            0,
+            Math.min(1, new URLSearchParams(location.search).has("fixed") ? 0 : idx / count)
+          ),
       v = camera();
     v.view_position = (
       scene === "GITestScene"
@@ -107,7 +120,7 @@ async function prepare(scene, mode, count, strategy) {
     const sway = Math.sin(t * Math.PI * 2);
     let f = fixed[scene];
     v.view_rotation = f
-      ? quatEuler(f[2], f[3] + sway * f[4])
+      ? quatEuler(f[2] + (dataset ? 4 : 0), f[3] + sway * f[4])
       : mul(quatEuler(-2 * Math.sin(t * Math.PI * 2), sway * 9), q0);
   }
   SharedFrameInfoBuffer.set_time(0);
@@ -123,6 +136,14 @@ async function prepare(scene, mode, count, strategy) {
   };
   const { RenderPassFlags } = await import(resource("/renderer/renderer_types.js"));
   const add = r.render_graph.add_pass;
+  if (
+    mode === "online_frozen" ||
+    (mode === "pairs" && new URLSearchParams(location.search).has("frozen"))
+  ) {
+    r.render_graph.add_pass = function (name, ...args) {
+      if (name !== "ptgi_transformer_update") return add.call(this, name, ...args);
+    };
+  }
   if (mode === "native") {
     r.render_graph.add_pass = function (name, ...args) {
       let result = add.call(this, name, ...args);
@@ -159,13 +180,17 @@ async function prepare(scene, mode, count, strategy) {
     {
       off: 0,
       adaptive: 4,
+      neural: 5,
+      online: 6,
+      online_frozen: 6,
+      pairs: new URLSearchParams(location.search).has("online") ? 6 : 5,
     }[mode] ?? 0
   );
   r.render_strategy.gi.set_accumulation("denoised");
   r.render_strategy.gi.reset();
   r.render_strategy.taa.reset_history();
   console.log("WALK: start warmup");
-  await step(120);
+  if (warmup) await step(warmup);
   console.log("WALK: warmup done");
   console.log(
     "WALK: panel candidates",
@@ -175,6 +200,101 @@ async function prepare(scene, mode, count, strategy) {
   );
   const graph = () => r.render_graph;
   const tex = (h) => graph().get_physical_image(h).image;
+  if (dataset) {
+    const reference = mode === "reference";
+    const { width, height } = tex(r.render_strategy.gi.frame.output);
+    const bytes_per_row = Math.ceil((width * 8) / 256) * 256;
+    const size = reference ? width * height * 16 : 4 * bytes_per_row * height;
+    const read = d.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    let sums, pipeline;
+    if (reference) {
+      if (!Number.isInteger(count) || count < 1)
+        throw Error("Expected positive reference sample count");
+      sums = d.createBuffer({
+        size,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      const module = d.createShaderModule({
+        code: `
+          @group(0) @binding(0) var<storage, read_write> sums: array<vec4<f32>>;
+          @group(0) @binding(1) var source: texture_2d<f32>;
+
+          @compute @workgroup_size(8, 8)
+          fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
+              let size = textureDimensions(source);
+              if any(id.xy >= size) { return; }
+              let index = id.y * size.x + id.x;
+              let sample = textureLoad(source, vec2<i32>(id.xy), 0);
+              if sample.w > 0.0 {
+                  sums[index] += vec4<f32>(sample.rgb, 1.0);
+              }
+          }`,
+      });
+      pipeline = await d.createComputePipelineAsync({
+        layout: "auto",
+        compute: { module, entryPoint: "cs" },
+      });
+    }
+
+    async function capture(index) {
+      dataset_pose = index;
+      if (index > 0) await step(120);
+      const gi = r.render_strategy.gi;
+      const matrix = Array.from(camera().view_projection_matrix);
+      if (reference) {
+        const binding = d.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: sums } },
+            { binding: 1, resource: tex(gi.frame.output).createView() },
+          ],
+        });
+        for (let sample = 0; sample < count; sample++) {
+          await step(1);
+          if (matrix.some((v, i) => camera().view_projection_matrix[i] !== v))
+            throw Error("Reference camera moved");
+          const enc = d.createCommandEncoder();
+          if (!sample) enc.clearBuffer(sums);
+          const pass = enc.beginComputePass();
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, binding);
+          pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+          pass.end();
+          d.queue.submit([enc.finish()]);
+        }
+      } else {
+        await step(1);
+      }
+      const enc = d.createCommandEncoder();
+      if (reference) enc.copyBufferToBuffer(sums, 0, read, 0, size);
+      else {
+        const handles = [
+          gi.filter_images[0],
+          gi.frame.history,
+          gi.frame.next_moments,
+          gi.final_gi_texture_indirect_diffuse,
+        ];
+        handles.forEach((handle, i) =>
+          enc.copyTextureToBuffer(
+            { texture: tex(handle) },
+            { buffer: read, offset: i * bytes_per_row * height, bytesPerRow: bytes_per_row },
+            [width, height]
+          )
+        );
+      }
+      d.queue.submit([enc.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const data = new Uint8Array(read.getMappedRange()).toBase64();
+      read.unmap();
+      if (index === 3) {
+        read.destroy();
+        sums?.destroy();
+      }
+      return { data, matrix, primary: gi.primary_sample_count };
+    }
+    window.__walk = { capture };
+    return { width, height, scene, count, mode };
+  }
   const depthFmt = tex(r.render_strategy.gi.frame.depth).format;
   const depthDecl = depthFmt.startsWith("depth") ? "texture_depth_2d" : "texture_2d<f32>";
   const depthExpr = depthFmt.startsWith("depth")
@@ -322,6 +442,13 @@ async function main() {
       port +
       "/?scene=" +
       scene +
+      (process.env.CAPTURE_ALL ? "&clean" : "") +
+      (process.env.ONLINE_PAIRS === "frozen"
+        ? "&online&frozen"
+        : process.env.ONLINE_PAIRS
+          ? "&online"
+          : "") +
+      (process.env.COLD ? "&cold" : "") +
       (process.env.STATIC ? "&fixed" : "") +
       (process.env.NO_SSS ? "&noSSS" : "") +
       (scene === "BackroomsScene"
@@ -335,10 +462,35 @@ async function main() {
     "(" +
       prepare.toString() +
       ")(" +
-      [scene, mode, count, process.env.GI_STRATEGY || "ptgi"].map(JSON.stringify).join(",") +
+      [
+        scene,
+        mode,
+        count,
+        process.env.GI_STRATEGY || "ptgi",
+        mode === "train" ? fs.readFileSync(path.join(out, "training.bin"), "base64") : null,
+      ]
+        .map(JSON.stringify)
+        .join(",") +
       ")"
   );
   console.log(JSON.stringify(cfg));
+  if (mode === "train") {
+    if (errors.length) throw Error("Training validation errors");
+    fs.writeFileSync(path.join(out, "gate.json"), JSON.stringify(cfg));
+    return;
+  }
+  if (mode === "reference" || mode === "pairs") {
+    const rows = [];
+    for (let i = 0; i < 4; i++) {
+      const { data, ...row } = await wc.executeJavaScript("window.__walk.capture(" + i + ")");
+      fs.writeFileSync(path.join(out, mode + i + ".bin"), Buffer.from(data, "base64"));
+      rows.push(row);
+      console.log(mode, i, row.primary);
+    }
+    fs.writeFileSync(path.join(out, mode + ".json"), JSON.stringify({ cfg, rows, errors }));
+    if (errors.length) throw Error("validation errors");
+    return;
+  }
   wc.sendInputEvent({ type: "keyDown", keyCode: "H" });
   wc.sendInputEvent({ type: "keyUp", keyCode: "H" });
   const frames = new Set(Array.from({ length: count + 1 }, (_, i) => i));
@@ -355,7 +507,7 @@ async function main() {
     v.nonfinite = bad;
     fs.writeFileSync(path.join(out, "f" + idx + ".bin.gz"), zlib.gzipSync(raw, { level: 1 }));
     rows.push(v);
-    if (idx % 20 === 0 || idx === count || idx === count + 24) {
+    if (process.env.CAPTURE_ALL || idx % 20 === 0 || idx === count) {
       fs.writeFileSync(
         path.join(out, "f" + idx + ".png"),
         (await wc.capturePage({ stayHidden: true })).toPNG()

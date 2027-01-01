@@ -54,6 +54,201 @@ multi-layer transformer with a feed-forward backbone.
   temporal-first controls were evaluated but are not included as renderer
   modes in this PR.
 
+## Online joint reconstruction
+
+Use `renderer.gi.ptgi.transformer=online` (6) with denoised accumulation.
+There is one learned model for both spatial reconstruction and temporal
+reuse. It starts with identity features and zero output logits. No checkpoint,
+reference render, external training data or additional ray is needed.
+
+- A workgroup caches sparse observations in an 8×8 tile. Each full-resolution
+  query computes two normalized, geometry-masked convolutions of the same
+  5×5 sparse window. Their radii are expressed in full-resolution pixels.
+  The third value is the reprojected previous resolved GI. Four bilinear
+  taps are validated against the geometric normal and corrected previous
+  position. If valid bilinear mass falls below 0.125, discard the
+  partial result and search a 5×5 neighborhood. If the geometric
+  normal disagrees, a shading-normal match (dot at least 0.8) can recover
+  a tap within three plane tolerances instead of the usual eight. Keep
+  the plane-distance test to reject separated layers.
+  Distance-weighted replacement taps contribute at most two frames of age.
+  Invalid history has zero weight.
+- A 5 → 4 tanh → 3 kernel predictor uses relative color disagreement,
+  near/wide contrast, log-luminance deviation, spatial support and
+  normalized history age. Two logits adjust the initial fine-to-broad
+  odds of 1:3 and history-to-current odds of 2.5 times accepted age.
+  The third output estimates reconstruction risk. Valid predictions
+  store one plus bounded risk in alpha. Zero denotes missing data.
+- One rotating anchor per 8×8 group is excluded from a second forward
+  pass. The held-out irradiance supplies detached targets. Its residual
+  relative to the broad kernel must agree with the fine correction to
+  reward detail. Agreement with a large temporal innovation reduces
+  persistence. Local variance regularizes both tests. Two binary cross
+  entropies train these conditional weights. A squared loss predicts
+  bounded relative residual magnitude discounted for supported detail
+  and lighting change. These are proxies for final error, with no
+  gradient through history or the renderer. The GPU reduction and Adam
+  update run once per frame with learning rate 0.025. All 39 parameters
+  and optimizer state reuse the adaptive layout. Reset and mode changes
+  initialize weights and history. Resizing clears history.
+- The spatial mixture passes through the eight-frame window and five
+  wavelets. The otherwise unused full-size raw texture carries reprojected
+  color and persistence around those filters. A quiet stationary receiver
+  can refresh up to 16% per frame to follow indirect lighting convergence.
+  Motion, variance or disagreement releases that constraint. The resolve
+  caps persistence at 96.5%. A bound on the RGB update for young receivers
+  fades out between two and six samples. Missing history bypasses it.
+- An 8×8 workgroup shares a 16×16 tile of blended light, position, speed
+  and normal. This uses 12 KiB of workgroup storage. Even partial groups
+  stage the entire tile before the barrier. The four-pixel border covers
+  all 24 taps, including the four immediate diagonals. Newly visible
+  receivers favor older neighbors and wider support. History retains
+  some of that estimate until age five. The maximum initial RGB step
+  with valid history is 0.22 times (0.2 plus prior RGB length).
+- Near corners, the strongest facing surface adds contact attenuation
+  with distance and screen-radius falloff. This correction only affects
+  the displayed resolve. Strength decreases with screen velocity to limit
+  flicker. It can miss offscreen occluders and weaken during motion.
+
+### Online measurements
+
+Compared to the preceding online revision, with 61 frames at 828×547
+and 113,436 primary samples per frame. ShadowTest and GITest started at
+reset. Backrooms and Sponza used 120 warm-up frames. The metric compares
+luminance changes on common reprojected receivers sampled every four
+pixels, normalized by 0.12 plus each run's two-frame mean. Short history
+means at most two samples in either baseline frame after excluding the
+first two transitions. This is a disocclusion proxy. Completely unmatched
+pixels are excluded. Motion and genuine lighting changes also contribute.
+
+| Scene | RMS previous → current | Short history RMS | Changes over 0.5 |
+| --- | ---: | ---: | ---: |
+| ShadowTest | 0.01493 → 0.01448 | 0.03267 → 0.03140 | 5 → 3 |
+| GITest | 0.02679 → 0.02536 | 0.08231 → 0.05475 | 67 → 14 |
+| Backrooms | 0.00587 → 0.00582 | 0.01460 → 0.01430 | 0 → 0 |
+| Sponza | 0.01375 → 0.01270 | 0.04568 → 0.03650 | 39 → 15 |
+
+Against pose four at 192 spp, Backrooms mean boundary contrast rose
+from 0.0054 to 0.0160 (reference 0.0241), Sponza from 0.0077 to 0.0113
+(reference 0.0244). The profile compares normal breaks to similar normals
+five pixels inward and includes silhouettes. Profile MAE fell from
+0.03809 to 0.03193 and 0.06750 to 0.06588. RGB error went from 0.06854
+to 0.07156 and 0.05416 to 0.05399. The same paths were used for tuning.
+A repeat gave 34 large changes across all scenes versus 32 in the first
+run and 111 in the previous captures. Short-history RMS again decreased
+on all paths. Backrooms RGB error was 0.06623 on repeat, so its change
+is inconclusive. Its boundary profile MAE was 0.03184 on repeat.
+
+Use `CAPTURE_ALL=1`, mode `online`, count 60 and matching warm-up for both
+revisions. Set `COLD=1` for cold starts. Name outputs `PREFIX-MODE-SceneName`
+and run `python3 tools/experiments/ptgi_transformer_compare.py OUTPUT_DIR PREFIX online --baseline previous SceneName`.
+The separate `--frozen` option retains the original shared scaling using
+the frozen run. Use `ONLINE_PAIRS=1` with `pairs` for reference evaluation.
+
+### Paired GPU timings
+
+With 120 warm-up and 60 measured frames at 1280×720, alternating two
+online windows on the same camera path, median GPU timestamp spans in ms
+were as follows.
+
+| Scene | Resolve | GI passes | Frame |
+| --- | ---: | ---: | ---: |
+| Backrooms | 1.449 → 0.988 | 15.727 → 15.177 | 20.095 → 19.538 |
+| Sponza | 1.719 → 1.037 | 17.583 → 16.833 | 26.224 → 25.446 |
+
+To compare compatible shaders in the same build, register the previous
+kernel and resolve under distinct cooked paths. Set `PTGI_BASELINE_KERNEL`
+and `PTGI_BASELINE_RESOLVE` to those shader paths when running the timing
+tool with mode `online`. Without either override it compares full rate to
+the selected mode. The comparison shaders are scratch assets.
+
+## Neural mode
+
+With denoised accumulation, `neural` (5) adds one full-resolution compute
+pass after the adaptive upscaler and five wavelets. Raw and temporal debug
+modes still expose the sparse samples and the finite eight-frame estimate.
+Full-rate and `adaptive` (4) retain their previous behavior.
+
+### Supervised temporal response
+
+The 4 → 4 tanh → 1 sigmoid network predicts a blend factor for current GI.
+Inputs are relative RGB residual, noise estimated from log moments, maximum
+four-neighbor contrast and signed alignment of the residual with local
+detail. The training target minimizes squared RGB reconstruction error
+against 192-spp irradiance plus a noise-dependent penalty on the squared
+blend factor. History augmentation interpolates toward a neighboring
+pixel to simulate subpixel reprojection. One third of rows come from
+high-contrast pixels. The other two thirds sample all valid receivers.
+
+For each of Backrooms and Sponza, capture four fixed views with a 4°
+pitch offset from the moving path. Disable jitter, warm each pose for
+120 frames, sum the raw full-rate PTGI receiver observations in float32
+on GPU and read the sum and count once per pose. Only receivers with all
+192 valid observations enter supervision. The same surface cache and
+light sampler remain active, so these references can contain noise and
+cache bias. The `pairs` run captures filtered input, prior resolved GI,
+log moments and final GI at quarter rate. Matrix equality is checked
+before constructing targets. The first three poses per scene provide
+147,456 rows. The fourth pose and original moving paths are validation
+data used for selecting reconstruction settings.
+
+`ptgi_train_gate.js` runs 800 seeded batches of 256 on Sundown MLOpsGPU
+with Adam. First and last training batch MSE were 0.21780 and 0.01543.
+The deployed model used pairs from the previous synthetic gate. A fresh
+capture uses the currently deployed model as prior and can change the fit.
+Run Vite and prepare shaders as described below, then use NumPy and Electron.
+
+```sh
+capture=tools/experiments/ptgi_transformer_capture.cjs
+mkdir -p /tmp/pt-gate
+for scene in BackroomsScene SponzaScene; do
+  for mode in reference pairs; do
+    node_modules/.bin/electron "$capture" 5293 "$scene" "/tmp/ref-$scene" "$mode" 192
+  done
+done
+python3 tools/experiments/ptgi_supervision.py /tmp/pt-gate/training.bin /tmp/ref-BackroomsScene /tmp/ref-SponzaScene
+node_modules/.bin/electron "$capture" 5293 SponzaScene /tmp/pt-gate train
+```
+
+The first array of `gate.json` weights maps to the four WGSL matrix
+columns followed by the hidden bias. The second maps to the output
+vector followed by its bias. After updating `ptgi_neural.wgsl` and
+recooking, rerun `pairs` and use `--evaluate` in place of the training
+file argument to score pose four. Preserve the old pairs before overwriting.
+
+### Runtime and measurements
+
+Young histories borrow coplanar neighbors for the first three frames.
+Reprojection rejects incompatible previous depth and normals and weights
+the remaining bilinear taps by radiance agreement. Strong predicted
+changes refresh quickly. Low gains are damped with a minimum refresh
+of 5.5%. The packed chronological records stay independent. After the
+wavelets consume their mean, the neural pass reuses the next history
+texture for recurrent color and the other filter texture for downstream
+bindings. Mode changes, resets and resizes invalidate history.
+
+The 61-frame sweeps used 120 warm-up frames and 113,436 primary samples
+per 828×547 frame in both neural versions. Run capture with
+`CAPTURE_ALL=1` to save every frame without the settings panel.
+Use `neural` as the variant in capture, comparison and timing tools.
+The table compares the synthetic gate with the selected supervised
+reconstruction. The static metric averages per-pixel RGB RMS error
+divided by 0.12 plus reference RGB RMS. Edge error uses the same
+normalization on horizontal differences above 25% of that scale.
+
+| Scene | Motion RMS | Static RGB error | Static edge error | Matched jumps above 50% |
+| --- | ---: | ---: | ---: | ---: |
+| Backrooms | 0.00961 → 0.00909 | 0.07250 → 0.07089 | 0.13349 → 0.13141 | 36 → 46 |
+| Sponza | 0.02557 → 0.02212 | 0.05846 → 0.05636 | 0.24712 → 0.22726 | 298 → 214 |
+
+Backrooms has only 166 qualifying horizontal edges, Sponza 12,027.
+Some contrast is lost in motion, particularly in Sponza. The Backrooms
+validation pose remains darker than the reference. Dynamic lighting
+has not been validated. The separate paired 1280×720 timing runs
+(40 frames per mode) measured median full-rate → neural frame times
+of 44.02 → 33.25 ms and 37.04 → 25.10 ms respectively. The neural
+pass itself took 0.39 and 0.55 ms.
+
 ## Validation methodology
 
 Native Electron WebGPU on the local Apple Silicon desktop. Fixed light

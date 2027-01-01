@@ -2,6 +2,7 @@
 #include "gi/surface_cache_common.wgsl"
 #include "gi/src_common.wgsl"
 #include "gi/src_receiver.wgsl"
+#include "gi/ptgi_reprojection.wgsl"
 
 struct PtgiHistoryParams {
     history_valid: u32,
@@ -47,23 +48,6 @@ fn ptgi_log_luminance(color: vec3<f32>) -> f32 {
     return log2(1.0 + max(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0));
 }
 
-// The previous G-buffer depth describes raster geometry, not the corrected
-// ray intersection. Carry the correction in the otherwise unused eighth word.
-fn ptgi_previous_position(uv: vec2<f32>, depth: f32, correction: f32, view_index: u32) -> vec3<f32> {
-    let view = view_buffer[view_index];
-    let projection = view.prev_projection_matrix;
-    let previous_view = view.prev_view_matrix;
-    if abs(projection[3].w) >= 0.5 {
-        let forward = (vec4<f32>(0.0, 0.0, -1.0, 0.0) * previous_view).xyz;
-        return reconstruct_prev_world_position(uv, depth, view_index) + forward * correction;
-    }
-    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let local_ray = vec3<f32>((ndc + projection[2].xy) / vec2<f32>(projection[0].x, projection[1].y), -1.0);
-    let ray = (vec4<f32>(local_ray, 0.0) * previous_view).xyz;
-    let origin = (vec4<f32>(-previous_view[3].xyz, 0.0) * previous_view).xyz;
-    return origin + ray * (projection[3].z / (depth + projection[2].z) + correction);
-}
-
 fn ptgi_reproject(uv: vec2<f32>, size: vec2<u32>, position: vec3<f32>, normal: vec3<f32>) -> array<vec4<f32>, 7> {
     var result: array<vec4<f32>, 7>;
     if params.history_valid == 0u || any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) {
@@ -96,7 +80,7 @@ fn ptgi_reproject(uv: vec2<f32>, size: vec2<u32>, position: vec3<f32>, normal: v
         for (var j = 0u; j < 7u; j++) {
             let record = ptgi_unpack_sample(select(words[j & 3u], tail[j & 3u], j >= 4u));
             if record.w == 0.0 { continue; }
-            result[j]           += record * w;
+            result[j]             += record * w;
         }
     }
     for (var j = 0u; j < 7u; j++) {
@@ -134,8 +118,8 @@ fn ptgi_fresh_reconstruction(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f
             let kernel = select(0.5, 0.8, x == 0 || y == 0);
             let w = kernel * exp(-gap / tolerance);
             let rgb = max(ray.rgb, vec3<f32>(0.0));
-            sum             += rgb * w;
-            total             += w;
+            sum               += rgb * w;
+            total               += w;
         }
     }
     return max(sum / total, vec3<f32>(0.0));
@@ -178,10 +162,10 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var j = 0u; j < limit; j++) {
         let sample = samples[j];
         let sample_luma = ptgi_log_luminance(sample.rgb);
-        sum           += vec4<f32>(sample.rgb * sample.w, sample.w);
+        sum             += vec4<f32>(sample.rgb * sample.w, sample.w);
         let delta = sample_luma - mean_luma;
-        mean_luma       += delta * sample.w / max(sum.w, 1e-6);
-        deviation       += delta * (sample_luma - mean_luma) * sample.w;
+        mean_luma         += delta * sample.w / max(sum.w, 1e-6);
+        deviation         += delta * (sample_luma - mean_luma) * sample.w;
         if j < 3u {
             words[j + 1u] = ptgi_pack_sample(sample);
         } else if j < 6u {

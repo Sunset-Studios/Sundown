@@ -7,7 +7,7 @@ const [port, scene, out, mode = "interval", countArg = "120"] = process.argv.sli
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
-async function prepare(scene, mode, count, ablate) {
+async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_kernel) {
   const resource = (s) =>
     performance.getEntriesByType("resource").find((e) => e.name.includes(s)).name;
   const { Renderer } = await import(resource("/renderer/renderer.js"));
@@ -152,9 +152,18 @@ async function prepare(scene, mode, count, ablate) {
     {
       off: 0,
       adaptive: 4,
+      neural: 5,
+      online: 6,
     }[mode] ?? 0
   );
   r.render_strategy.gi.set_accumulation("denoised");
+  if (baseline_kernel) {
+    r.render_strategy.gi.online_pass.shader_setup.pipeline_shaders.compute.path = baseline_kernel;
+  }
+  if (baseline_resolve) {
+    r.render_strategy.gi.online_resolve.shader_setup.pipeline_shaders.compute.path =
+      baseline_resolve;
+  }
   r.render_strategy.gi.reset();
   r.render_strategy.taa.reset_history();
   await step(120);
@@ -185,7 +194,17 @@ async function prepare(scene, mode, count, ablate) {
     return groups;
   };
   i = 0;
-  return { scene, start, end, count, mode, strategy: "ptgi", render: r.render_resolution };
+  return {
+    scene,
+    start,
+    end,
+    count,
+    mode,
+    baseline_resolve,
+    baseline_kernel,
+    strategy: "ptgi",
+    render: r.render_resolution,
+  };
 }
 
 async function main() {
@@ -221,12 +240,15 @@ async function main() {
             : "")
     );
     await new Promise((r) => setTimeout(r, 1000));
+    const baseline = windows.length === 0 ? process.env.PTGI_BASELINE_RESOLVE : null;
+    const kernel = windows.length === 0 ? process.env.PTGI_BASELINE_KERNEL : null;
+    const variant = windows.length === 0 && !baseline && !kernel ? "denoised" : mode;
     cfg.push(
       await wc.executeJavaScript(
         "(" +
           prepare.toString() +
           ")(" +
-          [scene, windows.length === 0 ? "denoised" : mode, count, false]
+          [scene, variant, count, false, baseline || null, kernel || null]
             .map(JSON.stringify)
             .join(",") +
           ")"

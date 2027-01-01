@@ -22,6 +22,8 @@ const ptgi_filter_second_shader = {
   },
 };
 
+const online_mode = 6;
+
 const ptgi_transformer_adaptive_shader = {
   pipeline_shaders: {
     compute: {
@@ -94,8 +96,27 @@ export class PTGI {
       inputs: Array(9),
       outputs: Array(2),
     };
+    this.online_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_online.wgsl" } } },
+      keys: ["ptgi_online_0", "ptgi_online_1"],
+      inputs: Array(15),
+      outputs: Array(3),
+    };
+    this.online_resolve = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_online_resolve.wgsl" } } },
+      keys: ["ptgi_online_resolve_0", "ptgi_online_resolve_1"],
+      inputs: Array(8),
+      outputs: Array(2),
+    };
+    this.online_initial = new Float32Array(156);
+    for (let i = 0; i < 4; i++) this.online_initial[i * 5] = 1;
+    this.dispatch_training = (g, f) => g.get_physical_pass(f.current_pass).dispatch(39, 1, 1);
     this.transformer_upload = (g) =>
-      g.get_physical_buffer(this.transformer_model).write_raw(this.transformer_adaptive_initial);
+      g
+        .get_physical_buffer(this.transformer_model)
+        .write_raw(
+          this.transformer === online_mode ? this.online_initial : this.transformer_adaptive_initial
+        );
     this.transformer_update_upload = (g) =>
       g
         .get_physical_buffer(this.transformer_update_uniform)
@@ -146,6 +167,12 @@ export class PTGI {
     this.history_params = new Uint32Array([0, 8, 0, 0]);
     this.history_pass_keys = ["ptgi_temporal_0", "ptgi_temporal_1"];
     this.seed_keys = ["ptgi_seed_0", "ptgi_seed_1", "ptgi_seed_filtered"];
+    this.neural_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_neural.wgsl" } } },
+      keys: ["ptgi_neural_0", "ptgi_neural_1"],
+      inputs: Array(11),
+      outputs: Array(2),
+    };
     this.history_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_temporal.wgsl" } } },
       inputs: Array(15),
@@ -259,6 +286,7 @@ export class PTGI {
     frame.force_recreate = force_recreate;
     this.resize_image(this.raw_config, force_recreate);
     frame.output = graph.create_image(this.raw_config);
+    frame.online_skip = frame.output;
     if (mode !== 0) {
       this.sparse_config.width = Math.ceil(width / 2);
       this.sparse_config.height = Math.ceil(height / 2);
@@ -467,11 +495,41 @@ export class PTGI {
       graph.add_pass(`ptgi_atrous_${i}`, RenderPassFlags.Compute, filter, this.dispatch);
       diffuse = output;
     }
-    return diffuse;
+    if (this.transformer === online_mode) {
+      const resolve = this.online_resolve;
+      resolve.bind_group_cache_key = resolve.keys[frame.history_slot];
+      resolve.inputs[0] = diffuse;
+      resolve.inputs[1] = frame.online_skip;
+      resolve.inputs[2] = resolve.outputs[0] = frame.next_history;
+      resolve.inputs[3] = resolve.outputs[1] = filter_images[1];
+      resolve.inputs[4] = frame.output;
+      resolve.inputs[5] = frame.next_moments;
+      resolve.inputs[6] = frame.depth;
+      resolve.inputs[7] = frame.motion;
+      graph.add_pass("ptgi_online_resolve", RenderPassFlags.Compute, resolve, this.dispatch);
+      return filter_images[1];
+    }
+    if (this.transformer !== 5) return diffuse;
+    const neural = this.neural_pass;
+    neural.bind_group_cache_key = neural.keys[frame.history_slot];
+    neural.inputs[0] = this.history_buffer;
+    neural.inputs[1] = diffuse;
+    neural.inputs[2] = frame.history;
+    neural.inputs[3] = frame.next_moments;
+    neural.inputs[4] = frame.previous_moments;
+    neural.inputs[5] = frame.depth;
+    neural.inputs[6] = frame.prev_depth;
+    neural.inputs[7] = frame.motion;
+    neural.inputs[8] = frame.previous_tail;
+    neural.inputs[9] = neural.outputs[0] = frame.next_history;
+    neural.inputs[10] = neural.outputs[1] = filter_images[1];
+    graph.add_pass("ptgi_neural", RenderPassFlags.Compute, neural, this.dispatch);
+    return filter_images[1];
   }
 
   /** Reconstruct sparse primary observations with geometry-masked local attention. */
   add_transformer(graph, frame) {
+    const online = this.transformer === online_mode;
     this.resize_image(this.transformer_output_config, frame.force_recreate);
     const output = graph.create_image(this.transformer_output_config);
     const model_config = this.transformer_adaptive_config;
@@ -492,7 +550,26 @@ export class PTGI {
     this.transformer_grad_config.force = grad_words > this.transformer_grad_config.size;
     this.transformer_grad_config.size = Math.max(grad_words, this.transformer_grad_config.size);
     const gradients = graph.create_buffer(this.transformer_grad_config);
-    const pass = this.transformer_pass;
+    this.transformer_update_data[0] = groups;
+    this.transformer_update_data[1] = Number(online);
+    this.transformer_update_data[2] = Number(this.history_valid);
+    this.transformer_update_uniform = graph.create_buffer(this.transformer_update_config);
+    graph.add_pass(
+      "ptgi_transformer_update_upload",
+      RenderPassFlags.GraphLocal,
+      {},
+      this.transformer_update_upload
+    );
+    const pass = online ? this.online_pass : this.transformer_pass;
+    if (online) {
+      pass.bind_group_cache_key = pass.keys[frame.history_slot];
+      pass.inputs[9] = frame.history;
+      pass.inputs[10] = frame.previous_moments;
+      pass.inputs[11] = frame.prev_depth;
+      pass.inputs[12] = frame.previous_tail;
+      pass.inputs[13] = this.transformer_update_uniform;
+      pass.inputs[14] = pass.outputs[2] = frame.online_skip;
+    }
     pass.inputs[0] = this.radiance_cache.params;
     pass.inputs[1] = frame.sparse_output;
     pass.inputs[2] = frame.depth;
@@ -503,25 +580,20 @@ export class PTGI {
     pass.inputs[7] = pass.outputs[0] = output;
     pass.inputs[8] = pass.outputs[1] = gradients;
     graph.add_pass(
-      `ptgi_transformer_${this.transformer}`,
+      online ? "ptgi_online" : this.transformer === 5 ? "ptgi_transformer_5" : "ptgi_transformer_4",
       RenderPassFlags.Compute,
       pass,
       this.dispatch
-    );
-    this.transformer_update_data[0] = groups;
-    this.transformer_update_uniform = graph.create_buffer(this.transformer_update_config);
-    graph.add_pass(
-      "ptgi_transformer_update_upload",
-      RenderPassFlags.GraphLocal,
-      {},
-      this.transformer_update_upload
     );
     const update = this.transformer_adaptive_update;
     update.inputs[0] = this.transformer_update_uniform;
     update.inputs[1] = update.outputs[0] = this.transformer_model;
     update.inputs[2] = gradients;
-    graph.add_pass("ptgi_transformer_update", RenderPassFlags.Compute, update, (g, f) =>
-      g.get_physical_pass(f.current_pass).dispatch(39, 1, 1)
+    graph.add_pass(
+      "ptgi_transformer_update",
+      RenderPassFlags.Compute,
+      update,
+      this.dispatch_training
     );
     frame.output = output;
   }
