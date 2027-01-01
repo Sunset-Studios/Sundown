@@ -490,7 +490,11 @@ async function main() {
           ? "&online"
           : "") +
       (process.env.COLD ? "&cold" : "") +
-      (process.env.LIGHT_STEP ? "&fixed&light_step" : "") +
+      (process.env.LIGHT_STEP === "moving"
+        ? "&light_step"
+        : process.env.LIGHT_STEP
+          ? "&fixed&light_step"
+          : "") +
       (process.env.STATIC ? "&fixed" : "") +
       (process.env.NO_SSS ? "&noSSS" : "") +
       (scene === "BackroomsScene"

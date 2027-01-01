@@ -4028,8 +4028,8 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   const temporal = add();
   const online = passes.find((pass) => pass.name === "ptgi_online");
   const decoder = passes.find((pass) => pass.name === "ptgi_online_resolve");
-  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 5);
-  assert.ok(passes.some((pass) => pass.name === "ptgi_atrous_compact"));
+  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 4);
+  assert.equal(passes.find((pass) => pass.name === "ptgi_atrous_1").inputs[1], temporal.outputs[0]);
   assert.equal(strategy.filter_passes[4].data[0], 14);
   assert.equal(decoder.inputs[0], "ptgi_filter_0");
   assert.equal(decoder.outputs[1], "ptgi_filter_1");
@@ -4423,7 +4423,7 @@ test("PTGI online limits early excursions and releases the limit as history matu
   const values = new Float32Array(5).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
   assert.equal(values[0], 8);
-  assert.ok(Math.abs(values[1] - 1.126) < 1e-5);
+  assert.ok(Math.abs(values[1] - 1.108) < 1e-5);
   assert.equal(values[2], 2.75);
   assert.equal(values[3], 1);
   assert.equal(values[4], 0);
@@ -4443,13 +4443,13 @@ test("PTGI tiled contact shading rejects light across corners and ignores recedi
     @compute @workgroup_size(1) fn check() {
       tile[68].light = vec4<f32>(1,1,1,8);
       tile[68].normal = vec3<f32>(0,0,1);
-      tile[70].light = vec4<f32>(99,0,0,8);
-      tile[70].position = vec3<f32>(0.01,0,0.01);
-      tile[70].normal = vec3<f32>(-1,0,0);
+      tile[69].light = vec4<f32>(99,0,0,8);
+      tile[69].position = vec3<f32>(0.01,0,0.01);
+      tile[69].normal = vec3<f32>(-1,0,0);
       values[0] = online_spatial(68,0u,1.0);
-      tile[70].position = vec3<f32>(0.01,0,-0.01);
+      tile[69].position = vec3<f32>(0.01,0,-0.01);
       values[1] = online_spatial(68,0u,1.0);
-      tile[70].position = vec3<f32>(1,0,1);
+      tile[69].position = vec3<f32>(1,0,1);
       values[2] = online_spatial(68,0u,1.0);
     }
   `;
@@ -4534,4 +4534,44 @@ test("PTGI lighting evidence requires mature, consistent changes over the footpr
   assert.equal(values[1], -1);
   assert.ok(Math.abs(values[2]) < 0.5);
   assert.equal(values[3], 0);
+});
+
+test("PTGI limits moving radiance feedback while allowing confirmed light changes", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online_resolve.wgsl", import.meta.url),
+    "utf8"
+  );
+  const feedback = source.slice(
+    source.indexOf("let deviation ="),
+    source.indexOf("let packed_tail")
+  );
+  const shader = `
+    struct Tap { speed: f32, };
+    var<private> tile: array<Tap, 1>;
+    fn evaluate(speed: f32, change: f32, persistence: f32) -> vec2<f32> {
+      let index = 0;
+      tile[index].speed = speed;
+      let previous = vec4<f32>(1,0,0,persistence);
+      let result = vec4<f32>(1.05,0,0,8);
+      let candidate = result.rgb;
+      let current = vec4<f32>(2,0,0,8);
+      let young = 0.0;
+      ${feedback}
+      return vec2<f32>(light.x, seed.x);
+    }
+    @group(0) @binding(0) var<storage, read_write> values: array<vec2<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      values[0] = evaluate(5,0,0.95);
+      values[1] = evaluate(5,1,0.95);
+      values[2] = evaluate(0,0,0.95);
+      values[3] = evaluate(5,0,0);
+    }
+  `;
+  const values = new Float32Array(8).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
+  assert.ok(values[0] > 1 && values[0] < 1.005);
+  assert.equal(values[0], values[1]);
+  assert.ok(values[2] > 1.1);
+  assert.equal(values[2], values[3]);
+  assert.ok(values.subarray(4).every((value) => Math.abs(value - 1.05) < 1e-5));
 });

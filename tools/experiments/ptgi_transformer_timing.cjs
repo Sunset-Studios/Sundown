@@ -14,7 +14,8 @@ async function prepare(
   ablate,
   baseline_resolve,
   baseline_kernel,
-  baseline_wide
+  baseline_wide,
+  baseline_compact
 ) {
   const resource = (s) =>
     performance.getEntriesByType("resource").find((e) => e.name.includes(s)).name;
@@ -168,6 +169,7 @@ async function prepare(
   if (baseline_wide) {
     r.render_strategy.gi.online_compact_filter = false;
   }
+  if (baseline_compact) r.render_strategy.gi.online_first_filter = 0;
   if (baseline_kernel) {
     r.render_strategy.gi.online_pass.shader_setup.pipeline_shaders.compute.path = baseline_kernel;
   }
@@ -214,6 +216,7 @@ async function prepare(
     baseline_resolve,
     baseline_kernel,
     compact: r.render_strategy.gi.online_compact_filter,
+    first_filter: r.render_strategy.gi.online_first_filter,
     strategy: "ptgi",
     render: r.render_resolution,
   };
@@ -255,13 +258,16 @@ async function main() {
     const baseline = windows.length === 0 ? process.env.PTGI_BASELINE_RESOLVE : null;
     const kernel = windows.length === 0 ? process.env.PTGI_BASELINE_KERNEL : null;
     const wide = windows.length === 0 && process.env.PTGI_BASELINE_WIDE === "1";
-    const variant = windows.length === 0 && !baseline && !kernel && !wide ? "denoised" : mode;
+    const compact = windows.length === 0 && process.env.PTGI_BASELINE_COMPACT === "1";
+    if (compact && wide) throw Error("Select a single PTGI baseline filter");
+    const variant =
+      windows.length === 0 && !baseline && !kernel && !wide && !compact ? "denoised" : mode;
     cfg.push(
       await wc.executeJavaScript(
         "(" +
           prepare.toString() +
           ")(" +
-          [scene, variant, count, false, baseline || null, kernel || null, wide]
+          [scene, variant, count, false, baseline || null, kernel || null, wide, compact]
             .map(JSON.stringify)
             .join(",") +
           ")"

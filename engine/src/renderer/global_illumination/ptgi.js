@@ -179,6 +179,8 @@ export class PTGI {
       outputs: Array(4),
     };
     this.online_compact_filter = true;
+    this.online_first_filter = 1;
+    this.online_start_keys = ["ptgi_atrous_start_0", "ptgi_atrous_start_1"];
     this.filter_passes = [1, 2, 4, 8, 16].map((step, index) => ({
       data: new Uint32Array([step, 0, 0, 0]),
       keys: [`ptgi_atrous_${index}_0`, `ptgi_atrous_${index}_1`],
@@ -478,10 +480,13 @@ export class PTGI {
     const compact = this.transformer === online_mode && this.online_compact_filter;
     this.filter_passes[0].shader_setup = compact ? ptgi_filter_shader : ptgi_filter_first_shader;
     this.filter_passes[4].data[0] = compact ? 14 : 16;
-    for (let i = 0; i < this.filter_passes.length; ++i) {
+    const first = compact ? this.online_first_filter : 0;
+    for (let i = first; i < this.filter_passes.length; ++i) {
       const filter = this.filter_passes[i];
       const output = filter_images[i & 1];
-      filter.bind_group_cache_key = filter.keys[frame.history_slot];
+      filter.bind_group_cache_key = (first === 1 && i === 1 ? this.online_start_keys : filter.keys)[
+        frame.history_slot
+      ];
       filter.uniform = graph.create_buffer(filter.config);
       graph.add_pass(
         filter.config.name,
