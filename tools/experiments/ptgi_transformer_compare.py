@@ -79,6 +79,7 @@ def compare_motion(scene, baseline, one_pixel=False):
             raise ValueError("Invalid quarter-rate capture")
     changes = []
     short_history = []
+    recovery = []
     for index in range(1, len(views)):
         current, previous = original[index], original[index - 1]
         other, prior = trained[index], trained[index - 1]
@@ -94,13 +95,20 @@ def compare_motion(scene, baseline, one_pixel=False):
         changes.append(np.abs(now - before) / scale)
         age = np.minimum(current[:, :, 0, 3], previous[y, x, 0, 3])
         short_history.append((age[valid] <= 2) & (index > 2))
+        first_pair = (previous[y, x, 0, 3] == 1) & (current[:, :, 0, 3] == 2)
+        first_pair &= (prior[y, x, 0, 3] == 1) & (other[:, :, 0, 3] == 2)
+        recovery.append(first_pair[valid] & (index > 2))
     delta = np.concatenate(changes, axis=1)
     if not delta.shape[1]:
         raise ValueError("No common receivers")
     young = delta[:, np.concatenate(short_history)]
+    recovered = delta[:, np.concatenate(recovery)]
     return {
         "scene": scene,
         "moving_contrast": [motion_contrast(rows) for rows in (cameras, views)],
+        "first_pair_count": recovered.shape[1],
+        "first_pair_rms": np.sqrt(np.mean(recovered**2, axis=1)).tolist() if recovered.size else None,
+        "first_pair_p99": np.percentile(recovered, 99, axis=1).tolist() if recovered.size else None,
         "short_history": young.shape[1],
         "short_rms": np.sqrt(np.mean(young**2, axis=1)).tolist() if young.size else None,
         "short_jumps": np.sum(young > 0.5, axis=1).tolist(),

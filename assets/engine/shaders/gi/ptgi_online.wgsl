@@ -104,6 +104,7 @@ fn model_row(i: u32) -> vec4<f32> {
     return vec4<f32>(model[i], model[i + 1u], model[i + 2u], model[i + 3u]);
 }
 
+// Online tokens reuse feature.xy for the shared anchor since normal is already stored separately.
 // A single 5-4-3 kernel predictor attends to two spatial scales and recurrent radiance.
 fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, hold_out: bool) -> OnlineEstimate {
     var result: OnlineEstimate;
@@ -119,7 +120,7 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, ho
             let local = center + vec2<i32>(x,y);
             let key = tokens[u32(local.y * 8 + local.x)];
             if key.color.w <= 0.0 {continue;}
-            let anchor = anchor_pixel(origin + local);
+            let anchor = vec2<i32>(key.feature.xy);
             if hold_out && all(anchor == pixel) {continue;}
             let delta = key.position - query.position;
             let agreement = dot(key.normal, query.normal);
@@ -227,7 +228,9 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group
     let tile = origin + vec2<i32>(i32(lane & 7u), i32(lane >> 3u));
     var token: ReceiverToken;
     if all(vec2<u32>(tile) < (params.resolution + 1u) / 2u) {
-        token = load_receiver(anchor_pixel(tile), true);
+        let anchor = anchor_pixel(tile);
+        token = load_receiver(anchor, true);
+        token.feature = vec4<f32>(vec2<f32>(anchor), token.feature.zw);
     }
     tokens[lane] = token;
     workgroupBarrier();

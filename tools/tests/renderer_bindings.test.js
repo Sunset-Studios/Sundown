@@ -3905,8 +3905,7 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   let spatial_enabled = true;
   let transformer_mode = 0;
   const PTGI = runInNewContext(
-    source.slice(source.indexOf("const ptgi_filter_shader")).replace("export class", "class") +
-      "\nPTGI;",
+    source.slice(source.indexOf("const online_mode")).replace("export class", "class") + "\nPTGI;",
     {
       SurfaceRadianceCache: Cache,
       PTGITraceBatch: Batch,
@@ -3986,9 +3985,9 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(first.inputs[13], second.outputs[3]);
   assert.equal(first.outputs[3], second.inputs[13]);
   assert.equal(strategy.history_params[2], 0);
-  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 5);
-  assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_filter_0");
-  assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], "ptgi_filter_0");
+  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 0);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, second.outputs[0]);
+  assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], second.outputs[0]);
   assert.ok(resources.every((name) => name.startsWith("ptgi_")));
   strategy.set_accumulation("off");
   assert.equal(add(), undefined);
@@ -4011,9 +4010,9 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(strategy.history_params[0], 0);
   assert.equal(strategy.primary_sample_count, 32);
   const resolve = passes.find((pass) => pass.name === "ptgi_neural");
-  assert.equal(resolve.inputs[1], "ptgi_filter_0");
-  assert.equal(resolve.outputs[0], cold.outputs[0]);
-  assert.equal(resolve.outputs[1], "ptgi_filter_1");
+  assert.equal(resolve.inputs[1], cold.outputs[0]);
+  assert.notEqual(resolve.outputs[0], cold.outputs[0]);
+  assert.equal(resolve.outputs[1], "ptgi_resolved");
   assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], resolve.outputs[1]);
   add();
   const warm = passes.find((pass) => pass.name === "ptgi_neural");
@@ -4021,18 +4020,24 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(warm.inputs[2], resolve.outputs[0]);
   assert.notEqual(warm.key, resolve.key);
   strategy.set_accumulation("temporal");
-  add();
+  const isolated = add();
+  assert.notEqual(isolated.key, cold.key);
+  assert.notEqual(isolated.outputs[0], cold.outputs[0]);
   assert.ok(!passes.some((pass) => pass.name === "ptgi_neural"));
   strategy.set_accumulation("denoised");
   transformer_mode = 6;
   const temporal = add();
   const online = passes.find((pass) => pass.name === "ptgi_online");
   const decoder = passes.find((pass) => pass.name === "ptgi_online_resolve");
-  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 4);
-  assert.equal(passes.find((pass) => pass.name === "ptgi_atrous_1").inputs[1], temporal.outputs[0]);
-  assert.equal(strategy.filter_passes[4].data[0], 14);
-  assert.equal(decoder.inputs[0], "ptgi_filter_0");
-  assert.equal(decoder.outputs[1], "ptgi_filter_1");
+  assert.ok(!passes.some((pass) => pass.name.startsWith("ptgi_atrous_")));
+  const context = passes.find((pass) => pass.name === "ptgi_online_context");
+  assert.equal(context.inputs[0], temporal.outputs[0]);
+  assert.equal(context.inputs[1], temporal.outputs[1]);
+  assert.equal(context.inputs[4], online.outputs[0]);
+  assert.equal(context.inputs[5], online.outputs[2]);
+  assert.equal(decoder.inputs[0], context.outputs[0]);
+  assert.notEqual(decoder.inputs[0], decoder.outputs[0]);
+  assert.equal(decoder.outputs[1], "ptgi_resolved");
   assert.equal(online.inputs[1], "ptgi_sparse_primary");
   assert.equal(strategy.primary_sample_count, 32);
   assert.equal(strategy.transformer_update_data[2], 0);
@@ -4053,12 +4058,12 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   strategy.set_accumulation("temporal");
   add();
   assert.ok(!passes.some((pass) => pass.name === "ptgi_online_resolve"));
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_online_context"));
   assert.equal(strategy.transformer_update_data[2], 0);
   strategy.set_accumulation("denoised");
   transformer_mode = 0;
   assert.equal(add().inputs[1], "ptgi_raw");
-  assert.ok(passes.some((pass) => pass.name === "ptgi_atrous_0"));
-  assert.equal(strategy.filter_passes[4].data[0], 16);
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_online_context"));
   assert.equal(strategy.history_params[0], 0);
   assert.equal(strategy.primary_sample_count, 128);
   assert.equal(strategy.history_configs[0].width, 16);
@@ -4067,11 +4072,13 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(add(), undefined);
   assert.equal(strategy.final_gi_texture_indirect_diffuse, "ptgi_sparse_debug");
   assert.ok(!passes.some((pass) => pass.name === "ptgi_transformer_update"));
-
 });
 
 test("PTGI is the default GI strategy and RTGI remains selectable", () => {
   const name = EngineCVars.Renderer.GIStrategy;
+  const reconstruction = EngineCVars.Renderer.PTGITransformer;
+  assert.equal(CVarSystem.get_definition(reconstruction).default_value, 6);
+  assert.equal(CVarSystem.get(reconstruction), 6);
   assert.equal(CVarSystem.get_definition(name).default_value, GIStrategyType.PTGI);
   assert.equal(CVarSystem.get(name), GIStrategyType.PTGI);
   try {
@@ -4399,6 +4406,46 @@ test("PTGI online held-out gradients match finite differences for all 39 paramet
   assert.ok(gradient[83] > 0, "corroborated detail favors the narrow kernel");
   assert.ok(gradient[84] > 0, "isolated noise raises predicted risk");
   assert.ok(gradient[85] > 0, "corroborated change reduces persistence");
+});
+
+test("PTGI context borrows stable light only on matching planes and releases it at maturity", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online_context.wgsl", import.meta.url),
+    "utf8"
+  );
+  const shader = `
+    ${source.slice(source.indexOf("struct ContextKey"), source.indexOf("fn context_key"))}
+    struct View { view_position: vec4<f32>, };
+    var<private> view_buffer: array<View, 1>;
+    fn gather(age: f32, gap: f32) -> vec3<f32> {
+      let pixel = vec2<i32>(4);
+      let origin = vec2<i32>(-4);
+      let view = 0u;
+      let risk = 0.0;
+      var query: ContextKey;
+      query.light = vec4<f32>(1,0,0,age);
+      query.normal = vec3<f32>(0,0,1);
+      keys[55].normal = query.normal;
+      keys[55].position = vec3<f32>(0,0,gap);
+      keys[55].light = vec4<f32>(1,0,0,8);
+      keys[55].correction = vec3<f32>(-1,1,0);
+      ${source.slice(source.indexOf("let young ="), source.lastIndexOf("textureStore"))}
+      return total.rgb / total.w;
+    }
+    @group(0) @binding(0) var<storage, read_write> samples: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      samples[0] = vec4<f32>(gather(1,0),1);
+      samples[1] = vec4<f32>(gather(8,0),1);
+      samples[2] = vec4<f32>(gather(1,1),1);
+    }
+  `;
+  const samples = new Float32Array(12).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
+    0: { 0: samples },
+  });
+  assert.ok(samples[1] > 0.8 && samples[1] < 1);
+  assert.ok(Math.abs(samples[0] + samples[1] - 1) < 1e-6);
+  assert.deepEqual(Array.from(samples.subarray(4)), [1, 0, 0, 1, 1, 0, 0, 1]);
 });
 
 test("PTGI online limits early excursions and releases the limit as history matures", () => {

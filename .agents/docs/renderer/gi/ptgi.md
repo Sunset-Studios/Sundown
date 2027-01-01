@@ -9,7 +9,7 @@ path tracer and not a radiance-cascade mode. Set the console variable
 
 1. Use the visible G-buffer position, depth correction, geometric normal and
    stable receiver-plane position, as in RTGI.
-2. Launch one cosine-weighted hemisphere path per valid visible pixel through
+2. Launch one cosine-weighted hemisphere path per 2×2 tile by default through
    the shared BVH. A temporally advancing R2 sequence supplies the directions.
    The existing triangle emitter proposal and analytic-light sampling provide
    direct-light samples; forward and reverse MIS both use the same
@@ -37,25 +37,22 @@ path tracer and not a radiance-cascade mode. Set the console variable
    previous cache values for multibounce; compatible young cells can seed
    from the resolved visible estimate. No cascade buffers, probes, interval
    merge, or RC source-field visibility passes are allocated by PTGI.
-5. Reconstruct fresh primary samples over a geometry-compatible 3×3
-   neighborhood before temporal accumulation. Reproject the finite history
+5. Upscale fresh primary samples with the online model. Full-rate mode
+   uses a 3×3 neighborhood instead. Reproject the finite history
    using motion, geometric normals, previous depth and position tests.
    Seven chronological RGBE estimates plus the current frame form an exact
    sliding eight-frame window, expiring one observation per frame rather than
    two every other frame. The spare word stores the previous raster depth
    correction, so reprojection compares the actual receiving planes and
-   accounts for larger pixel footprints at grazing angles. No filtered-history
-   recursion occurs. Accumulate the log-luminance deviation with a weighted
+   accounts for larger pixel footprints at grazing angles. Keep recurrent display feedback out of the
+   chronological window. Accumulate the log-luminance deviation with a weighted
    online variance update in f32; store the variance itself, not a pair of
    half-float raw moments, so bright low-variance areas retain precision.
-   Five geometry/variance-weighted wavelet passes (steps 1, 2, 4, 8, 16)
-   reconstruct the output, weighting samples by valid frame support with a
-   conservative final pass. The first two passes share their geometry and
-   color neighborhoods in workgroup tiles, retaining the same filter taps.
-   Online mode skips step 1 and uses 3×3 passes at steps 2, 4, 8 and 14.
-   Step 2 reads the temporal output with separate bind-group keys. The resolve writes the other ping-pong
-   image and stores recurrent light separately from the finite sample window.
-   Separate bind-group keys are required for each ping-pong history slot.
+   Online reconstruction gathers geometry-compatible estimates in a single
+   pass using the predicted risk and history age. Newly exposed receivers can
+   borrow reprojected light from stable neighbors. The tiled resolve writes
+   separate feedback and display textures. Contact shading affects only the
+   display. Bind groups distinguish both history slots and neural scratch output.
 6. Deferred lighting applies the visible material. SSR uses its existing
    ray-traced fallback, with the same world cache and visible diffuse result.
    Broad glossy reflections of distant, untextured large emitter triangles
@@ -117,7 +114,7 @@ source hierarchy is rebuilt from the current compact emitters.
 
 ## Experimental spatial path reuse
 
-Set `renderer.gi.ptgi.spatial_reuse=true` to opt in. It remains off by
+Use full-rate mode and set `renderer.gi.ptgi.spatial_reuse=true` to opt in. It remains off by
 default: initial tests lower raw transport variance but the remaining
 correlated final-image noise and GPU cost do not yet justify enabling it
 universally. The feature does not maintain temporal reservoirs.
@@ -145,11 +142,12 @@ receiver and endpoint RGBA32Uint, guide R32Uint, secondary and resolved
 RGBA16Float. No extra history is allocated. The zero-emitter dispatch
 optimization is independent of this option and runs in default mode too.
 
-## Experimental quarter-rate attention
-The opt-in `renderer.gi.ptgi.transformer` control selects `online` for a joint
-self-supervised spatial and temporal kernel, `adaptive` for local attention
-or `neural` for attention with a supervised temporal gate. Default is `off`; the
-full-rate path and history budget are unchanged. The [quarter-rate
+## Quarter-rate attention
+
+`renderer.gi.ptgi.transformer` defaults to `online` for a joint self-supervised
+spatial and temporal kernel. Select `adaptive` for local attention, `neural`
+for attention with a supervised gate or `off` for full-rate tracing. Full-rate
+and adaptive modes end at the finite temporal estimate. The [quarter-rate
 attention research guide](ptgi_transformer.md) documents the exact ray lattice,
 reusable attention math, training, temporal ordering ablations and benchmarks.
 
@@ -167,7 +165,7 @@ reusable attention math, training, temporal ordering ablations and benchmarks.
 - `assets/engine/shaders/gi/ptgi_guiding.wgsl`: sector sampling and PDF.
 - `assets/engine/shaders/gi/ptgi_spatial_common.wgsl` and
   `ptgi_spatial_fused.wgsl`: opt-in reciprocal spatial proposal reuse.
-- `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_atrous.wgsl`:
+- `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_online_context.wgsl`:
   receiver-validated temporal and spatial reconstruction.
 - `assets/engine/shaders/gi/ptgi_online.wgsl` and `ptgi_online_resolve.wgsl`:
   online kernel inference, self-supervision and tiled filtering with separately reprojected contact shading. Both
@@ -183,7 +181,7 @@ reusable attention math, training, temporal ordering ablations and benchmarks.
   with either strategy. RC probe visualizations and RTGI-specific statistics
   are not applicable to PTGI. For experimental isolation, the strategy's
   `set_accumulation("off")` exposes the raw sample and `"temporal"` isolates
-  fresh-sample reconstruction and finite temporal stage; `"denoised"` (default) also runs the wavelet passes.
+  fresh-sample reconstruction and finite temporal stage. The default `"denoised"` runs the selected reconstruction.
 
 Validate comparison with identical camera/light clock/warm-up, matched
 world-space surface cohorts through long motion, reference path-tracer

@@ -91,7 +91,7 @@ export const engine_cvar_config = Object.freeze({
     {
       name: EngineCVars.Renderer.PTGITransformer,
       type: CVarType.Enum,
-      default_value: 0,
+      default_value: 6,
       values: {
         off: 0,
         adaptive: 4,
@@ -99,7 +99,7 @@ export const engine_cvar_config = Object.freeze({
         online: 6,
       },
       description:
-        "Experimental quarter-rate primary transport and cross-attention reconstruction.",
+        "PTGI reconstruction. Online learns at quarter rate by default. Off traces at full rate.",
     },
     {
       name: EngineCVars.Renderer.PTGISpatialReuse,
