@@ -5,7 +5,7 @@ Start with the matching overview. Stop when it answers the question. For deeper 
 | Task | First read | Detail |
 | --- | --- | --- |
 | RTGI / SRCGI / Split Radiance Cascades, emissive sampling, multi-bounce surface cache, accumulation, SSR fallback, deferred lighting, `rtgi_stats` | [RTGI overview and implementation map](renderer/gi/rtgi.md) | [Dataflow](renderer/gi/srcgi.md#4-visual-dataflow), [invariants](renderer/gi/srcgi.md#5-non-negotiable-invariants), [verification](renderer/gi/srcgi.md#6-agent-verification-checklist) |
-| PTGI / per-pixel path-traced GI, radiance-cache reuse, history and online reconstruction | [PTGI overview](renderer/gi/ptgi.md) | [Shared surface cache](renderer/gi/rtgi.md), [quarter-rate attention](renderer/gi/ptgi_transformer.md) |
+| PTGI / per-pixel path-traced GI, radiance-cache reuse, history and online reconstruction | [PTGI overview](renderer/gi/ptgi.md) | [Shared surface cache](renderer/gi/rtgi.md), [online reconstruction at 1 and ¼ spp](renderer/gi/ptgi_transformer.md) |
 | TLAS / BVH construction, topology reuse, GPU refitting | [GPU TLAS construction and refitting](acceleration/tlas.md) | [Validation](acceleration/tlas.md#verification) |
 | CPU/GPU ML tape, resident tensors, backpropagation, optimizer and MLScene | [ML backend](ml/gpu.md) | [Verification](ml/gpu.md#verification) |
 | Diagnostics, smoke catalogs, Electron smoke lifecycle and reports | [Runtime smoke checks](tools/smoke.md) | [Repair workflow](../skills/smoke-repair/SKILL.md) |

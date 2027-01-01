@@ -21,6 +21,8 @@
 @group(1) @binding(14) var skip_texture: texture_storage_2d<rgba16float, write>;
 
 #include "gi/ptgi_tokens.wgsl"
+
+var<workgroup> tokens: array<ReceiverToken, 144>;
 #include "gi/ptgi_reprojection.wgsl"
 
 struct OnlineEstimate {
@@ -30,7 +32,9 @@ struct OnlineEstimate {
     confidence: f32,
     hidden: vec4<f32>,
     weights: vec3<f32>,
-    risk: f32,
+    bandwidth: f32,
+    dense: bool,
+    boundary: f32,
     rgb: vec3<f32>,
     valid: f32,
     shadow: f32,
@@ -81,20 +85,20 @@ fn online_prior(query: ReceiverToken, pixel: vec2<i32>, distance: f32) -> Online
         let delta = ptgi_previous_position(coord_to_uv(p, size), depth, bitcast<f32>(textureLoad(previous_tail, p, 0).w), u32(frame_info.view_index)) - query.position;
         let plane = select(query.normal, surface.normal, geometric);
         let grazing = abs(dot(plane, look));
-        let radius = select(3.0, 8.0, geometric) / select(max(0.6, grazing), 1.0, geometric && !fallback);
+        let radius = select(3.0, 8.0, geometric) / max(0.35, grazing);
         if abs(dot(delta, plane)) > tolerance || length(delta) > radius * tolerance {continue;}
         let factors = select(1.0 - fraction, fraction, offset != vec2<i32>(0));
         let displacement = vec2<f32>(p) - texel;
         let weight = select(factors.x * factors.y, 1.0 / (1.0 + dot(displacement, displacement)), fallback);
         prior.rgb = prior.rgb + weight * sample.rgb;
-        prior.count = prior.count + weight * min(floor(sample.w), select(8.0, 2.0, fallback));
+        prior.count = prior.count + weight * min(floor(sample.w), select(4.0, 2.0, fallback));
         prior.variance = prior.variance + weight * state.y;
         prior.shadow = prior.shadow + weight * fract(sample.w);
         mass = mass + weight;
     }
     if mass < 0.05 {return OnlinePrior();}
     prior.rgb = prior.rgb / mass;
-    prior.count = clamp(prior.count / mass, 1.0, 8.0);
+    prior.count = clamp(prior.count / mass, 1.0, 4.0);
     prior.variance = prior.variance / mass;
     prior.shadow = prior.shadow / mass;
     return prior;
@@ -105,6 +109,13 @@ fn model_row(i: u32) -> vec4<f32> {
 }
 
 // Online tokens reuse feature.xy for the shared anchor since normal is already stored separately.
+// Opposite probes exclude the center, including when it is the held-out teacher.
+fn online_probe(index: i32, normal: vec3<f32>) -> f32 {
+    let key = tokens[index];
+    let intensity = length(key.color.rgb);
+    return select(-1.0, intensity / (0.5 + intensity), key.color.w > 0.0 && dot(key.normal, normal) > 0.85);
+}
+
 // A single 5-4-3 kernel predictor attends to two spatial scales and recurrent radiance.
 fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, hold_out: bool) -> OnlineEstimate {
     var result: OnlineEstimate;
@@ -112,13 +123,24 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, ho
     let distance = length(view_buffer[u32(frame_info.view_index)].view_position.xyz - query.position);
     let tolerance = max(0.006, distance * 0.0008);
     let prior = online_prior(query, pixel, distance);
-    let center = pixel / 2 - origin;
+    let dense = params.primary_sampling == 0u;
+    let center = select(pixel / 2, pixel, dense) - origin;
+    let pitch = select(8, 12, dense);
+    var axis = vec2<f32>(0.0);
+    if dense {
+        let index = center.y * pitch + center.x;
+        let slope = vec2<f32>(
+            online_probe(index + 2, query.normal) - online_probe(index - 2, query.normal),
+            online_probe(index + 2 * pitch, query.normal) - online_probe(index - 2 * pitch, query.normal)
+        );
+        axis = slope * inverseSqrt(0.09 + dot(slope, slope));
+    }
     var narrow = vec4<f32>(0.0);
     var wide = vec4<f32>(0.0);
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
             let local = center + vec2<i32>(x,y);
-            let key = tokens[u32(local.y * 8 + local.x)];
+            let key = tokens[u32(local.y * pitch + local.x)];
             if key.color.w <= 0.0 {continue;}
             let anchor = vec2<i32>(key.feature.xy);
             if hold_out && all(anchor == pixel) {continue;}
@@ -130,7 +152,9 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, ho
             let radius = dot(offset, offset);
             let geometry = -gap / tolerance - 12.0 * (1.0 - agreement) - abs(key.feature.w - query.feature.w);
             let color = vec4<f32>(max(key.color.rgb, vec3<f32>(0.0)), 1.0);
-            narrow = narrow + color * exp(geometry - radius * 0.23);
+            let across = dot(offset, axis);
+            let metric = radius * (0.23 - 0.12 * dot(axis, axis)) + 1.05 * across * across;
+            narrow = narrow + color * exp(geometry - metric);
             wide = wide + color * exp(geometry - radius * 0.042);
         }
     }
@@ -143,19 +167,25 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, ho
     let scale = 0.2 + length(broad) + length(prior.rgb);
     let residual = select(0.0, length(prior.rgb - broad) / scale, prior.count > 0.0);
     let contrast = length(fine - broad) / scale;
-    let support = min(wide.w / 12.0, 1.0);
+    let support = min(wide.w / select(12.0, 21.0, dense), 1.0);
+    result.dense = dense;
     result.colors = mat3x3<f32>(fine, broad, prior.rgb);
     result.features = min(vec4<f32>(residual, contrast, sqrt(max(prior.variance, 0.0)), support), vec4<f32>(1.0));
-    result.confidence = prior.count / 8.0;
+    result.confidence = prior.count / 4.0;
     let encoder = mat4x4<f32>(model_row(0u), model_row(4u), model_row(8u), model_row(12u));
     result.hidden = tanh(encoder * result.features + model_row(16u) * result.confidence + model_row(20u));
     let scores = vec3<f32>(dot(model_row(24u), result.hidden), dot(model_row(28u), result.hidden), dot(model_row(32u), result.hidden)) + vec3<f32>(model[36], model[37], model[38]);
     let narrow_odds = ml_attention_exp(scores.x, 0.0) / 3.0;
-    let temporal_odds = 2.5 * prior.count * ml_attention_exp(scores.y, 0.0);
+    let temporal_odds = 2.5 * prior.count * mix(1.0, 1.75, result.confidence) * ml_attention_exp(scores.y, 0.0);
     let fraction = narrow_odds / (1.0 + narrow_odds);
     let persistence = temporal_odds / (1.0 + temporal_odds);
     result.weights = vec3<f32>(fraction, 1.0 - fraction, persistence);
-    result.risk = scores.z;
+    result.bandwidth = scores.z;
+    if dense {
+        result.boundary = max(1.0 - support, smoothstep(0.02, 0.16, prior.shadow));
+        let radius_logit = scores.z + 1.0 - 3.0 * result.boundary;
+        result.bandwidth = 1.0 / (1.0 + exp(-radius_logit));
+    }
     result.valid = 1.0;
     result.shadow = prior.shadow;
     if !hold_out {
@@ -182,11 +212,19 @@ fn online_targets(estimate: OnlineEstimate, observation: vec3<f32>) -> vec3<f32>
     let uncertainty = 0.025 + 0.5 * noise;
     let noise_floor = uncertainty * uncertainty;
     let agreement = clamp(dot(detail, observed) / (noise_floor + dot(detail, detail)), 0.0, 1.0);
-    let narrow = mix(0.055, 0.6, agreement * (1.0 - noise));
+    var detail_limit = 0.6;
+    if estimate.dense {detail_limit = 0.88;}
+    let narrow = mix(0.055, detail_limit, agreement * (1.0 - noise));
     let evidence = clamp(dot(innovation, observed + innovation) / (noise_floor + dot(innovation, innovation)), 0.0, 1.0);
     let change = evidence * smoothstep(0.4, 0.9, length(innovation) - noise);
-    let age = estimate.confidence * 8.0;
-    let persistence = min(0.965, 4.0 * age / (1.0 + 4.0 * age));
+    let age = estimate.confidence * 4.0;
+    let odds = 4.0 * age * mix(1.0, 1.75, estimate.confidence);
+    let persistence = min(0.965, odds / (1.0 + odds));
+    if estimate.dense {
+        let detail_weight = agreement * smoothstep(0.005, 0.04, length(detail));
+        let radius = mix(0.87, 0.08, max(estimate.boundary, detail_weight));
+        return vec3<f32>(narrow, persistence * (1.0 - change), radius);
+    }
     let surprise = length(observed);
     let risk = surprise / (0.08 + surprise) * (1.0 - 0.7 * agreement) * (1.0 - change);
     return vec3<f32>(narrow, persistence * (1.0 - change), risk);
@@ -195,7 +233,7 @@ fn online_targets(estimate: OnlineEstimate, observation: vec3<f32>) -> vec3<f32>
 fn online_gradient(estimate: OnlineEstimate, observation: vec4<f32>, slot: u32) {
     let valid = observation.w > 0.0 && estimate.weights.y > 0.0;
     let targets = online_targets(estimate, observation.rgb);
-    let logits = vec3<f32>(estimate.weights.x, estimate.weights.z, estimate.risk) - targets;
+    let logits = vec3<f32>(estimate.weights.x, estimate.weights.z, estimate.bandwidth) - targets;
     var hidden_gradient = vec4<f32>(0.0);
     for (var head = 0u; head < 3u; head++) {
         let gradient = select(0.0, logits[head], valid);
@@ -218,33 +256,46 @@ fn online_gradient(estimate: OnlineEstimate, observation: vec4<f32>, slot: u32) 
 }
 
 // Positive integers through 2048 are exact in binary16. Reserve zero for missing predictions.
-fn online_metadata(risk: f32, shadow: f32) -> f32 {
-    return 1.0 + round(saturate(risk) * 31.0) + 32.0 * round(clamp(shadow * 128.0, 0.0, 63.0));
+fn online_metadata(bandwidth: f32, shadow: f32) -> f32 {
+    return 1.0 + round(saturate(bandwidth) * 31.0) + 32.0 * round(clamp(shadow * 128.0, 0.0, 63.0));
 }
 
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let origin = vec2<i32>(group.xy * 4u) - 2;
-    let tile = origin + vec2<i32>(i32(lane & 7u), i32(lane >> 3u));
-    var token: ReceiverToken;
-    if all(vec2<u32>(tile) < (params.resolution + 1u) / 2u) {
-        let anchor = anchor_pixel(tile);
-        token = load_receiver(anchor, true);
-        token.feature = vec4<f32>(vec2<f32>(anchor), token.feature.zw);
+    let dense = params.primary_sampling == 0u;
+    let span = select(4u, 8u, dense);
+    let pitch = span + 4u;
+    let origin = vec2<i32>(group.xy * span) - 2;
+    let extent = ptgi_sample_resolution(params);
+    for (var i = lane; i < pitch * pitch; i = i + 64u) {
+        let tile = origin + vec2<i32>(i32(i % pitch), i32(i / pitch));
+        var token: ReceiverToken;
+        if all(vec2<u32>(tile) < extent) {
+            let anchor = anchor_pixel(tile);
+            token = load_receiver(anchor, true);
+            token.feature = vec4<f32>(vec2<f32>(anchor), token.feature.zw);
+        }
+        tokens[i] = token;
     }
-    tokens[lane] = token;
     workgroupBarrier();
     if any(id.xy >= params.resolution) {return;}
     let pixel = vec2<i32>(id.xy);
-    let query = load_receiver(pixel, false);
+    var query: ReceiverToken;
+    if dense {
+        let local = id.xy % 8u + 2u;
+        query = tokens[local.y * pitch + local.x];
+    } else {
+        query = load_receiver(pixel, false);
+    }
     let result = online_estimate(query, pixel, origin, false);
     textureStore(skip_texture, pixel, result.skip);
-    let metadata = result.valid * online_metadata(result.risk, result.shadow);
+    let metadata = result.valid * online_metadata(result.bandwidth, result.shadow);
     textureStore(reconstructed, pixel, vec4<f32>(result.rgb, metadata));
     if lane == 0u {
-        let offset = vec2<i32>(i32((params.frame >> 2u) & 3u), i32((params.frame >> 4u) & 3u));
-        let sample_tile = min(vec2<i32>(group.xy * 4u) + offset, vec2<i32>((params.resolution - 1u) / 2u));
-        let teacher = anchor_pixel(sample_tile);
+        let phase = select(params.frame >> 2u, params.frame, dense);
+        let offset = vec2<u32>(phase % span, (phase / span) % span);
+        let sample_tile = min(group.xy * span + offset, extent - 1u);
+        let teacher = anchor_pixel(vec2<i32>(sample_tile));
         let held = load_receiver(teacher, true);
         let estimate = online_estimate(held, teacher, origin, true);
         let slot = (group.y * ((params.resolution.x + 7u) / 8u) + group.x) * 40u;

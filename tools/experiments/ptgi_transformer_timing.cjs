@@ -14,7 +14,8 @@ async function prepare(
   ablate,
   baseline_resolve,
   baseline_kernel,
-  baseline_context
+  baseline_context,
+  baseline_temporal
 ) {
   const resource = (s) =>
     performance.getEntriesByType("resource").find((e) => e.name.includes(s)).name;
@@ -162,6 +163,7 @@ async function prepare(
       adaptive: 4,
       neural: 5,
       online: 6,
+      online_full: 7,
     }[mode] ?? 0
   );
   r.render_strategy.gi.set_accumulation("denoised");
@@ -176,7 +178,11 @@ async function prepare(
     r.render_strategy.gi.online_context.shader_setup.pipeline_shaders.compute.path =
       baseline_context;
   }
-  if (baseline_kernel || baseline_resolve || baseline_context)
+  if (baseline_temporal) {
+    r.render_strategy.gi.history_pass.shader_setup.pipeline_shaders.compute.path =
+      baseline_temporal;
+  }
+  if (baseline_kernel || baseline_resolve || baseline_context || baseline_temporal)
     r.render_graph.recreate_pipeline_states();
   r.render_strategy.gi.reset();
   r.render_strategy.taa.reset_history();
@@ -217,7 +223,9 @@ async function prepare(
     baseline_resolve,
     baseline_kernel,
     baseline_context,
+    baseline_temporal,
     strategy: "ptgi",
+    primary_samples: r.render_strategy.gi.primary_sample_count,
     render: r.render_resolution,
   };
 }
@@ -258,13 +266,25 @@ async function main() {
     const baseline = windows.length === 0 ? process.env.PTGI_BASELINE_RESOLVE : null;
     const kernel = windows.length === 0 ? process.env.PTGI_BASELINE_KERNEL : null;
     const context = windows.length === 0 ? process.env.PTGI_BASELINE_CONTEXT : null;
-    const variant = windows.length === 0 && !baseline && !kernel && !context ? "denoised" : mode;
+    const temporal = windows.length === 0 ? process.env.PTGI_BASELINE_TEMPORAL : null;
+    const reference = mode === "online_full" ? "online" : "denoised";
+    const variant =
+      windows.length === 0 && !baseline && !kernel && !context && !temporal ? reference : mode;
     cfg.push(
       await wc.executeJavaScript(
         "(" +
           prepare.toString() +
           ")(" +
-          [scene, variant, count, false, baseline || null, kernel || null, context || null]
+          [
+            scene,
+            variant,
+            count,
+            false,
+            baseline || null,
+            kernel || null,
+            context || null,
+            temporal || null,
+          ]
             .map(JSON.stringify)
             .join(",") +
           ")"

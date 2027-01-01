@@ -15,6 +15,8 @@
 
 #include "gi/ptgi_tokens.wgsl"
 
+var<workgroup> tokens: array<ReceiverToken, 64>;
+
 struct AttentionResult {
     color: vec3<f32>,
     valid: f32,

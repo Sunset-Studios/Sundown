@@ -8,6 +8,11 @@ import {
 } from "./radiance_caches/surface_cache.js";
 
 const online_mode = 6;
+const online_full_mode = 7;
+
+function is_online(mode) {
+  return mode === online_mode || mode === online_full_mode;
+}
 
 const ptgi_transformer_adaptive_shader = {
   pipeline_shaders: {
@@ -25,7 +30,7 @@ export class PTGI {
     this.batches = [];
     this.reuse_batches = [];
     this.spatial_reuse = null;
-    this.transformer = online_mode;
+    this.transformer = online_full_mode;
     this.debug_level = -1;
     this.accumulation = "denoised";
     this.history_index = 0;
@@ -100,7 +105,7 @@ export class PTGI {
       g
         .get_physical_buffer(this.transformer_model)
         .write_raw(
-          this.transformer === online_mode ? this.online_initial : this.transformer_adaptive_initial
+          is_online(this.transformer) ? this.online_initial : this.transformer_adaptive_initial
         );
     this.transformer_update_upload = (g) =>
       g
@@ -136,7 +141,7 @@ export class PTGI {
     this.online_context = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_online_context.wgsl" } } },
       keys: ["ptgi_context_0", "ptgi_context_1"],
-      inputs: Array(7),
+      inputs: Array(8),
       outputs: Array(1),
     };
     this.black_config = {
@@ -231,13 +236,15 @@ export class PTGI {
     }
     this.width = width;
     this.height = height;
-    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, online_mode);
+    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, online_full_mode);
     if (mode !== this.transformer) {
       this.transformer = mode;
       this.transformer_init = true;
       this.history_valid = false;
       graph.mark_pass_cache_bind_groups_dirty(true);
     }
+    const denoise = this.accumulation !== "off";
+    const sparse = mode !== 0 && mode !== online_full_mode;
     const use_spatial = mode === 0 && CVarSystem.get(EngineCVars.Renderer.PTGISpatialReuse, false);
     if (this.spatial_reuse !== use_spatial) {
       this.spatial_reuse = use_spatial;
@@ -264,7 +271,12 @@ export class PTGI {
     this.resize_image(this.raw_config, force_recreate);
     frame.output = graph.create_image(this.raw_config);
     frame.online_skip = frame.output;
-    if (mode !== 0) {
+    if (denoise && is_online(mode)) {
+      this.resize_image(this.context_config, force_recreate);
+      frame.context = graph.create_image(this.context_config);
+      if (!sparse) frame.output = frame.context;
+    }
+    if (sparse) {
       this.sparse_config.width = Math.ceil(width / 2);
       this.sparse_config.height = Math.ceil(height / 2);
       this.sparse_config.force = force_recreate;
@@ -284,7 +296,6 @@ export class PTGI {
     }
     frame.extra_c0_counts = graph.create_buffer(this.queue_config);
     const black = graph.create_image(this.black_config);
-    const denoise = this.accumulation !== "off";
     frame.reuse_prior_moments = black;
     frame.reuse_prior_history = black;
     frame.reuse_key = 2;
@@ -318,8 +329,8 @@ export class PTGI {
       frame.history = black;
     }
 
-    const count = mode === 0 ? width * height : Math.ceil(width / 2) * Math.ceil(height / 2);
-    this.radiance_cache.params_data[11] = mode !== 0 ? 2 : 0;
+    const count = sparse ? Math.ceil(width / 2) * Math.ceil(height / 2) : width * height;
+    this.radiance_cache.params_data[11] = sparse ? 2 : 0;
     this.primary_sample_count = count;
     this.radiance_cache.begin_frame(
       graph,
@@ -329,11 +340,14 @@ export class PTGI {
       emissive_lights,
       compact_transforms
     );
-    const batches =
-      mode !== 0 ? this.transformer_batches : use_spatial ? this.reuse_batches : this.batches;
+    const batches = sparse
+      ? this.transformer_batches
+      : use_spatial
+        ? this.reuse_batches
+        : this.batches;
     for (let i = 0, start = 0; start < count; ++i, start += RTGI_PIXEL_BATCH_SIZE) {
       const batch = (batches[i] ??= new PTGITraceBatch(
-        mode !== 0
+        sparse
           ? `ptgi_sparse_pixels_${i}`
           : use_spatial
             ? `ptgi_reuse_pixels_${i}`
@@ -347,7 +361,7 @@ export class PTGI {
     }
     this.radiance_cache.add_passes(graph, frame);
     if (use_spatial) this.add_spatial_reuse(graph, frame);
-    if (mode !== 0) {
+    if (mode !== 0 && (denoise || sparse)) {
       if (!denoise) {
         this.resize_image(this.sparse_debug_config, frame.force_recreate);
         const output = graph.create_image(this.sparse_debug_config);
@@ -367,7 +381,7 @@ export class PTGI {
       // Only resolved estimates can bootstrap compatible, young visible cells.
       this.radiance_cache.seed_pass.bind_group_cache_key =
         this.seed_keys[
-          this.accumulation === "temporal" || (mode !== online_mode && mode !== 5)
+          this.accumulation === "temporal" || (!is_online(mode) && mode !== 5)
             ? frame.history_slot
             : 2
         ];
@@ -418,7 +432,9 @@ export class PTGI {
 
   add_denoise(graph, frame) {
     this.history_params[0] = Number(this.history_valid);
+    this.history_params[1] = is_online(this.transformer) ? 4 : 8;
     this.history_params[2] = Number(this.transformer !== 0);
+    this.history_params[3] = Number(this.transformer === online_full_mode);
     this.history_buffer = graph.create_buffer(this.history_params_config);
     graph.add_pass(
       "ptgi_history_upload",
@@ -454,11 +470,10 @@ export class PTGI {
     this.history_valid = true;
     if (this.accumulation === "temporal") return frame.next_history;
 
-    if (this.transformer !== online_mode && !neural_resolve) return frame.next_history;
+    if (!is_online(this.transformer) && !neural_resolve) return frame.next_history;
     this.resize_image(this.resolved_config, frame.force_recreate);
     const resolved = graph.create_image(this.resolved_config);
-    if (this.transformer === online_mode) {
-      this.resize_image(this.context_config, frame.force_recreate);
+    if (is_online(this.transformer)) {
       const context = this.online_context;
       context.bind_group_cache_key = context.keys[frame.history_slot];
       context.inputs[0] = frame.next_history;
@@ -467,7 +482,8 @@ export class PTGI {
       context.inputs[3] = frame.motion;
       context.inputs[4] = frame.output;
       context.inputs[5] = frame.online_skip;
-      context.inputs[6] = context.outputs[0] = graph.create_image(this.context_config);
+      context.inputs[6] = context.outputs[0] = frame.context;
+      context.inputs[7] = this.history_buffer;
       graph.add_pass("ptgi_online_context", RenderPassFlags.Compute, context, this.dispatch);
       const resolve = this.online_resolve;
       resolve.bind_group_cache_key = resolve.keys[frame.history_slot];
@@ -499,9 +515,9 @@ export class PTGI {
     return resolved;
   }
 
-  /** Reconstruct sparse primary observations with geometry-masked local attention. */
+  /** Reconstruct primary observations with geometry-masked local attention. */
   add_transformer(graph, frame) {
-    const online = this.transformer === online_mode;
+    const online = is_online(this.transformer);
     this.resize_image(this.transformer_output_config, frame.force_recreate);
     const output = graph.create_image(this.transformer_output_config);
     const model_config = this.transformer_adaptive_config;
@@ -543,7 +559,7 @@ export class PTGI {
       pass.inputs[14] = pass.outputs[2] = frame.online_skip;
     }
     pass.inputs[0] = this.radiance_cache.params;
-    pass.inputs[1] = frame.sparse_output;
+    pass.inputs[1] = frame.output;
     pass.inputs[2] = frame.depth;
     pass.inputs[3] = frame.normal;
     pass.inputs[4] = frame.motion;

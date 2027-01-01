@@ -193,6 +193,7 @@ async function prepare(scene, mode, count, strategy, training) {
       adaptive: 4,
       neural: 5,
       online: 6,
+      online_full: 7,
       online_frozen: 6,
       pairs: new URLSearchParams(location.search).has("online") ? 6 : 5,
     }[mode] ?? 0
