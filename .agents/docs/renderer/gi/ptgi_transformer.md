@@ -130,7 +130,7 @@ reference render, external training data or additional ray is needed.
   full rate and five at quarter rate. The shared tile holds 121 keys
   (100 used at quarter rate) to accommodate differences in lattice phase. Each key pools a diagonal pair on
   the same surface, weighted by sample count. Reject incompatible planes
-  and normals. Decode the learned radius to 3.5–10 pixels at 1 spp.
+  and normals. Decode the learned radius to 3.2–11.5 pixels at 1 spp.
   Blend from a conservative 13 pixels on the first observation to the
   prediction by age four. The predicted width also controls eccentricity.
   Four adjacent shared keys provide the axis from log light and surface
@@ -139,7 +139,9 @@ reference render, external training data or additional ray is needed.
   and draw on the reprojected color of confident neighbors,
   fading that contribution to zero by age four. The center sample always
   contributes, even on thin features. A receiver much darker than the
-  gather can restore up to 44% attenuation, ramping from two to four
+  gather can restore up to 48% attenuation for narrow predictions.
+  Wide predictions limit this to 8% to avoid reinforcing noisy dark
+  samples. Scale both limits by support, ramping from two to four
   samples and neighborhood weight one to five. This preserves chromaticity
   but can darken a persistently noisy surface. The full-size raw texture carries
   reprojected light and persistence. A quiet stationary receiver
@@ -161,20 +163,24 @@ reference render, external training data or additional ray is needed.
   RGB change to 0.09 times (0.2 plus prior RGB length). A second bound
   applies to the spatial result and fades between three and four samples.
   Give the compatible neighborhood at least 65% weight in the spatial
-  result. Store 100% of the unshadowed result for young receivers and 85% at
-  rest and maturity. Confidence in motion limiting reaches one at four
+  result. Store 100% of the unshadowed result for young receivers and 87% at
+  rest and maturity. Confidence in motion limiting reaches one at 2.5
   pixels per frame, four samples and persistence 0.8. Tighten the limit
   on unconfirmed RGB changes from 0.00405 to 0.000378 times (0.2 plus
   prior RGB length) between six and fifteen pixels per frame. This lets
   slow pans correct noise without large excursions during fast reveals.
-  Feed the limited result back at the same confidence. Coherent lighting
+  Blend up to 26% of the same-plane spatial estimate back into
+  the limited update. Ramp from zero at previous RGB length 0.1 to full
+  weight at 1.3. Cap the contribution at 12% of the fast update limit.
+  This damps variation that otherwise persists on moving surfaces. Coherent lighting
   changes mix in a separate faster update. Small changes can still lag.
 - Contact strength varies from 0.29 to 0.14 over 1.5–9 pixels of motion.
+  Add up to 0.05 to this strength in dim areas.
   Limit the horizon to 0.45 so a single strong tap cannot dominate.
   A nearby darker plane facing the receiver contributes up to 0.39
   additional attenuation. Fade the contribution over seven depth-scaled
   tolerances from the plane. Quantize reprojected attenuation to
-  six bits, saturating at 63/128. Initialize from 35% of measured
+  six bits, saturating at 63/128. Initialize from 39% of measured
   attenuation at age one.
   Reproject attenuation independently of lighting, using the fractional
   part of history alpha at increments of 1/128. The integer part is age.

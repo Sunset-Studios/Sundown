@@ -4530,20 +4530,22 @@ test("PTGI preserves measured shadow detail only with mature, well-supported sam
     @compute @workgroup_size(1) fn check() {
       let total = vec4<f32>(10,5,0,5);
       let shadow = vec4<f32>(0,0,0,4);
-      samples[0] = vec4<f32>(context_light(shadow, total),1);
-      samples[1] = vec4<f32>(context_light(shadow, total * 0.2),1);
-      samples[2] = vec4<f32>(context_light(vec4<f32>(0,0,0,2), total),1);
-      samples[3] = vec4<f32>(context_light(vec4<f32>(4,2,0,4), total),1);
+      samples[0] = vec4<f32>(context_light(shadow, total, 0.0),1);
+      samples[1] = vec4<f32>(context_light(shadow, total * 0.2, 0.0),1);
+      samples[2] = vec4<f32>(context_light(vec4<f32>(0,0,0,2), total, 0.0),1);
+      samples[3] = vec4<f32>(context_light(vec4<f32>(4,2,0,4), total, 0.0),1);
+      samples[4] = vec4<f32>(context_light(shadow, total, 1.0),1);
     }
   `;
-  const samples = new Float32Array(16).fill(NaN);
+  const samples = new Float32Array(20).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
     0: { 0: samples },
   });
-  assert.ok(Math.abs(samples[0] - 1.12) < 1e-6);
+  assert.ok(Math.abs(samples[0] - 1.04) < 1e-6);
   assert.equal(samples[0], 2 * samples[1]);
   assert.equal(samples[2], 0);
-  for (let i = 4; i < samples.length; i += 4) {
+  assert.ok(Math.abs(samples[16] - 1.84) < 1e-6);
+  for (let i = 4; i < 16; i += 4) {
     assert.deepEqual(Array.from(samples.subarray(i, i + 4)), [2, 1, 0, 1]);
   }
 });
@@ -4699,7 +4701,7 @@ test("PTGI tiled contact shading rejects light across corners and ignores recedi
   `;
   const values = new Float32Array(16).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
-  assert.ok(Math.abs(values[3] - (1 - 0.29 * 0.45)) < 1e-6);
+  assert.ok(Math.abs(values[3] - (1 - (0.29 + 0.05 / (1 + 3 * Math.sqrt(3))) * 0.45)) < 1e-6);
   assert.deepEqual(Array.from(values.subarray(0, 3)), [1, 1, 1]);
   assert.ok(values.subarray(4, 12).every((v) => v === 1));
   assert.ok(values[15] < values[3] && values[15] > 0.5);
@@ -4736,7 +4738,7 @@ test("PTGI shadow history keeps risk and occlusion distinct and rejects stale re
   assert.equal((samples[8] - 1) & 31, 16);
   assert.ok(Math.abs(samples[3] - 0.2) < 1e-6);
   assert.equal(samples[4], 0);
-  assert.ok(Math.abs(samples[9] - 0.035) < 1e-6);
+  assert.ok(Math.abs(samples[9] - 0.039) < 1e-6);
   assert.equal(samples[5], 0);
   assert.ok(samples[6] > 0 && samples[6] < samples[7] && samples[7] < 0.3);
 });
@@ -4795,35 +4797,44 @@ test("PTGI limits moving radiance feedback while allowing confirmed light change
   const shader = `
     struct Tap { speed: f32, };
     var<private> tile: array<Tap, 1>;
-    fn evaluate(speed: f32, change: f32, persistence: f32) -> vec2<f32> {
+    fn evaluate(speed: f32, change: f32, persistence: f32, step_size: f32, light_level: f32) -> vec2<f32> {
       let index = 0;
       tile[index].speed = speed;
-      let previous = vec4<f32>(1,0,0,persistence);
-      let result = vec4<f32>(1.05,0,0,8);
+      let previous = vec4<f32>(light_level, 0, 0, persistence);
+      let result = vec4<f32>(light_level + step_size, 0, 0, 4);
       let candidate = result.rgb;
-      let current = vec4<f32>(2,0,0,8);
+      let current = vec4<f32>(2, 0, 0, 4);
       let young = 0.0;
       ${feedback}
       return vec2<f32>(light.x, seed.x);
     }
     @group(0) @binding(0) var<storage, read_write> values: array<vec2<f32>>;
     @compute @workgroup_size(1) fn check() {
-      values[0] = evaluate(5,0,0.95);
-      values[1] = evaluate(5,1,0.95);
-      values[2] = evaluate(0,0,0.95);
-      values[3] = evaluate(5,0,0);
-      values[4] = evaluate(20,0,0.95);
-      values[5] = evaluate(20,1,0.95);
+      values[0] = evaluate(5, 0, 0.95, 0.05, 1);
+      values[1] = evaluate(5, 1, 0.95, 0.05, 1);
+      values[2] = evaluate(0, 0, 0.95, 0.05, 1);
+      values[3] = evaluate(5, 0, 0, 0.05, 1);
+      values[4] = evaluate(20, 0, 0.95, 0.05, 1);
+      values[5] = evaluate(20, 1, 0.95, 0.05, 1);
+      values[6] = evaluate(5, 0, 0.95, 10, 1);
+      values[7] = evaluate(5, 0, 0.95, 0.05, 0.1);
     }
   `;
-  const values = new Float32Array(12).fill(NaN);
+  const values = new Float32Array(16).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
-  assert.ok(Math.abs(values[0] - (1 + 1.2 * 0.135 * 0.03)) < 1e-6);
+  const spatial_weight = 0.26 * 0.75 ** 2 * (3 - 2 * 0.75);
+  const expected = (limit) =>
+    1 + 0.05 * spatial_weight + (1 - spatial_weight) * 1.2 * 0.135 * limit;
+  assert.ok(Math.abs(values[0] - expected(0.03)) < 1e-6);
+  assert.ok(Math.abs(values[14] - (0.1 + 0.3 * 0.135 * 0.03)) < 1e-6);
+  assert.equal(values[14], values[15]);
   assert.equal(values[0], values[1]);
+  assert.ok(values[12] > values[0] && values[12] < 1.025);
+  assert.equal(values[12], values[13]);
   assert.ok(values[2] > 1.1);
   assert.equal(values[2], values[3]);
   assert.ok(values.subarray(4, 8).every((value) => Math.abs(value - 1.05) < 1e-5));
-  assert.ok(Math.abs(values[8] - (1 + 1.2 * 0.135 * 0.0028)) < 1e-6);
+  assert.ok(Math.abs(values[8] - expected(0.0028)) < 1e-6);
   assert.equal(values[9], values[8]);
   assert.equal(values[10], values[2]);
   assert.equal(values[11], values[3]);
