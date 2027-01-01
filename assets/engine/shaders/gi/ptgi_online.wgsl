@@ -116,48 +116,8 @@ fn online_probe(index: i32, normal: vec3<f32>) -> f32 {
     return select(-1.0, intensity / (0.5 + intensity), key.color.w > 0.0 && dot(key.normal, normal) > 0.85);
 }
 
-// A single 5-4-3 kernel predictor attends to two spatial scales and recurrent radiance.
-fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, hold_out: bool) -> OnlineEstimate {
+fn online_predict(narrow: vec4<f32>, wide: vec4<f32>, prior: OnlinePrior, pixel: vec2<i32>, dense: bool, hold_out: bool) -> OnlineEstimate {
     var result: OnlineEstimate;
-    if query.color.w <= 0.0 {return result;}
-    let distance = length(view_buffer[u32(frame_info.view_index)].view_position.xyz - query.position);
-    let tolerance = max(0.006, distance * 0.0008);
-    let prior = online_prior(query, pixel, distance);
-    let dense = params.primary_sampling == 0u;
-    let center = select(pixel / 2, pixel, dense) - origin;
-    let pitch = select(8, 12, dense);
-    var axis = vec2<f32>(0.0);
-    if dense {
-        let index = center.y * pitch + center.x;
-        let slope = vec2<f32>(
-            online_probe(index + 2, query.normal) - online_probe(index - 2, query.normal),
-            online_probe(index + 2 * pitch, query.normal) - online_probe(index - 2 * pitch, query.normal)
-        );
-        axis = slope * inverseSqrt(0.09 + dot(slope, slope));
-    }
-    var narrow = vec4<f32>(0.0);
-    var wide = vec4<f32>(0.0);
-    for (var y = -2; y <= 2; y++) {
-        for (var x = -2; x <= 2; x++) {
-            let local = center + vec2<i32>(x,y);
-            let key = tokens[u32(local.y * pitch + local.x)];
-            if key.color.w <= 0.0 {continue;}
-            let anchor = vec2<i32>(key.feature.xy);
-            if hold_out && all(anchor == pixel) {continue;}
-            let delta = key.position - query.position;
-            let agreement = dot(key.normal, query.normal);
-            let gap = max(abs(dot(query.normal, delta)), abs(dot(key.normal, delta)));
-            if agreement < 0.85 || gap > tolerance + 0.035 * length(delta) {continue;}
-            let offset = vec2<f32>(anchor - pixel);
-            let radius = dot(offset, offset);
-            let geometry = -gap / tolerance - 12.0 * (1.0 - agreement) - abs(key.feature.w - query.feature.w);
-            let color = vec4<f32>(max(key.color.rgb, vec3<f32>(0.0)), 1.0);
-            let across = dot(offset, axis);
-            let metric = radius * (0.23 - 0.12 * dot(axis, axis)) + 1.05 * across * across;
-            narrow = narrow + color * exp(geometry - metric);
-            wide = wide + color * exp(geometry - radius * 0.042);
-        }
-    }
     if wide.w < 1e-8 {
         result.skip = vec4<f32>(prior.rgb, select(0.0, 0.95, prior.count > 0.0));
         return result;
@@ -196,6 +156,64 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, ho
         result.rgb = mix(broad, fine, fraction);
     }
     return result;
+}
+
+// Share reprojection and the gather with training. The teacher lane adds its
+// unit-weight center only after evaluating the held-out prediction.
+fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, teacher: bool, slot: u32) -> OnlineEstimate {
+    if query.color.w <= 0.0 {
+        if teacher {online_gradient(OnlineEstimate(), vec4<f32>(0.0), slot);}
+        return OnlineEstimate();
+    }
+    let distance = length(view_buffer[u32(frame_info.view_index)].view_position.xyz - query.position);
+    let tolerance = max(0.006, distance * 0.0008);
+    let prior = online_prior(query, pixel, distance);
+    let dense = params.primary_sampling == 0u;
+    let center = select(pixel / 2, pixel, dense) - origin;
+    let pitch = select(8, 12, dense);
+    var axis = vec2<f32>(0.0);
+    if dense {
+        let index = center.y * pitch + center.x;
+        let slope = vec2<f32>(
+            online_probe(index + 2, query.normal) - online_probe(index - 2, query.normal),
+            online_probe(index + 2 * pitch, query.normal) - online_probe(index - 2 * pitch, query.normal)
+        );
+        axis = slope * inverseSqrt(0.09 + dot(slope, slope));
+    }
+    var narrow = vec4<f32>(0.0);
+    var wide = vec4<f32>(0.0);
+    for (var y = -2; y <= 2; y++) {
+        for (var x = -2; x <= 2; x++) {
+            let local = center + vec2<i32>(x,y);
+            let key = tokens[u32(local.y * pitch + local.x)];
+            if key.color.w <= 0.0 {continue;}
+            let anchor = vec2<i32>(key.feature.xy);
+            if teacher && all(anchor == pixel) {continue;}
+            let delta = key.position - query.position;
+            let agreement = dot(key.normal, query.normal);
+            let gap = max(abs(dot(query.normal, delta)), abs(dot(key.normal, delta)));
+            if agreement < 0.85 || gap > tolerance + 0.035 * length(delta) {continue;}
+            let offset = vec2<f32>(anchor - pixel);
+            let radius = dot(offset, offset);
+            let geometry = -gap / tolerance - 12.0 * (1.0 - agreement) - abs(key.feature.w - query.feature.w);
+            let color = vec4<f32>(max(key.color.rgb, vec3<f32>(0.0)), 1.0);
+            let across = dot(offset, axis);
+            let metric = radius * (0.23 - 0.12 * dot(axis, axis)) + 1.05 * across * across;
+            narrow = narrow + color * exp(geometry - metric);
+            wide = wide + color * exp(geometry - radius * 0.042);
+        }
+    }
+    if teacher {
+        let held = tokens[center.y * pitch + center.x].color;
+        let prediction = online_predict(narrow, wide, prior, pixel, dense, true);
+        online_gradient(prediction, held, slot);
+        if held.w > 0.0 {
+            let observation = vec4<f32>(max(held.rgb, vec3<f32>(0.0)), 1.0);
+            narrow = narrow + observation;
+            wide = wide + observation;
+        }
+    }
+    return online_predict(narrow, wide, prior, pixel, dense, false);
 }
 
 // Detached targets for conditional spatial and temporal cross entropy.
@@ -287,18 +305,13 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group
     } else {
         query = load_receiver(pixel, false);
     }
-    let result = online_estimate(query, pixel, origin, false);
+    let phase = select(params.frame >> 2u, params.frame, dense);
+    let offset = vec2<u32>(phase % span, (phase / span) % span);
+    let sample_tile = min(group.xy * span + offset, extent - 1u);
+    let teacher = anchor_pixel(vec2<i32>(sample_tile));
+    let slot = (group.y * ((params.resolution.x + 7u) / 8u) + group.x) * 40u;
+    let result = online_estimate(query, pixel, origin, all(pixel == teacher), slot);
     textureStore(skip_texture, pixel, result.skip);
     let metadata = result.valid * online_metadata(result.bandwidth, result.shadow);
     textureStore(reconstructed, pixel, vec4<f32>(result.rgb, metadata));
-    if lane == 0u {
-        let phase = select(params.frame >> 2u, params.frame, dense);
-        let offset = vec2<u32>(phase % span, (phase / span) % span);
-        let sample_tile = min(group.xy * span + offset, extent - 1u);
-        let teacher = anchor_pixel(vec2<i32>(sample_tile));
-        let held = load_receiver(teacher, true);
-        let estimate = online_estimate(held, teacher, origin, true);
-        let slot = (group.y * ((params.resolution.x + 7u) / 8u) + group.x) * 40u;
-        online_gradient(estimate, held.color, slot);
-    }
 }

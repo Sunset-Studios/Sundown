@@ -4470,6 +4470,55 @@ for (const dense of [false, true]) {
   });
 }
 
+test("PTGI teacher excludes its own ray and restores it once for display", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online.wgsl", import.meta.url),
+    "utf8"
+  );
+  const shader = `
+    struct Token { color: vec4<f32>, feature: vec4<f32>, normal: vec3<f32>, position: vec3<f32>, };
+    var<private> tokens: array<Token, 144>;
+    @group(0) @binding(0) var<storage, read_write> result: array<vec4<f32>>;
+    fn online_predict(narrow: vec4<f32>, wide: vec4<f32>, prior: f32, pixel: vec2<i32>, dense: bool, hold_out: bool) -> vec4<f32> {
+      return vec4<f32>(narrow.x, wide.x, narrow.w, wide.w);
+    }
+    fn online_gradient(prediction: vec4<f32>, held: vec4<f32>, slot: u32) {
+      result[slot] = prediction;
+    }
+    fn estimate(teacher: bool, slot: u32, dense: bool, pitch: i32) -> vec4<f32> {
+      let center = vec2<i32>(2);
+      let pixel = vec2<i32>(4);
+      let prior = 0.0;
+      let axis = vec2<f32>(0);
+      let tolerance = 0.01;
+      let query = tokens[2 * pitch + 2];
+      ${source.slice(source.indexOf("var narrow ="), source.indexOf("// Detached targets"))}
+    @compute @workgroup_size(1) fn check() {
+      for (var i = 0; i < 2; i++) {
+        let pitch = 8 + i * 4;
+        let index = 2 * pitch + 2;
+        tokens[index].normal = vec3<f32>(0,0,1);
+        tokens[index].feature = vec4<f32>(4,4,0,0);
+        tokens[index].color = vec4<f32>(7,0,0,1);
+        tokens[index + 1].normal = vec3<f32>(0,0,1);
+        tokens[index + 1].feature = vec4<f32>(5,4,0,0);
+        tokens[index + 1].color = vec4<f32>(1,0,0,1);
+        result[i + 2] = estimate(true, u32(i), i == 1, pitch);
+        result[i + 4] = estimate(false, u32(i), i == 1, pitch);
+        tokens[index].color = vec4<f32>(0);
+        tokens[index + 1].color = vec4<f32>(0);
+      }
+    }
+  `;
+  const result = new Float32Array(24).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: result } });
+  for (let i = 0; i < 8; i++) {
+    assert.ok(result[i] > 0 && result[i] < 1);
+    assert.ok(Math.abs(result[i + 8] - result[i] - (i % 4 < 2 ? 7 : 1)) < 1e-5);
+    assert.ok(Math.abs(result[i + 8] - result[i + 16]) < 1e-5);
+  }
+});
+
 test("PTGI preserves measured shadow detail only with mature, well-supported samples", () => {
   const source = readFileSync(
     new URL("../../assets/engine/shaders/gi/ptgi_online_context.wgsl", import.meta.url),
@@ -4491,7 +4540,7 @@ test("PTGI preserves measured shadow detail only with mature, well-supported sam
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
     0: { 0: samples },
   });
-  assert.ok(Math.abs(samples[0] - 1.72) < 1e-6);
+  assert.ok(Math.abs(samples[0] - 1.12) < 1e-6);
   assert.equal(samples[0], 2 * samples[1]);
   assert.equal(samples[2], 0);
   for (let i = 4; i < samples.length; i += 4) {
@@ -4509,7 +4558,7 @@ test("PTGI anisotropic kernels follow the edge and stay circular on fresh receiv
     fn response(axis: vec2<f32>, offset: vec2<f32>) -> f32 {
       let width = 6.0;
       ${source.slice(source.indexOf("let along ="), source.indexOf("var total ="))}
-      ${source.slice(source.indexOf("let across ="), source.indexOf("let weight ="))}
+      ${source.slice(source.indexOf("let across ="), source.indexOf("let stability ="))}
       return radial * radial;
     }
     @group(0) @binding(0) var<storage, read_write> result: array<vec2<f32>>;
@@ -4687,7 +4736,7 @@ test("PTGI shadow history keeps risk and occlusion distinct and rejects stale re
   assert.equal((samples[8] - 1) & 31, 16);
   assert.ok(Math.abs(samples[3] - 0.2) < 1e-6);
   assert.equal(samples[4], 0);
-  assert.ok(Math.abs(samples[9] - 0.045) < 1e-6);
+  assert.ok(Math.abs(samples[9] - 0.035) < 1e-6);
   assert.equal(samples[5], 0);
   assert.ok(samples[6] > 0 && samples[6] < samples[7] && samples[7] < 0.3);
 });
@@ -4769,12 +4818,12 @@ test("PTGI limits moving radiance feedback while allowing confirmed light change
   `;
   const values = new Float32Array(12).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
-  assert.ok(Math.abs(values[0] - (1 + 1.2 * 0.135 * 0.036)) < 1e-6);
+  assert.ok(Math.abs(values[0] - (1 + 1.2 * 0.135 * 0.03)) < 1e-6);
   assert.equal(values[0], values[1]);
   assert.ok(values[2] > 1.1);
   assert.equal(values[2], values[3]);
   assert.ok(values.subarray(4, 8).every((value) => Math.abs(value - 1.05) < 1e-5));
-  assert.ok(Math.abs(values[8] - (1 + 1.2 * 0.135 * 0.0034)) < 1e-6);
+  assert.ok(Math.abs(values[8] - (1 + 1.2 * 0.135 * 0.0028)) < 1e-6);
   assert.equal(values[9], values[8]);
   assert.equal(values[10], values[2]);
   assert.equal(values[11], values[3]);

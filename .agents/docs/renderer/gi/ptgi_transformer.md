@@ -100,8 +100,11 @@ reference render, external training data or additional ray is needed.
   Valid predictions encode 5 bits of radius or risk and 6 bits of contact attenuation
   in alpha. Add one to reserve zero for missing data. The resulting
   integers through 2048 are exact in binary16.
-- One rotating anchor per 8×8 group is excluded from a second forward
-  pass. The held-out irradiance supplies detached targets. Its residual
+- One rotating anchor per 8×8 group supplies a held-out observation.
+  Its lane reuses the display reprojection and spatial sums. Exclude
+  the anchor before evaluating the model for training, then restore
+  its unit contribution to both kernels for display. An invalid teacher
+  clears its gradient slot. The held-out irradiance supplies detached targets. Its residual
   relative to the broad kernel must agree with the fine correction to
   reward detail. Agreement with a large temporal innovation reduces
   persistence. Local variance regularizes both tests. Two binary cross
@@ -111,7 +114,7 @@ reference render, external training data or additional ray is needed.
   held-out ray. The sigmoid derivative cancels the cross-entropy denominator,
   so the existing prediction-minus-target gradient applies. The radius
   target approximates spatial support using the local kernels. It does
-  not backpropagate through the final 8×8 gather.
+  not backpropagate through the final spatial gather.
   At quarter rate a squared loss predicts
   bounded relative residual magnitude discounted for supported detail
   and lighting change. These are proxies for final error, with no
@@ -122,19 +125,21 @@ reference render, external training data or additional ray is needed.
 - The spatial mixture feeds a four-frame window. Store the three
   preceding observations in the RGB words beside the depth correction.
   Skip the second sample texture on valid online updates. One context pass
-  gathers an 8×8 neighborhood on a global lattice spaced four pixels at
+  gathers a 6×6 neighborhood for mature full-rate receivers and 8×8
+  elsewhere. The global lattice is spaced four pixels at
   full rate and five at quarter rate. The shared tile holds 121 keys
   (100 used at quarter rate) to accommodate differences in lattice phase. Each key pools a diagonal pair on
   the same surface, weighted by sample count. Reject incompatible planes
-  and normals. Decode the learned radius to 4.5–12 pixels at 1 spp.
+  and normals. Decode the learned radius to 3.5–10 pixels at 1 spp.
   Blend from a conservative 13 pixels on the first observation to the
   prediction by age four. The predicted width also controls eccentricity.
   Four adjacent shared keys provide the axis from log light and surface
   discontinuities. A flat region or a new receiver uses circular weights. At quarter rate risk and short histories widen it from 12 to 16 pixels. The center contributes 0.05 times age, floored at 0.125.
-  Young receivers draw on the reprojected color of confident neighbors,
+  Young receivers give extra weight to keys with more observations
+  and draw on the reprojected color of confident neighbors,
   fading that contribution to zero by age four. The center sample always
   contributes, even on thin features. A receiver much darker than the
-  gather can restore up to 14% attenuation, ramping from two to four
+  gather can restore up to 44% attenuation, ramping from two to four
   samples and neighborhood weight one to five. This preserves chromaticity
   but can darken a persistently noisy surface. The full-size raw texture carries
   reprojected light and persistence. A quiet stationary receiver
@@ -154,12 +159,12 @@ reference render, external training data or additional ray is needed.
   all 24 taps at offsets drawn from −3, −1, 0, 1 and 3. Newly visible
   receivers favor older neighbors and wider support. Bound the initial
   RGB change to 0.09 times (0.2 plus prior RGB length). A second bound
-  applies to the spatial result and fades between two and four samples.
+  applies to the spatial result and fades between three and four samples.
   Give the compatible neighborhood at least 65% weight in the spatial
-  result. Store 99% of the unshadowed result for young receivers and 80% at
+  result. Store 100% of the unshadowed result for young receivers and 85% at
   rest and maturity. Confidence in motion limiting reaches one at four
   pixels per frame, four samples and persistence 0.8. Tighten the limit
-  on unconfirmed RGB changes from 0.00486 to 0.000459 times (0.2 plus
+  on unconfirmed RGB changes from 0.00405 to 0.000378 times (0.2 plus
   prior RGB length) between six and fifteen pixels per frame. This lets
   slow pans correct noise without large excursions during fast reveals.
   Feed the limited result back at the same confidence. Coherent lighting
@@ -169,7 +174,7 @@ reference render, external training data or additional ray is needed.
   A nearby darker plane facing the receiver contributes up to 0.39
   additional attenuation. Fade the contribution over seven depth-scaled
   tolerances from the plane. Quantize reprojected attenuation to
-  six bits, saturating at 63/128. Initialize from 45% of measured
+  six bits, saturating at 63/128. Initialize from 35% of measured
   attenuation at age one.
   Reproject attenuation independently of lighting, using the fractional
   part of history alpha at increments of 1/128. The integer part is age.
