@@ -164,6 +164,8 @@ async function prepare(
       neural: 5,
       online: 6,
       online_full: 7,
+      variance: 8,
+      hit_distance: 9,
     }[mode] ?? 0
   );
   r.render_strategy.gi.set_accumulation("denoised");
@@ -267,7 +269,12 @@ async function main() {
     const kernel = windows.length === 0 ? process.env.PTGI_BASELINE_KERNEL : null;
     const context = windows.length === 0 ? process.env.PTGI_BASELINE_CONTEXT : null;
     const temporal = windows.length === 0 ? process.env.PTGI_BASELINE_TEMPORAL : null;
-    const reference = mode === "online_full" ? "online" : "denoised";
+    const reference =
+      mode === "hit_distance"
+        ? "variance"
+        : mode === "online_full" || mode === "variance"
+          ? "online"
+          : "denoised";
     const variant =
       windows.length === 0 && !baseline && !kernel && !context && !temporal ? reference : mode;
     cfg.push(

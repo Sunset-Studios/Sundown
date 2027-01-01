@@ -8,7 +8,7 @@ struct PtgiHistoryParams {
     history_valid: u32,
     history_limit: u32,
     sample_layout: u32,
-    _pad1: u32,
+    reconstruction: u32,
 };
 
 @group(1) @binding(0) var<uniform> params: PtgiHistoryParams;
@@ -179,7 +179,9 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(output_history, pixel, vec4<f32>(sum.rgb / max(sum.w, 1.0), sum.w));
     // Store variance directly, rather than two half-float moments whose
     // subtraction loses small deviations on bright receivers.
-    textureStore(output_moments, pixel, vec4<f32>(mean_luma, max(deviation / max(sum.w, 1e-6), 0.0), encode_octahedral_normalized(normal)));
+    let contact_state = params.reconstruction == 3u;
+    let statistic = select(mean_luma, current.w, contact_state);
+    textureStore(output_moments, pixel, vec4<f32>(statistic, max(deviation / max(sum.w, 1e-6), 0.0), encode_octahedral_normalized(normal)));
     if params.history_limit <= 4u {
         tail = words;
     } else {

@@ -98,9 +98,11 @@ export const engine_cvar_config = Object.freeze({
         neural: 5,
         online: 6,
         online_full: 7,
+        variance: 8,
+        hit_distance: 9,
       },
       description:
-        "PTGI reconstruction. online_full learns at 1 spp by default, online at ¼ spp. Off traces at full rate.",
+        "PTGI reconstruction. online_full learns at 1 spp by default, online, variance and hit_distance trace ¼ spp. Off traces at full rate.",
     },
     {
       name: EngineCVars.Renderer.PTGISpatialReuse,

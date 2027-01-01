@@ -1,5 +1,6 @@
 #include "common.wgsl"
 #include "gi/gi_common.wgsl"
+#include "gi/ptgi_contact.wgsl"
 #include "visibility/visibility_position_correction.wgsl"
 
 @group(1) @binding(0) var spatial: texture_2d<f32>;
@@ -81,7 +82,7 @@ fn online_spatial(index: i32, view: u32, risk: f32) -> vec4<f32> {
                 let facing_planes = saturate(1.0 - abs(dot(normal, n)));
                 let plane_support = smoothstep(0.0, tolerance, elevation) * smoothstep(0.0, 0.3 * tolerance, separation);
                 let footprint = 1.0 - smoothstep(0.0, 7.0 * tolerance, separation);
-                let blocked = saturate((intensity - length(sample.rgb)) / (0.25 + intensity));
+                let blocked = saturate((intensity - length(sample.rgb)) / (0.215 + intensity));
                 contact_plane = max(contact_plane, plane_support * facing_planes * footprint * proximity * blocked);
                 horizon = max(horizon, corner * proximity * (1.0 - smoothstep(1.0, 14.0, radius)));
                 continue;
@@ -94,7 +95,8 @@ fn online_spatial(index: i32, view: u32, risk: f32) -> vec4<f32> {
     }
     let gain = mix(clamp(1.8 * risk, 0.65, 0.82), 1.0, young);
     let occlusion = mix(0.29, 0.14, smoothstep(1.5, 9.0, center.speed));
-    let contact = 1.0 - (occlusion + 0.05 / (1.0 + intensity * 3.0)) * min(horizon, 0.45) - 0.39 * contact_plane;
+    let dim_boost = (0.05 + 0.015 * smoothstep(14.0, 42.0, center.speed)) / (1.0 + intensity * 3.0);
+    let contact = 1.0 - (occlusion + dim_boost) * min(horizon, 0.45) - 0.39 * contact_plane;
     return vec4<f32>(mix(current.rgb, total.rgb / total.w, gain), contact);
 }
 
@@ -104,7 +106,7 @@ fn online_shadow(current: f32, previous: f32, persistence: f32, age: f32) -> f32
     let confidence = smoothstep(1.0, 3.0, age);
     let agreement = 1.0 - smoothstep(0.03, 0.15, abs(current - previous));
     let response = mix(0.035, 0.065 + 0.14 * agreement, confidence);
-    let initial = current * (0.39 + 0.61 * confidence);
+    let initial = current * (0.3 + 0.7 * confidence);
     return select(initial, mix(previous, current, response), persistence > 0.0);
 }
 
@@ -141,12 +143,25 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let pixel = vec2<i32>(id.xy);
     let index = i32(lane % 8u + (lane / 8u) * 14u) + 45;
     let result = tile[index].light;
-    let code = u32(max(textureLoad(prediction, pixel, 0).w - 1.0, 0.0));
-    let risk = f32(code & 31u) / 31.0;
-    let previous_shadow = f32(code >> 5u) / 128.0;
+    let metadata = textureLoad(prediction, pixel, 0).w;
+    let guided = metadata > 0.0 && metadata < 1.0;
+    let revealed = metadata >= 1.0 && fract(metadata) > 0.0;
+    let code = u32(max(metadata - 1.0, 0.0));
+    let signals = ptgi_contact_unpack(metadata);
+    let risk = select(f32(code & 31u) / 31.0, ptgi_contact_width(signals), guided);
+    let previous_shadow = select(f32(code >> 5u) / 128.0, signals.z, guided);
     let filtered = online_spatial(index, view, risk);
     let previous = textureLoad(temporal, pixel, 0);
-    let shadow = online_shadow(1.0 - filtered.w, previous_shadow, previous.w, result.w);
+    let uncertainty = select(0.0, risk, revealed);
+    let attenuation = (1.0 - filtered.w) * (1.0 - 0.45 * uncertainty * smoothstep(3.0, 15.0, tile[index].speed));
+    let confirmed = min(0.5, signals.x * signals.y) * smoothstep(1.5, 3.0, result.w) * (1.0 - 0.7 * smoothstep(4.0, 20.0, tile[index].speed));
+    let support = smoothstep(0.015, 0.12, previous_shadow);
+    let geometric = attenuation * (1.0 + 0.10 * support);
+    let persistent = confirmed * (1.0 + 0.22 * support);
+    let contact = min(0.49, geometric + persistent * (1.0 - geometric));
+    let estimate = online_shadow(select(attenuation, contact, guided), previous_shadow, previous.w, result.w);
+    let settled = smoothstep(2.0, 4.0, result.w);
+    let shadow = select(estimate, mix(previous_shadow, estimate, 0.12 + 0.88 * settled), guided && previous.w > 0.0);
     let young = 1.0 - smoothstep(1.0, 3.0, result.w);
     let trust = min(previous.w, 0.5) * (1.0 - smoothstep(1.0, 4.0, result.w));
     let current = textureLoad(spatial, pixel, 0);
@@ -156,16 +171,18 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let agreement = smoothstep(0.42, 0.76, evidence * direction - motion_penalty);
     let change = select(0.0, agreement * smoothstep(2.0, 4.0, result.w), previous.w > 0.0);
     let candidate = mix(filtered.rgb, result.rgb, trust);
+    let startup_limit = select(0.025, 0.0035, guided);
     let deviation = candidate - previous.rgb;
     let limit = 0.135 * (0.2 + length(previous.rgb));
+    let fast = smoothstep(14.0, 42.0, tile[index].speed);
     let ratio = limit / max(length(deviation), 1e-5);
-    let clipped = previous.rgb + deviation * min(1.0, 0.025 * ratio);
+    let clipped = previous.rgb + deviation * min(1.0, mix(startup_limit, select(0.009, 0.004, guided), fast) * ratio);
     let moving = smoothstep(0.25, 2.5, tile[index].speed);
     let confidence = moving * smoothstep(2.0, 4.0, result.w) * smoothstep(0.4, 0.8, previous.w);
-    let stable = previous.rgb + deviation * min(1.0, mix(0.030, 0.0028, smoothstep(6.0, 15.0, tile[index].speed)) * ratio);
+    let stable = previous.rgb + deviation * min(1.0, mix(select(0.030, 0.026, guided), select(0.0045, 0.003, guided), smoothstep(6.0, 15.0, tile[index].speed)) * ratio);
     let startup = select(0.0, 1.0 - smoothstep(3.0, 4.0, result.w), previous.w > 0.0);
-    let smoothed = mix(stable, candidate, min(0.26 * smoothstep(0.1, 1.3, length(previous.rgb)), 0.12 * ratio));
-    let steady = mix(mix(candidate, clipped, startup), smoothed, confidence);
+    let smoothed = mix(stable, candidate, min(select(0.26, 0.23, guided) * smoothstep(0.1, 1.3, length(previous.rgb)), 0.12 * ratio));
+    let steady = mix(mix(candidate, clipped, startup), mix(smoothed, stable, fast), confidence);
     let step = current.rgb - previous.rgb;
     let responsive = previous.rgb + step * min(0.8, limit / max(length(step), 1e-5));
     let light = mix(steady, responsive, change);

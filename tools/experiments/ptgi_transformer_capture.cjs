@@ -194,6 +194,8 @@ async function prepare(scene, mode, count, strategy, training) {
       neural: 5,
       online: 6,
       online_full: 7,
+      variance: 8,
+      hit_distance: 9,
       online_frozen: 6,
       pairs: new URLSearchParams(location.search).has("online") ? 6 : 5,
     }[mode] ?? 0
@@ -281,7 +283,7 @@ async function prepare(scene, mode, count, strategy, training) {
       if (reference) enc.copyBufferToBuffer(sums, 0, read, 0, size);
       else {
         const handles = [
-          gi.transformer === 6 ? gi.online_context.outputs[0] : gi.neural_pass.inputs[1],
+          gi.transformer >= 6 ? gi.online_context.outputs[0] : gi.neural_pass.inputs[1],
           gi.frame.history,
           gi.frame.next_moments,
           gi.final_gi_texture_indirect_diffuse,

@@ -58,6 +58,91 @@ multi-layer transformer with a feed-forward backbone.
   temporal-first controls were evaluated but are not included as renderer
   modes in this PR.
 
+## Variance-guided comparison
+
+Select `renderer.gi.ptgi.transformer=variance` (8) with denoised accumulation.
+This experimental quarter-rate filter replaces inference and Adam with a
+single `ptgi_variance` compute pass. It uses the same scrambled primary
+sample phases and four-frame window as `online`. No model, training
+buffer or extra rays are required. The history uniform's fourth component
+selects sparse online (0), full online (1), variance (2) or hit distance (3)
+in the context and temporal passes.
+
+- Each workgroup loads 64 sparse anchors for 8×8 output pixels, including a
+  two-tile border. A 5×5 geometry-masked gather estimates irradiance,
+  luminance and its second moment. The normalized standard error uses
+  the inverse effective sample count, sum of squared weights divided by
+  squared total weight. Clamp roundoff before taking the square root.
+- Combine that estimate with the previous log-luminance variance. High
+  variance increases persistence and spatial support. Surface boundaries
+  and previously resolved contact shadows narrow the filter. The context
+  pass uses the same directional probes as full-rate reconstruction.
+  Restore a local dark deficit only with enough history and low temporal
+  variance. The existing tiled contact resolve and lighting response follow.
+- This is a variance-guided alternative inspired by SVGF. It shares the
+  engine's context and resolve passes and has no wavelet cascade. Sparse
+  observations can still miss small contacts and flicker on reveals.
+- Pass `variance` to `ptgi_transformer_capture.cjs` or
+  `ptgi_transformer_timing.cjs` in the commands below. Timing compares
+  against `online` at the same ray count. Mode changes reset history.
+
+## Hit-distance reconstruction
+
+Select `renderer.gi.ptgi.transformer=hit_distance` (9) for an experimental
+NRD-inspired filter using the variance path at ¼ spp. It needs no SDK or
+training. The capture and timing scripts accept `hit_distance` and the timing
+control is `variance`.
+
+- Primary sampling mode 4 keeps the scrambled 2×2 lattice. Sparse alpha holds
+  the distance to a non-emissive hit, 65504 for emission or a miss and zero
+  for an invalid sample. Raw and reference tracing keep their original alpha.
+- `ptgi_blue_noise.wgsl` maps each 8×8 group of ray tiles to all 64 UV
+  strata once per frame. Four packed permutations separate nearby directions
+  in space and time. A shared R2 shift advances each group every four frames
+  and the sampler jitters within each stratum. Apply this before the existing
+  guide warp on reliable receiver planes. Independent R2 samples remain
+  at depth discontinuities and wherever the plane test fails. Keep the guide PDF, emitter sequence and cache visits unchanged.
+- The context pass reads contact metadata from moments.x only for layout 3.
+  Reuse the larger of reprojected shadow and mature short-hit attenuation
+  as an occlusion estimate. Downweight disagreement during both two-sample
+  pooling and the wider same-plane gather. Fade in the wider visibility
+  test as history matures. This is a screen-space visibility
+  estimate and cannot verify an off-screen blocker. The scalar occupies
+  existing padding in the workgroup key. No extra texture or rays are needed.
+- For a newly visible receiver, bias the existing gather toward donors
+  with three or four observations, low log-luminance variance and valid
+  reprojected light. Read donor age before two-sample pooling. Store its
+  reliability in the alignment gap after the workgroup key's position.
+  The repair weight also requires matching contact visibility even while
+  the base gather is wide. Missing or unreliable donors receive no boost.
+  The boost fades to zero by observation four. Keep the receiver's own
+  shadow and chronological samples independent of borrowed radiance.
+- The geometry-matched 5×5 gather measures how much darker nearby hits are
+  than the other samples. The reach is 3.5% of camera distance clamped to
+  0.08–0.60 world units. Sparse support and fast motion lower confidence.
+  Partially compensate radiance for this loss and narrow the filter around
+  supported contacts before applying visibility separately in the resolve.
+- Track the weighted fraction of hits inside the reach (a two-bin distance
+  distribution) separately from confidence in their darkening. The latter
+  uses the supported light deficit divided by the short-hit fraction.
+  Reproject both with the validated bilinear footprint. The wider fallback
+  cannot import contact evidence. Mature history weights are 0.68 and 0.78.
+  An unsupported bin releases fast enough to decay through quantization.
+- `ptgi_contact.wgsl` packs 16 short-hit levels (0–0.60), 14 confidence levels
+  and 64 previous-shadow levels in the 14,336 normal binary16 codes between
+  zero and one. Zero stays invalid and legacy codes start at one. Read with
+  texture loads and decode each tap before interpolating. The product of
+  the two estimates and the prior shadow determine the reconstruction width.
+- In this mode only, the temporal pass copies packed alpha into moments.x
+  in place of unused mean log luminance. It still computes variance in f32
+  and preserves moments.yzw. A missing estimate clears contact state. This
+  reuses existing textures and adds no extra ray or dispatch.
+- The resolve fades in short-hit evidence as history matures, combines it
+  with screen-space contact shading and reprojects the combined shadow.
+  A tighter initial radiance clamp limits disocclusion changes. The coherent
+  lighting response and four-observation window remain shared with variance.
+  Recurrent display feedback can persist beyond that window.
+
 ## Online joint reconstruction
 
 Use `online_full` or `online` with denoised accumulation.
@@ -91,15 +176,25 @@ reference render, external training data or additional ray is needed.
   The fine kernel narrows across this gradient and widens along the edge.
   The model learns how much of this kernel to mix with the broad kernel
   from held-out agreement, with a maximum fine target of 0.88.
-  At 1 spp the third logit predicts normalized spatial radius. A fixed bias
+  At 1 spp the third logit usually predicts normalized spatial radius. A fixed bias
   of 1 minus three times boundary confidence narrows the initial footprint
   on poorly supported or previously occluded receivers. Boundary confidence
   is the maximum of missing kernel support and reprojected shadow strength
   mapped through smoothstep from 0.02 to 0.16. Normalize dense support by
   21 and sparse support by 12. Quarter rate retains the risk estimator.
+  At full rate, when history is enabled but no valid reprojection survives
+  and motion exceeds five pixels per frame, the third logit instead
+  predicts uncertainty. The motion threshold matches the width of the
+  fallback search. Cold starts and slow motion keep the radius objective.
+  In place of unavailable temporal residual and deviation, use a missing
+  history indicator of one and four times fine/broad contrast capped at
+  one. Remove the radius bias for these predictions.
   Valid predictions encode 5 bits of radius or risk and 6 bits of contact attenuation
   in alpha. Add one to reserve zero for missing data. The resulting
-  integers through 2048 are exact in binary16.
+  integers through 2048 are exact in binary16. Tag uncertainty with
+  a fractional 0.5. Missing prior shadow keeps these codes at or below
+  32.5, also exactly representable. The tag follows the model's reprojection
+  decision, which can differ from the temporal pass's sample count.
 - One rotating anchor per 8×8 group supplies a held-out observation.
   Its lane reuses the display reprojection and spatial sums. Exclude
   the anchor before evaluating the model for training, then restore
@@ -113,7 +208,11 @@ reference render, external training data or additional ray is needed.
   boundary confidence or a fine-scale correction corroborated by the
   held-out ray. The sigmoid derivative cancels the cross-entropy denominator,
   so the existing prediction-minus-target gradient applies. The radius
-  target approximates spatial support using the local kernels. It does
+  target approximates spatial support using the local kernels. For tagged
+  receivers subtract the corroborated fine correction from the normalized
+  held-out residual. With squared residual length E, the third cross-entropy
+  target is E / (0.01 + E). This estimates bounded single-ray disagreement
+  and includes Monte Carlo noise. It does
   not backpropagate through the final spatial gather.
   At quarter rate a squared loss predicts
   bounded relative residual magnitude discounted for supported detail
@@ -132,7 +231,9 @@ reference render, external training data or additional ray is needed.
   the same surface, weighted by sample count. Reject incompatible planes
   and normals. Decode the learned radius to 3.2–11.5 pixels at 1 spp.
   Blend from a conservative 13 pixels on the first observation to the
-  prediction by age four. The predicted width also controls eccentricity.
+  prediction by age four. For tagged receivers use an initial width
+  of 11–18 pixels based on predicted uncertainty and give up to twice
+  the weight to mature same-plane keys. The predicted width also controls eccentricity.
   Four adjacent shared keys provide the axis from log light and surface
   discontinuities. A flat region or a new receiver uses circular weights. At quarter rate risk and short histories widen it from 12 to 16 pixels. The center contributes 0.05 times age, floored at 0.125.
   Young receivers give extra weight to keys with more observations
@@ -166,22 +267,27 @@ reference render, external training data or additional ray is needed.
   result. Store 100% of the unshadowed result for young receivers and 87% at
   rest and maturity. Confidence in motion limiting reaches one at 2.5
   pixels per frame, four samples and persistence 0.8. Tighten the limit
-  on unconfirmed RGB changes from 0.00405 to 0.000378 times (0.2 plus
+  on unconfirmed RGB changes from 0.00405 to 0.0006075 times (0.2 plus
   prior RGB length) between six and fifteen pixels per frame. This lets
   slow pans correct noise without large excursions during fast reveals.
   Blend up to 26% of the same-plane spatial estimate back into
   the limited update. Ramp from zero at previous RGB length 0.1 to full
   weight at 1.3. Cap the contribution at 12% of the fast update limit.
-  This damps variation that otherwise persists on moving surfaces. Coherent lighting
+  Between 14 and 42 pixels per frame, fade out this additional blend
+  and tighten the startup bound from 2.5% to 0.9% of the fast update
+  limit. Fast reveals then rely on the bounded update. Coherent lighting
   changes mix in a separate faster update. Small changes can still lag.
 - Contact strength varies from 0.29 to 0.14 over 1.5–9 pixels of motion.
-  Add up to 0.05 to this strength in dim areas.
+  In dim areas, boost this strength by up to 0.05 at ordinary speeds
+  and 0.065 at high speeds to preserve contrast as the blend fades.
   Limit the horizon to 0.45 so a single strong tap cannot dominate.
   A nearby darker plane facing the receiver contributes up to 0.39
   additional attenuation. Fade the contribution over seven depth-scaled
   tolerances from the plane. Quantize reprojected attenuation to
-  six bits, saturating at 63/128. Initialize from 39% of measured
-  attenuation at age one.
+  six bits, saturating at 63/128. Initialize from 30% of measured
+  attenuation at age one. On tagged reveals reduce this initial estimate
+  by up to 45% according to uncertainty, ramping with speed from 3 to
+  15 pixels per frame.
   Reproject attenuation independently of lighting, using the fractional
   part of history alpha at increments of 1/128. The integer part is age.
   Only the final display multiplies by visibility. The contact response

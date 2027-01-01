@@ -9,6 +9,16 @@ import {
 
 const online_mode = 6;
 const online_full_mode = 7;
+const variance_mode = 8;
+const hit_distance_mode = 9;
+
+function uses_variance_filter(mode) {
+  return mode === variance_mode || mode === hit_distance_mode;
+}
+
+function uses_recurrent_resolve(mode) {
+  return is_online(mode) || uses_variance_filter(mode);
+}
 
 function is_online(mode) {
   return mode === online_mode || mode === online_full_mode;
@@ -84,6 +94,12 @@ export class PTGI {
     this.transformer_pass = {
       shader_setup: ptgi_transformer_adaptive_shader,
       inputs: Array(9),
+      outputs: Array(2),
+    };
+    this.variance_pass = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_variance.wgsl" } } },
+      keys: ["ptgi_variance_0", "ptgi_variance_1"],
+      inputs: Array(13),
       outputs: Array(2),
     };
     this.online_pass = {
@@ -271,7 +287,7 @@ export class PTGI {
     this.resize_image(this.raw_config, force_recreate);
     frame.output = graph.create_image(this.raw_config);
     frame.online_skip = frame.output;
-    if (denoise && is_online(mode)) {
+    if (denoise && uses_recurrent_resolve(mode)) {
       this.resize_image(this.context_config, force_recreate);
       frame.context = graph.create_image(this.context_config);
       if (!sparse) frame.output = frame.context;
@@ -330,7 +346,8 @@ export class PTGI {
     }
 
     const count = sparse ? Math.ceil(width / 2) * Math.ceil(height / 2) : width * height;
-    this.radiance_cache.params_data[11] = sparse ? 2 : 0;
+    this.radiance_cache.params_data[11] =
+      denoise && mode === hit_distance_mode ? 4 : sparse ? 2 : 0;
     this.primary_sample_count = count;
     this.radiance_cache.begin_frame(
       graph,
@@ -381,7 +398,7 @@ export class PTGI {
       // Only resolved estimates can bootstrap compatible, young visible cells.
       this.radiance_cache.seed_pass.bind_group_cache_key =
         this.seed_keys[
-          this.accumulation === "temporal" || (!is_online(mode) && mode !== 5)
+          this.accumulation === "temporal" || (!uses_recurrent_resolve(mode) && mode !== 5)
             ? frame.history_slot
             : 2
         ];
@@ -432,9 +449,14 @@ export class PTGI {
 
   add_denoise(graph, frame) {
     this.history_params[0] = Number(this.history_valid);
-    this.history_params[1] = is_online(this.transformer) ? 4 : 8;
+    this.history_params[1] = uses_recurrent_resolve(this.transformer) ? 4 : 8;
     this.history_params[2] = Number(this.transformer !== 0);
-    this.history_params[3] = Number(this.transformer === online_full_mode);
+    this.history_params[3] =
+      this.transformer === hit_distance_mode
+        ? 3
+        : this.transformer === variance_mode
+          ? 2
+          : Number(this.transformer === online_full_mode);
     this.history_buffer = graph.create_buffer(this.history_params_config);
     graph.add_pass(
       "ptgi_history_upload",
@@ -470,10 +492,10 @@ export class PTGI {
     this.history_valid = true;
     if (this.accumulation === "temporal") return frame.next_history;
 
-    if (!is_online(this.transformer) && !neural_resolve) return frame.next_history;
+    if (!uses_recurrent_resolve(this.transformer) && !neural_resolve) return frame.next_history;
     this.resize_image(this.resolved_config, frame.force_recreate);
     const resolved = graph.create_image(this.resolved_config);
-    if (is_online(this.transformer)) {
+    if (uses_recurrent_resolve(this.transformer)) {
       const context = this.online_context;
       context.bind_group_cache_key = context.keys[frame.history_slot];
       context.inputs[0] = frame.next_history;
@@ -515,11 +537,44 @@ export class PTGI {
     return resolved;
   }
 
-  /** Reconstruct primary observations with geometry-masked local attention. */
+  /** Reconstruct primary observations and train only the learned modes. */
   add_transformer(graph, frame) {
     const online = is_online(this.transformer);
     this.resize_image(this.transformer_output_config, frame.force_recreate);
     const output = graph.create_image(this.transformer_output_config);
+    const groups = Math.ceil(this.width / 8) * Math.ceil(this.height / 8);
+    this.transformer_update_data[0] = groups;
+    this.transformer_update_data[1] = Number(online);
+    this.transformer_update_data[2] = Number(this.history_valid);
+    this.transformer_update_uniform = graph.create_buffer(this.transformer_update_config);
+    graph.add_pass(
+      "ptgi_transformer_update_upload",
+      RenderPassFlags.GraphLocal,
+      {},
+      this.transformer_update_upload
+    );
+    if (uses_variance_filter(this.transformer)) {
+      this.transformer_model = null;
+      this.transformer_word_count = 0;
+      const variance = this.variance_pass;
+      variance.bind_group_cache_key = variance.keys[frame.history_slot];
+      variance.inputs[0] = this.radiance_cache.params;
+      variance.inputs[1] = frame.output;
+      variance.inputs[2] = frame.depth;
+      variance.inputs[3] = frame.normal;
+      variance.inputs[4] = frame.motion;
+      variance.inputs[5] = frame.albedo;
+      variance.inputs[6] = frame.history;
+      variance.inputs[7] = frame.previous_moments;
+      variance.inputs[8] = frame.prev_depth;
+      variance.inputs[9] = frame.previous_tail;
+      variance.inputs[10] = this.transformer_update_uniform;
+      variance.inputs[11] = variance.outputs[0] = frame.online_skip;
+      variance.inputs[12] = variance.outputs[1] = output;
+      graph.add_pass("ptgi_variance", RenderPassFlags.Compute, variance, this.dispatch);
+      frame.output = output;
+      return;
+    }
     const model_config = this.transformer_adaptive_config;
     model_config.force = this.transformer_init;
     this.transformer_model = graph.create_buffer(model_config);
@@ -533,21 +588,10 @@ export class PTGI {
       );
       this.transformer_init = false;
     }
-    const groups = Math.ceil(this.width / 8) * Math.ceil(this.height / 8);
     const grad_words = groups * 40;
     this.transformer_grad_config.force = grad_words > this.transformer_grad_config.size;
     this.transformer_grad_config.size = Math.max(grad_words, this.transformer_grad_config.size);
     const gradients = graph.create_buffer(this.transformer_grad_config);
-    this.transformer_update_data[0] = groups;
-    this.transformer_update_data[1] = Number(online);
-    this.transformer_update_data[2] = Number(this.history_valid);
-    this.transformer_update_uniform = graph.create_buffer(this.transformer_update_config);
-    graph.add_pass(
-      "ptgi_transformer_update_upload",
-      RenderPassFlags.GraphLocal,
-      {},
-      this.transformer_update_upload
-    );
     const pass = online ? this.online_pass : this.transformer_pass;
     if (online) {
       pass.bind_group_cache_key = pass.keys[frame.history_slot];

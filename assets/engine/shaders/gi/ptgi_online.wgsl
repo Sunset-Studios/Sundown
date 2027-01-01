@@ -34,75 +34,15 @@ struct OnlineEstimate {
     weights: vec3<f32>,
     bandwidth: f32,
     dense: bool,
+    revealed: f32,
     boundary: f32,
     rgb: vec3<f32>,
     valid: f32,
     shadow: f32,
 };
 
-struct OnlinePrior {
-    rgb: vec3<f32>,
-    count: f32,
-    variance: f32,
-    shadow: f32,
-};
-
-// Thin edges can flip a depth-derived normal. Permit a closer shading-plane match
-// only when the bilinear footprint has failed the geometric test.
-fn online_prior(query: ReceiverToken, pixel: vec2<i32>, distance: f32) -> OnlinePrior {
-    var prior: OnlinePrior;
-    if update_params.z == 0u {return prior;}
-    let size = params.resolution;
-    let motion = textureLoad(motion_texture, pixel, 0);
-    let uv = coord_to_uv(pixel, size) + motion.xy * vec2<f32>(-0.5, 0.5);
-    let border = 1.0 / vec2<f32>(size);
-    if any(uv < -border) || any(uv >= 1.0 + border) {return prior;}
-    let surface = src_receiver(pixel, size, query.normal, textureLoad(depth_texture, pixel, 0).r, query.position, depth_texture, motion_texture);
-    let texel = uv * vec2<f32>(size) - 0.5;
-    let fraction = fract(texel);
-    let tolerance = max(0.015, distance * 0.0015);
-    let look = safe_normalize(query.position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
-    var mass = 0.0;
-    for (var i = 0u; i < 29u; i++) {
-        if i == 4u {
-            if mass >= 0.125 {break;}
-            prior = OnlinePrior();
-            mass = 0.0;
-        }
-        let fallback = i >= 4u;
-        let offset = vec2<i32>(i32(i & 1u), i32(i >> 1u));
-        let index = max(i, 4u) - 4u;
-        let neighbor = vec2<i32>(i32(index % 5u), i32(index / 5u)) - 2;
-        let p = select(vec2<i32>(floor(texel)) + offset, vec2<i32>(round(texel)) + neighbor, fallback);
-        if any(vec2<u32>(p) >= size) {continue;}
-        let sample = textureLoad(previous_color, p, 0);
-        let state = textureLoad(previous_state, p, 0);
-        if sample.w < 1.0 {continue;}
-        let previous_normal = decode_octahedral(state.zw);
-        let geometric = dot(surface.normal, previous_normal) >= 0.95;
-        if !geometric && (!fallback || dot(query.normal, previous_normal) < 0.65) {continue;}
-        let depth = textureLoad(previous_depth, p, 0).r;
-        let delta = ptgi_previous_position(coord_to_uv(p, size), depth, bitcast<f32>(textureLoad(previous_tail, p, 0).w), u32(frame_info.view_index)) - query.position;
-        let plane = select(query.normal, surface.normal, geometric);
-        let grazing = abs(dot(plane, look));
-        let radius = select(3.0, 8.0, geometric) / max(0.35, grazing);
-        if abs(dot(delta, plane)) > tolerance || length(delta) > radius * tolerance {continue;}
-        let factors = select(1.0 - fraction, fraction, offset != vec2<i32>(0));
-        let displacement = vec2<f32>(p) - texel;
-        let weight = select(factors.x * factors.y, 1.0 / (1.0 + dot(displacement, displacement)), fallback);
-        prior.rgb = prior.rgb + weight * sample.rgb;
-        prior.count = prior.count + weight * min(floor(sample.w), select(4.0, 2.0, fallback));
-        prior.variance = prior.variance + weight * state.y;
-        prior.shadow = prior.shadow + weight * fract(sample.w);
-        mass = mass + weight;
-    }
-    if mass < 0.05 {return OnlinePrior();}
-    prior.rgb = prior.rgb / mass;
-    prior.count = clamp(prior.count / mass, 1.0, 4.0);
-    prior.variance = prior.variance / mass;
-    prior.shadow = prior.shadow / mass;
-    return prior;
-}
+#include "gi/ptgi_contact.wgsl"
+#include "gi/ptgi_receiver_history.wgsl"
 
 fn model_row(i: u32) -> vec4<f32> {
     return vec4<f32>(model[i], model[i + 1u], model[i + 2u], model[i + 3u]);
@@ -131,6 +71,12 @@ fn online_predict(narrow: vec4<f32>, wide: vec4<f32>, prior: OnlinePrior, pixel:
     result.dense = dense;
     result.colors = mat3x3<f32>(fine, broad, prior.rgb);
     result.features = min(vec4<f32>(residual, contrast, sqrt(max(prior.variance, 0.0)), support), vec4<f32>(1.0));
+    let motion_pixels = length(textureLoad(motion_texture, pixel, 0).xy * vec2<f32>(params.resolution) * 0.5);
+    result.revealed = f32(dense && update_params.z != 0u && prior.count == 0.0 && motion_pixels > 5.0);
+    if result.revealed > 0.0 {
+        result.features.x = 1.0;
+        result.features.z = min(1.0, 4.0 * contrast);
+    }
     result.confidence = prior.count / 4.0;
     let encoder = mat4x4<f32>(model_row(0u), model_row(4u), model_row(8u), model_row(12u));
     result.hidden = tanh(encoder * result.features + model_row(16u) * result.confidence + model_row(20u));
@@ -143,15 +89,15 @@ fn online_predict(narrow: vec4<f32>, wide: vec4<f32>, prior: OnlinePrior, pixel:
     result.bandwidth = scores.z;
     if dense {
         result.boundary = max(1.0 - support, smoothstep(0.02, 0.16, prior.shadow));
-        let radius_logit = scores.z + 1.0 - 3.0 * result.boundary;
-        result.bandwidth = 1.0 / (1.0 + exp(-radius_logit));
+        let bias = (1.0 - 3.0 * result.boundary) * (1.0 - result.revealed);
+        let spatial_logit = scores.z + bias;
+        result.bandwidth = 1.0 / (1.0 + exp(-spatial_logit));
     }
     result.valid = 1.0;
     result.shadow = prior.shadow;
     if !hold_out {
-        let motion_pixels = length(textureLoad(motion_texture, pixel, 0).xy * vec2<f32>(params.resolution));
         let stability = 1.0 - smoothstep(0.018, 0.04, result.features.z);
-        let refresh = stability * (1.0 - smoothstep(0.05, 0.18, residual)) * (1.0 - smoothstep(0.1, 2.0, motion_pixels)) * result.confidence;
+        let refresh = stability * (1.0 - smoothstep(0.05, 0.18, residual)) * (1.0 - smoothstep(0.05, 1.0, motion_pixels)) * result.confidence;
         result.skip = vec4<f32>(prior.rgb, min(persistence, 1.0 - refresh * 0.16));
         result.rgb = mix(broad, fine, fraction);
     }
@@ -216,7 +162,8 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, te
     return online_predict(narrow, wide, prior, pixel, dense, false);
 }
 
-// Detached targets for conditional spatial and temporal cross entropy.
+// For reveals moving beyond the five-pixel reprojection footprint, predict bounded relative squared error after removing supported detail.
+// With history, predict the kernel radius and persistence.
 // A held-out ray must corroborate a detail or lighting change before it earns extra weight.
 fn online_targets(estimate: OnlineEstimate, observation: vec3<f32>) -> vec3<f32> {
     let fine = estimate.colors[0];
@@ -239,6 +186,12 @@ fn online_targets(estimate: OnlineEstimate, observation: vec3<f32>) -> vec3<f32>
     let odds = 4.0 * age * mix(1.0, 1.75, estimate.confidence);
     let persistence = min(0.965, odds / (1.0 + odds));
     if estimate.dense {
+        if estimate.revealed > 0.0 {
+            let error = observed - detail * agreement;
+            let power = dot(error, error);
+            let risk = power / (0.01 + power);
+            return vec3<f32>(narrow, 0.0, risk);
+        }
         let detail_weight = agreement * smoothstep(0.005, 0.04, length(detail));
         let radius = mix(0.87, 0.08, max(estimate.boundary, detail_weight));
         return vec3<f32>(narrow, persistence * (1.0 - change), radius);
@@ -273,7 +226,8 @@ fn online_gradient(estimate: OnlineEstimate, observation: vec4<f32>, slot: u32) 
     training[slot + 39u] = f32(valid);
 }
 
-// Positive integers through 2048 are exact in binary16. Reserve zero for missing predictions.
+// Fresh dense queries have zero shadow, leaving room for an exact half-integer
+// uncertainty tag below 33. Other codes are integers through 2048. Zero means missing.
 fn online_metadata(bandwidth: f32, shadow: f32) -> f32 {
     return 1.0 + round(saturate(bandwidth) * 31.0) + 32.0 * round(clamp(shadow * 128.0, 0.0, 63.0));
 }
@@ -312,6 +266,6 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group
     let slot = (group.y * ((params.resolution.x + 7u) / 8u) + group.x) * 40u;
     let result = online_estimate(query, pixel, origin, all(pixel == teacher), slot);
     textureStore(skip_texture, pixel, result.skip);
-    let metadata = result.valid * online_metadata(result.bandwidth, result.shadow);
+    let metadata = result.valid * (online_metadata(result.bandwidth, result.shadow) + 0.5 * result.revealed);
     textureStore(reconstructed, pixel, vec4<f32>(result.rgb, metadata));
 }

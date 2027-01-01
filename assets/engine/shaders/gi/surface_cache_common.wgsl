@@ -33,6 +33,9 @@ struct RTGIBatch {
     reflection_mode: u32,
 };
 
+// Scrambled quarter-rate sampling with first-bounce travel stored in sparse alpha.
+const PTGI_HIT_DISTANCE = 4u;
+
 // A quarter-rate PTGI lattice owns one rotating sample per 2x2 receiver block.
 fn ptgi_sample_resolution(p: SurfaceCacheParams) -> vec2<u32> {
     return select(p.resolution, (p.resolution + 1u) / 2u, p.primary_sampling != 0u);
