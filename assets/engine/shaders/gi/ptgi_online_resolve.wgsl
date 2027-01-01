@@ -157,7 +157,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let confirmed = min(0.5, signals.x * signals.y) * smoothstep(1.5, 3.0, result.w) * (1.0 - 0.7 * smoothstep(4.0, 20.0, tile[index].speed));
     let support = smoothstep(0.015, 0.12, previous_shadow);
     let geometric = attenuation * (1.0 + 0.10 * support);
-    let persistent = confirmed * (1.0 + 0.22 * support);
+    let persistent = confirmed * (1.0 + 0.30 * support);
     let contact = min(0.49, geometric + persistent * (1.0 - geometric));
     let estimate = online_shadow(select(attenuation, contact, guided), previous_shadow, previous.w, result.w);
     let settled = smoothstep(2.0, 4.0, result.w);
@@ -185,7 +185,11 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let steady = mix(mix(candidate, clipped, startup), mix(smoothed, stable, fast), confidence);
     let step = current.rgb - previous.rgb;
     let responsive = previous.rgb + step * min(0.8, limit / max(length(step), 1e-5));
-    let light = mix(steady, responsive, change);
+    let exposed = 1.0 - smoothstep(0.0, 0.04, attenuation + previous_shadow);
+    let disagreement = smoothstep(0.1, 0.9, length(deviation) / limit);
+    let reveal = select(0.0, young * young * 0.85 * exposed * disagreement, guided && previous.w > 0.0);
+    let repaired = mix(steady, filtered.rgb, reveal);
+    let light = mix(repaired, responsive, change);
     let seed = mix(result, vec4<f32>(light, result.w), max(confidence, max(change, mix(0.87, 1.0, young))));
     let packed_tail = pack2x16float(vec2<f32>(seed.z, seed.w + shadow));
     let rounded = vec4<f32>(unpack2x16float(pack2x16float(seed.xy)), unpack2x16float(packed_tail));

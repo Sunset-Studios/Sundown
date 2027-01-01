@@ -44,7 +44,8 @@ fn online_prior(query: ReceiverToken, pixel: vec2<i32>, distance: f32) -> Online
         let delta = ptgi_previous_position(coord_to_uv(p, size), depth, bitcast<f32>(textureLoad(previous_tail, p, 0).w), u32(frame_info.view_index)) - query.position;
         let plane = select(query.normal, surface.normal, geometric);
         let grazing = abs(dot(plane, look));
-        let radius = select(3.0, 8.0, geometric) / max(0.35, grazing);
+        let reach = select(8.0, 16.0, fallback && params.primary_sampling == PTGI_HIT_DISTANCE);
+        let radius = select(3.0, reach, geometric) / max(0.35, grazing);
         if abs(dot(delta, plane)) > tolerance || length(delta) > radius * tolerance {continue;}
         let factors = select(1.0 - fraction, fraction, offset != vec2<i32>(0));
         let displacement = vec2<f32>(p) - texel;

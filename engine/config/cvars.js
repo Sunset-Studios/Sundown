@@ -91,7 +91,7 @@ export const engine_cvar_config = Object.freeze({
     {
       name: EngineCVars.Renderer.PTGITransformer,
       type: CVarType.Enum,
-      default_value: 7,
+      default_value: 9,
       values: {
         off: 0,
         adaptive: 4,
@@ -102,7 +102,7 @@ export const engine_cvar_config = Object.freeze({
         hit_distance: 9,
       },
       description:
-        "PTGI reconstruction. online_full learns at 1 spp by default, online, variance and hit_distance trace ¼ spp. Off traces at full rate.",
+        "PTGI reconstruction. The default hit_distance filter traces ¼ spp, as do variance and online. Use online_full for learned reconstruction at 1 spp or off for full-rate tracing.",
     },
     {
       name: EngineCVars.Renderer.PTGISpatialReuse,

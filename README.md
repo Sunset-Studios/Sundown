@@ -150,26 +150,15 @@ and report details.
   later bounces, bringing new cells up to their first estimate over four frames.
   If a probe pool fills, RTGI retains the traced light in
   the last available interval or gathers compatible pixel samples.
-  PTGI defaults to `renderer.gi.ptgi.transformer=online_full`, tracing one
-  primary path per pixel (1 spp). The model learns per-pixel filter widths
-  from held-out rays. It filters along edges and estimates radiance
-  uncertainty on surfaces revealed during fast motion, giving more weight
-  to stable samples on the same surface. Select
-  `online` for one path per 2×2 tile (¼ spp) at lower GPU cost.
-  Both online modes learn spatial reconstruction and history weighting
-  during rendering without pretrained weights. They use a single
-  spatial gather over a four-frame sliding window. The resolve
-  tracks contact shadows separately and responds faster when nearby
-  receivers brighten or darken together.
-  Two experimental ¼ spp filters run without training. Set
-  `renderer.gi.ptgi.transformer=variance` for spatial and temporal variance
-  filtering or `hit_distance` to also estimate contact visibility from
-  short, dark ray hits. This mode stabilizes the short-hit fraction and
-  confidence in the measured darkening independently during motion.
-  It samples directions on reliable planes with spatiotemporal blue noise
-  and favors nearby lighting samples with similar contact visibility.
-  Newly visible surfaces can borrow light from stable neighbors until
-  their own four-frame history fills.
+  PTGI defaults to `renderer.gi.ptgi.transformer=hit_distance`. It traces
+  one primary path per 2×2 tile (¼ spp) and reconstructs full-resolution
+  lighting without training. It uses spatiotemporal blue noise on reliable
+  planes and tracks short, dark hits separately to preserve contact shadows.
+  Newly visible surfaces borrow light from stable neighbors with similar
+  visibility while their four-frame history fills.
+  Select `variance` for variance filtering at ¼ spp, or choose `online_full`
+  (1 spp) or `online` (¼ spp) to learn spatial filters and history weights
+  during rendering without pretrained weights.
   PTGI shares the BVH, light samplers, world-space multibounce cache and
   SSR/BVH reflection fallback with RTGI. Mature cache cells guide path
   directions with a PDF-compensated proposal.

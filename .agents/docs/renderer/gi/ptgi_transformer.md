@@ -1,6 +1,7 @@
 # Online PTGI reconstruction
 
-PTGI defaults to `online_full` (7) at 1 spp. Use `online` (6) for ¼ spp. Select `off` for full-rate tracing and the
+PTGI defaults to `hit_distance` (9) at ¼ spp. For online learning use
+`online_full` (7) at 1 spp or `online` (6) at ¼ spp. Select `off` for full-rate tracing and the
 eight-frame temporal estimator. No mode schedules à-trous passes.
 
 ## Reusable ML primitives
@@ -88,7 +89,7 @@ in the context and temporal passes.
 
 ## Hit-distance reconstruction
 
-Select `renderer.gi.ptgi.transformer=hit_distance` (9) for an experimental
+The default `renderer.gi.ptgi.transformer=hit_distance` (9) runs an
 NRD-inspired filter using the variance path at ¼ spp. It needs no SDK or
 training. The capture and timing scripts accept `hit_distance` and the timing
 control is `variance`.
@@ -139,9 +140,19 @@ control is `variance`.
   reuses existing textures and adds no extra ray or dispatch.
 - The resolve fades in short-hit evidence as history matures, combines it
   with screen-space contact shading and reprojects the combined shadow.
-  A tighter initial radiance clamp limits disocclusion changes. The coherent
-  lighting response and four-observation window remain shared with variance.
-  Recurrent display feedback can persist beyond that window.
+  Strengthen confirmed short-hit darkening where the prior shadow agrees.
+- If bilinear validation fails, the same 5×5 fallback can accept geometric
+  matches up to 16 plane tolerances away before grazing-angle adjustment.
+  This doubles the along-surface reach without relaxing the plane test,
+  the shading-normal fallback or the two-observation age cap.
+- For the first two observations with valid display history, use the
+  same-plane tile estimate to correct the clamped radiance when the
+  candidate disagrees with the prior. Scale disagreement by the existing
+  innovation limit. Fade out the correction where current geometry or
+  the previous shadow indicates contact. Feed only the display history
+  with this correction. The coherent lighting response and four-observation
+  window remain shared with variance. Recurrent display feedback can
+  persist beyond that window.
 
 ## Online joint reconstruction
 

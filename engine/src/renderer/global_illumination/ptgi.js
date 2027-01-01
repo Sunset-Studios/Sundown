@@ -40,7 +40,7 @@ export class PTGI {
     this.batches = [];
     this.reuse_batches = [];
     this.spatial_reuse = null;
-    this.transformer = online_full_mode;
+    this.transformer = hit_distance_mode;
     this.debug_level = -1;
     this.accumulation = "denoised";
     this.history_index = 0;
@@ -252,7 +252,7 @@ export class PTGI {
     }
     this.width = width;
     this.height = height;
-    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, online_full_mode);
+    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, hit_distance_mode);
     if (mode !== this.transformer) {
       this.transformer = mode;
       this.transformer_init = true;
