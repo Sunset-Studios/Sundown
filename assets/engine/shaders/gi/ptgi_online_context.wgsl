@@ -66,10 +66,10 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let code = u32(max(textureLoad(prediction, pixel, 0).w - 1.0, 0.0));
     let risk = f32(code & 31u) / 31.0;
     let young = 1.0 - smoothstep(1.0, 7.0, query.light.w);
-    let width = mix(7.0, 15.0, max(risk, young));
+    let width = mix(12.0, 16.0, max(risk, young));
     let tolerance = max(0.009, length(query.position - view_buffer[view].view_position.xyz) * 0.0009);
     let base = (pixel + 2) / 5 - 4;
-    var total = vec4<f32>(query.light.rgb, 1.0) * max(0.125, query.light.w * 0.125);
+    var total = vec4<f32>(query.light.rgb, 1.0) * max(0.125, query.light.w * 0.05);
     for (var y = 0; y < 8; y++) {
         for (var x = 0; x < 8; x++) {
             let cell = base + vec2<i32>(x, y);

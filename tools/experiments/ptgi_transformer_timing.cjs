@@ -7,7 +7,15 @@ const [port, scene, out, mode = "interval", countArg = "120"] = process.argv.sli
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
-async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_kernel) {
+async function prepare(
+  scene,
+  mode,
+  count,
+  ablate,
+  baseline_resolve,
+  baseline_kernel,
+  baseline_context
+) {
   const resource = (s) =>
     performance.getEntriesByType("resource").find((e) => e.name.includes(s)).name;
   const { Renderer } = await import(resource("/renderer/renderer.js"));
@@ -164,6 +172,12 @@ async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_ke
     r.render_strategy.gi.online_resolve.shader_setup.pipeline_shaders.compute.path =
       baseline_resolve;
   }
+  if (baseline_context) {
+    r.render_strategy.gi.online_context.shader_setup.pipeline_shaders.compute.path =
+      baseline_context;
+  }
+  if (baseline_kernel || baseline_resolve || baseline_context)
+    r.render_graph.recreate_pipeline_states();
   r.render_strategy.gi.reset();
   r.render_strategy.taa.reset_history();
   await step(120);
@@ -202,6 +216,7 @@ async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_ke
     mode,
     baseline_resolve,
     baseline_kernel,
+    baseline_context,
     strategy: "ptgi",
     render: r.render_resolution,
   };
@@ -242,13 +257,14 @@ async function main() {
     await new Promise((r) => setTimeout(r, 1000));
     const baseline = windows.length === 0 ? process.env.PTGI_BASELINE_RESOLVE : null;
     const kernel = windows.length === 0 ? process.env.PTGI_BASELINE_KERNEL : null;
-    const variant = windows.length === 0 && !baseline && !kernel ? "denoised" : mode;
+    const context = windows.length === 0 ? process.env.PTGI_BASELINE_CONTEXT : null;
+    const variant = windows.length === 0 && !baseline && !kernel && !context ? "denoised" : mode;
     cfg.push(
       await wc.executeJavaScript(
         "(" +
           prepare.toString() +
           ")(" +
-          [scene, variant, count, false, baseline || null, kernel || null]
+          [scene, variant, count, false, baseline || null, kernel || null, context || null]
             .map(JSON.stringify)
             .join(",") +
           ")"

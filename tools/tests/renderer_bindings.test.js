@@ -4612,13 +4612,19 @@ test("PTGI limits moving radiance feedback while allowing confirmed light change
       values[1] = evaluate(5,1,0.95);
       values[2] = evaluate(0,0,0.95);
       values[3] = evaluate(5,0,0);
+      values[4] = evaluate(20,0,0.95);
+      values[5] = evaluate(20,1,0.95);
     }
   `;
-  const values = new Float32Array(8).fill(NaN);
+  const values = new Float32Array(12).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
-  assert.ok(values[0] > 1 && values[0] < 1.005);
+  assert.ok(Math.abs(values[0] - (1 + 1.2 * 0.135 * 0.045)) < 1e-6);
   assert.equal(values[0], values[1]);
   assert.ok(values[2] > 1.1);
   assert.equal(values[2], values[3]);
-  assert.ok(values.subarray(4).every((value) => Math.abs(value - 1.05) < 1e-5));
+  assert.ok(values.subarray(4, 8).every((value) => Math.abs(value - 1.05) < 1e-5));
+  assert.ok(Math.abs(values[8] - (1 + 1.2 * 0.135 * 0.004)) < 1e-6);
+  assert.equal(values[9], values[8]);
+  assert.equal(values[10], values[2]);
+  assert.equal(values[11], values[3]);
 });
