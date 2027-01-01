@@ -1,6 +1,8 @@
 """Compare identical PTGI camera paths using independent raw-radiance observations.
 Requires NumPy. Inputs are produced by ptgi_transformer_capture.cjs.
 Usage: python3 ptgi_transformer_compare.py OUTPUT_DIR PREFIX VARIANT SceneName [SceneName...]
+Add --frozen to compare motion on common receivers with PREFIX-online_frozen-SceneName.
+Use --baseline NAME for matched captures of another online revision.
 PREFIX is e.g. audit, folders PREFIX-denoised-SceneName and PREFIX-VARIANT-SceneName.
 """
 import numpy as np
@@ -47,4 +49,67 @@ def run(scene):
    flicker_by_frame.append([j,int(mask.sum()),frow])
  out={'scene':scene,'matched_pixels':int(A[0]),'visible_pixels':int(A[1]),'raw_mean_abs_difference':raw_difference/max(cohort*3,1),'quality_pixels':int(N),'target_rel_luma_rmse':np.sqrt(Q[:,0]/N).tolist(),'target_rel_luma_mae':(Q[:,1]/N).tolist(),'target_rel_bias':(Q[:,2]/N).tolist(),'target_rel_rgb_rmse':np.sqrt(Q[:,3]/N).tolist(),'flicker_pixels':int(T),'flicker_rel_rmse':np.sqrt(F[:,0]/T).tolist(),'flicker_rel_mae':(F[:,1]/T).tolist(),'flicker_25pct_jumps':(F[:,2]/T).tolist(),'flicker_50pct_jumps':(F[:,3]/T).tolist(),'quality_by_frame':quality_by_frame,'flicker_by_frame':flicker_by_frame}
  print(json.dumps({k:v for k,v in out.items() if not k.endswith('by_frame')}),flush=True);json.dump(out,open(P/('evaluation-'+prefix+'-'+variant+'-'+scene+'.json'),'w'),indent=2)
-for scene in sys.argv[4:]:run(scene)
+
+
+def compare_motion(scene, baseline):
+    original, cameras = read(f"{prefix}-{baseline}-{scene}")
+    trained, views = read(f"{prefix}-{variant}-{scene}")
+    if len(cameras) != len(views) or len(views) < 2:
+        raise ValueError("Expected matching camera sequences")
+    for left, right in zip(cameras, views):
+        if left["VP"] != right["VP"] or left["full"] != right["full"]:
+            raise ValueError("Camera or resolution mismatch")
+        width, height = left["full"]
+        expected = ((width + 1) // 2) * ((height + 1) // 2)
+        if any(row["primary_samples"] != expected or row["nonfinite"] for row in (left, right)):
+            raise ValueError("Invalid quarter-rate capture")
+    changes = []
+    short_history = []
+    for index in range(1, len(views)):
+        current, previous = original[index], original[index - 1]
+        other, prior = trained[index], trained[index - 1]
+        y, x, valid = matches(current, previous, cameras[index - 1])
+        valid &= (other[:, :, 0, 3] >= 1) & (prior[y, x, 0, 3] >= 1)
+        valid &= np.all(current[:, :, 2:4] == other[:, :, 2:4], axis=(-1, -2))
+        valid &= np.all(previous[y, x, 2:4] == prior[y, x, 2:4], axis=(-1, -2))
+        now = np.stack([(frame[:, :, 0, :3] @ L)[valid] for frame in (current, other)])
+        before = np.stack([(frame[y, x, 0, :3] @ L)[valid] for frame in (previous, prior)])
+        scale = 0.12 + 0.5 * (now + before)
+        if baseline == "online_frozen":
+            scale = scale[0]
+        changes.append(np.abs(now - before) / scale)
+        age = np.minimum(current[:, :, 0, 3], previous[y, x, 0, 3])
+        short_history.append((age[valid] <= 2) & (index > 2))
+    delta = np.concatenate(changes, axis=1)
+    if not delta.shape[1]:
+        raise ValueError("No common receivers")
+    young = delta[:, np.concatenate(short_history)]
+    return {
+        "scene": scene,
+        "short_history": young.shape[1],
+        "short_rms": np.sqrt(np.mean(young**2, axis=1)).tolist() if young.size else None,
+        "short_jumps": np.sum(young > 0.5, axis=1).tolist(),
+        "modes": [baseline, variant],
+        "matched": delta.shape[1],
+        "rms": np.sqrt(np.mean(delta**2, axis=1)).tolist(),
+        "mae": np.mean(delta, axis=1).tolist(),
+        "p99": np.percentile(delta, 99, axis=1).tolist(),
+        "jumps_above_50pct": np.sum(delta > 0.5, axis=1).tolist(),
+    }
+
+
+scenes = sys.argv[4:]
+baseline = None
+if "--frozen" in scenes:
+    scenes.remove("--frozen")
+    baseline = "online_frozen"
+elif "--baseline" in scenes:
+    index = scenes.index("--baseline")
+    baseline = scenes[index + 1]
+    del scenes[index:index + 2]
+
+for scene in scenes:
+    if baseline:
+        print(json.dumps(compare_motion(scene, baseline)))
+    else:
+        run(scene)

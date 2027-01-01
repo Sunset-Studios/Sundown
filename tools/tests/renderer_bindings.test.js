@@ -4005,8 +4005,54 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.equal(strategy.radiance_cache.params_data[11], 2);
   assert.equal(strategy.history_params[1], 8);
   assert.ok(passes.some((pass) => pass.name === "ptgi_transformer_update"));
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_neural"));
+  transformer_mode = 5;
+  const cold = add();
+  assert.equal(strategy.history_params[0], 0);
+  assert.equal(strategy.primary_sample_count, 32);
+  const resolve = passes.find((pass) => pass.name === "ptgi_neural");
+  assert.equal(resolve.inputs[1], "ptgi_filter_0");
+  assert.equal(resolve.outputs[0], cold.outputs[0]);
+  assert.equal(resolve.outputs[1], "ptgi_filter_1");
+  assert.equal(passes.find((pass) => pass.name === "seed").inputs[0], resolve.outputs[1]);
+  add();
+  const warm = passes.find((pass) => pass.name === "ptgi_neural");
+  assert.equal(strategy.history_params[0], 1);
+  assert.equal(warm.inputs[2], resolve.outputs[0]);
+  assert.notEqual(warm.key, resolve.key);
+  strategy.set_accumulation("temporal");
+  add();
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_neural"));
+  strategy.set_accumulation("denoised");
+  transformer_mode = 6;
+  const temporal = add();
+  const online = passes.find((pass) => pass.name === "ptgi_online");
+  const decoder = passes.find((pass) => pass.name === "ptgi_online_resolve");
+  assert.equal(online.inputs[1], "ptgi_sparse_primary");
+  assert.equal(strategy.primary_sample_count, 32);
+  assert.equal(strategy.transformer_update_data[2], 0);
+  assert.equal(online.outputs[2], decoder.inputs[1]);
+  assert.equal(online.outputs[0], temporal.inputs[1]);
+  assert.equal(decoder.outputs[0], temporal.outputs[0]);
+  assert.equal(strategy.final_gi_texture_indirect_diffuse, decoder.outputs[1]);
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_neural"));
+  assert.equal(passes.filter((pass) => pass.name === "ptgi_transformer_update").length, 1);
+  add();
+  const recurrent = passes.find((pass) => pass.name === "ptgi_online");
+  assert.equal(recurrent.inputs[9], decoder.outputs[0]);
+  assert.equal(recurrent.inputs[10], temporal.outputs[1]);
+  assert.equal(recurrent.inputs[12], temporal.outputs[3]);
+  assert.notEqual(recurrent.key, online.key);
+  assert.equal(strategy.transformer_update_data[2], 1);
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_transformer_initialize"));
+  strategy.set_accumulation("temporal");
+  add();
+  assert.ok(!passes.some((pass) => pass.name === "ptgi_online_resolve"));
+  assert.equal(strategy.transformer_update_data[2], 0);
+  strategy.set_accumulation("denoised");
   transformer_mode = 0;
   assert.equal(add().inputs[1], "ptgi_raw");
+  assert.equal(strategy.history_params[0], 0);
   assert.equal(strategy.primary_sample_count, 128);
   assert.equal(strategy.history_configs[0].width, 16);
   transformer_mode = 4;
@@ -4236,4 +4282,176 @@ test("PTGI light hierarchy preserves Morton coverage, source flux and positive s
   assert.ok(result[4] > result[5] && result[5] === 0);
   assert.equal(result[6], 0);
   assert.ok(result.slice(7).every((count) => count === 1));
+});
+
+test("PTGI neural gate weights clean changes above noisy transitions", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_neural.wgsl", import.meta.url),
+    "utf8"
+  );
+  const gate = source.slice(
+    source.indexOf("fn ptgi_history_response"),
+    source.indexOf("fn ptgi_resolve")
+  );
+  const shader = `
+    ${gate}
+    @group(0) @binding(0) var<storage, read_write> scores: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      scores[0] = ptgi_history_response(vec4<f32>(0.0));
+      scores[1] = ptgi_history_response(vec4<f32>(0.5, 0.0, 0.0, 0.0));
+      scores[2] = ptgi_history_response(vec4<f32>(0.5, 1.0, 1.0, 1.0));
+    }
+  `;
+  const scores = new Float32Array(3);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: scores } });
+  assert.ok(scores[0] < 0.1);
+  assert.ok(scores[1] > 0.9);
+  assert.ok(scores[2] < 0.5);
+});
+
+test("PTGI online held-out gradients match finite differences for all 39 parameters", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online.wgsl", import.meta.url),
+    "utf8"
+  );
+  const slice = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+  const shader = `
+    @group(0) @binding(0) var<storage, read> model: array<f32>;
+    @group(0) @binding(1) var<storage, read_write> training: array<f32>;
+    ${slice("struct OnlineEstimate", "struct OnlinePrior").replace("mat3x3<f32>", "array<vec3<f32>, 3>")}
+    ${slice("fn model_row", "// A single")}
+    ${slice("fn online_targets", "@compute")}
+    @compute @workgroup_size(1) fn check() {
+      var estimate: OnlineEstimate;
+      estimate.features = vec4<f32>(0.1, 0.2, 0.3, 0.4);
+      estimate.confidence = 0.5;
+      estimate.hidden = model_row(39u);
+      estimate.weights = model_row(43u).xyz;
+      estimate.risk = model[46u];
+      estimate.colors[0] = vec3<f32>(1,0,0);
+      estimate.colors[1] = vec3<f32>(0,1,0);
+      estimate.colors[2] = vec3<f32>(0,0,1);
+      let targets = online_targets(estimate, vec3<f32>(0.2,0.6,0.8));
+      training[80] = targets.x;
+      training[81] = targets.y;
+      training[82] = targets.z;
+      online_gradient(estimate, vec4<f32>(0.2,0.6,0.8,1.0), 0u);
+      online_gradient(estimate, vec4<f32>(0.0), 40u);
+      estimate.features = vec4<f32>(0.0);
+      estimate.colors[2] = estimate.colors[1];
+      let corroborated = online_targets(estimate, estimate.colors[0]);
+      let isolated = online_targets(estimate, vec3<f32>(0,0,1));
+      training[83] = corroborated.x - isolated.x;
+      training[84] = isolated.z - corroborated.z;
+      estimate.colors[2] = vec3<f32>(0.0);
+      let changed = online_targets(estimate, estimate.colors[1]);
+      training[85] = isolated.y - changed.y;
+    }
+  `;
+  const params = Float32Array.from({ length: 47 }, (_, i) => Math.sin(i) * 0.25);
+  const features = [0.1, 0.2, 0.3, 0.4, 0.5, 1];
+  const predict = () => {
+    const hidden = Array.from({ length: 4 }, (_, i) =>
+      Math.tanh(features.reduce((v, x, j) => v + x * params[j * 4 + i], 0))
+    );
+    const scores = [0, 1, 2].map((i) =>
+      hidden.reduce((v, x, j) => v + x * params[24 + i * 4 + j], params[36 + i])
+    );
+    const fine = 1 / (1 + 3 * Math.exp(-scores[0]));
+    const history = 1 / (1 + Math.exp(-scores[1]) / 10);
+    params.set(hidden, 39);
+    params.set([fine, 1 - fine, history, scores[2]], 43);
+    return [fine, history, scores[2]];
+  };
+  predict();
+  const gradient = new Float32Array(86).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
+    0: { 0: params, 1: gradient },
+  });
+  const cross_entropy = (probability, expected) =>
+    -expected * Math.log(probability) - (1 - expected) * Math.log1p(-probability);
+  const loss = () => {
+    const [fine, history, risk] = predict();
+    return (
+      cross_entropy(fine, gradient[80]) +
+      cross_entropy(history, gradient[81]) +
+      0.5 * (risk - gradient[82]) ** 2
+    );
+  };
+  for (let i = 0; i < 39; i++) {
+    const initial = params[i];
+    params[i] = initial + 0.001;
+    const high = loss();
+    params[i] = initial - 0.001;
+    const low = loss();
+    params[i] = initial;
+    assert.ok(Math.abs(gradient[i] - (high - low) / 0.002) < 1e-5, "parameter " + i);
+  }
+  assert.equal(gradient[39], 1);
+  assert.ok(gradient.subarray(40, 80).every((x) => x === 0));
+  assert.ok(gradient[83] > 0, "corroborated detail favors the narrow kernel");
+  assert.ok(gradient[84] > 0, "isolated noise raises predicted risk");
+  assert.ok(gradient[85] > 0, "corroborated change reduces persistence");
+});
+
+test("PTGI online limits early excursions and releases the limit as history matures", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online_resolve.wgsl", import.meta.url),
+    "utf8"
+  );
+  const blend = source.slice(
+    source.indexOf("fn online_blend"),
+    source.indexOf("fn online_tap")
+  );
+  const shader = `
+    ${blend}
+    @group(0) @binding(0) var<storage, read_write> values: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let young = vec4<f32>(8.0, 0.0, 0.0, 1.0);
+      let prior = vec4<f32>(1.0, 0.0, 0.0, 0.75);
+      values[0] = online_blend(young, vec4<f32>(0.0)).x;
+      values[1] = online_blend(young, prior).x;
+      values[2] = online_blend(vec4<f32>(young.rgb, 8.0), prior).x;
+      values[3] = online_blend(vec4<f32>(1.0, 0.0, 0.0, 2.0), prior).x;
+      values[4] = online_blend(vec4<f32>(0.0), prior).x;
+    }
+  `;
+  const values = new Float32Array(5).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
+  assert.equal(values[0], 8);
+  assert.ok(Math.abs(values[1] - 1.264) < 1e-5);
+  assert.equal(values[2], 2.75);
+  assert.equal(values[3], 1);
+  assert.equal(values[4], 0);
+});
+
+test("PTGI tiled contact shading rejects light across corners and ignores receding surfaces", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online_resolve.wgsl", import.meta.url),
+    "utf8"
+  );
+  const shader = `
+    ${source.slice(source.indexOf("struct OnlineTap"), source.indexOf("fn online_blend"))}
+    struct View { view_position: vec4<f32>, };
+    var<private> view_buffer: array<View, 1>;
+    ${source.slice(source.indexOf("fn online_spatial"), source.indexOf("@compute"))}
+    @group(0) @binding(0) var<storage, read_write> values: array<vec4<f32>>;
+    @compute @workgroup_size(1) fn check() {
+      tile[68].light = vec4<f32>(1,1,1,8);
+      tile[68].normal = vec3<f32>(0,0,1);
+      tile[70].light = vec4<f32>(99,0,0,8);
+      tile[70].position = vec3<f32>(0.01,0,0.01);
+      tile[70].normal = vec3<f32>(-1,0,0);
+      values[0] = online_spatial(68,0u,1.0);
+      tile[70].position = vec3<f32>(0.01,0,-0.01);
+      values[1] = online_spatial(68,0u,1.0);
+      tile[70].position = vec3<f32>(1,0,1);
+      values[2] = online_spatial(68,0u,1.0);
+    }
+  `;
+  const values = new Float32Array(12).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
+  assert.ok(values[3] > 0.6 && values[3] < 0.9);
+  assert.deepEqual(Array.from(values.subarray(0, 3)), [1, 1, 1]);
+  assert.ok(values.subarray(4).every((v) => v === 1));
 });

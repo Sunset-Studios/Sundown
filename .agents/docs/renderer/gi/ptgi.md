@@ -144,8 +144,9 @@ RGBA16Float. No extra history is allocated. The zero-emitter dispatch
 optimization is independent of this option and runs in default mode too.
 
 ## Experimental quarter-rate attention
-The opt-in `renderer.gi.ptgi.transformer` control selects the adaptive research profile
-for sparse primary sampling and local attention. Default is `off`; the
+The opt-in `renderer.gi.ptgi.transformer` control selects `online` for a joint
+self-supervised spatial and temporal kernel, `adaptive` for local attention
+or `neural` for attention with a supervised temporal gate. Default is `off`; the
 full-rate path and history budget are unchanged. The [quarter-rate
 attention research guide](ptgi_transformer.md) documents the exact ray lattice,
 reusable attention math, training, temporal ordering ablations and benchmarks.
@@ -166,6 +167,14 @@ reusable attention math, training, temporal ordering ablations and benchmarks.
   `ptgi_spatial_fused.wgsl`: opt-in reciprocal spatial proposal reuse.
 - `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_atrous.wgsl`:
   receiver-validated temporal and spatial reconstruction.
+- `assets/engine/shaders/gi/ptgi_online.wgsl` and `ptgi_online_resolve.wgsl`:
+  online kernel inference, self-supervision and tiled risk-guided filtering with contact shading. Both
+  attention paths use `ptgi_tokens.wgsl` and `ptgi_transformer_adaptive_update.wgsl`.
+- `assets/engine/shaders/gi/ptgi_neural.wgsl` and `ptgi_reprojection.wgsl`:
+  learned history response and shared previous-position reconstruction.
+- `tools/experiments/ptgi_transformer_capture.cjs`, `ptgi_supervision.py` and
+  `ptgi_train_gate.js` capture reference pairs, prepare training rows and
+  fit the temporal response on WebGPU.
 - `assets/engine/shaders/gi/surface_cache_seed.wgsl`: compatible new cache
   cell seed. `engine/src/renderer/reflections/ssr.js`: shared fallback.
 - `gi_diffuse`, `gi_surface_cache` and `gi_reflections` debug views work
