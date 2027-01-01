@@ -3,7 +3,9 @@ Requires NumPy. Inputs are produced by ptgi_transformer_capture.cjs.
 Usage: python3 ptgi_transformer_compare.py OUTPUT_DIR PREFIX VARIANT SceneName [SceneName...]
 Add --frozen to compare motion on common receivers with PREFIX-online_frozen-SceneName.
 Use --baseline NAME for matched captures of another online revision.
+Add --one-pixel to restrict motion matches to a one-pixel reprojection radius.
 For LIGHT_STEP=1 use OUTPUT_DIR --light-step CAPTURE_DIR [CAPTURE_DIR...]
+For LIGHT_STEP=moving use --moving-light-step with the same arguments.
 PREFIX is e.g. audit, folders PREFIX-denoised-SceneName and PREFIX-VARIANT-SceneName.
 """
 import numpy as np
@@ -28,11 +30,14 @@ def targets(frames,rows,idx,indices):
  return s/np.maximum(cnt[...,None],1),cnt
 
 
-def matches(a,b,r):
+def matches(a,b,r,one_pixel=False):
  h,w=a.shape[:2]; pos=a[:,:,2,:].copy();pos[:,:,3]=1;p=a[:,:,2,:3]; n=a[:,:,3,:3]; normal=n/(np.linalg.norm(n,axis=-1,keepdims=True)+1e-8);valid=(a[:,:,2,3]>0)&(a[:,:,0,3]>=1)
  clip=pos@np.array(r['VP'],np.float32).reshape(4,4); iw=1/np.maximum(clip[:,:,3],1e-8); sx=(clip[:,:,0]*iw+1)*.5*r['full'][0]-.5; sy=(1-clip[:,:,1]*iw)*.5*r['full'][1]-.5; ix=np.clip(np.rint(sx/4),0,w-1).astype(int); iy=np.clip(np.rint(sy/4),0,h-1).astype(int)
  q=b[iy,ix,2,:3]; nn=b[iy,ix,3,:3];nn/=np.linalg.norm(nn,axis=-1,keepdims=True)+1e-8;d=q-p;gap=np.abs(np.sum(d*normal,axis=-1));camdist=np.linalg.norm(p-np.array(r['pos'][:3]),axis=-1);tol=np.maximum(.012,camdist*.0009);dist=np.linalg.norm(d,axis=-1)
- cov=valid&(sx>=-1)&(sx<r['full'][0]+1)&(sy>=-1)&(sy<r['full'][1]+1)&(clip[:,:,3]>0)&(b[iy,ix,2,3]>0)&(b[iy,ix,0,3]>=1)&(np.sum(nn*normal,axis=-1)>.98)&(gap<tol)&(dist<(0.008*camdist+.02));return iy,ix,cov
+ cov=valid&(sx>=-1)&(sx<r['full'][0]+1)&(sy>=-1)&(sy<r['full'][1]+1)&(clip[:,:,3]>0)&(b[iy,ix,2,3]>0)&(b[iy,ix,0,3]>=1)&(np.sum(nn*normal,axis=-1)>.98)&(gap<tol)&(dist<(0.008*camdist+.02))
+ if one_pixel:
+  cov &= (sx - ix * 4)**2 + (sy - iy * 4)**2 <= 1.0
+ return iy,ix,cov
 
 def run(scene):
  a,ar=read(prefix+'-denoised-'+scene);b,br=read(prefix+'-'+variant+'-'+scene);assert len(a)==len(b) and all(r['VP']==q['VP'] for r,q in zip(ar,br));N=0;Q=np.zeros((2,4));F=np.zeros((2,4));T=0;A=np.zeros(2);raw_difference=0.;cohort=0;quality_by_frame=[];flicker_by_frame=[]
@@ -60,7 +65,7 @@ def motion_contrast(rows):
     return sum(row["moving_contrast"] for row in rows[1:]) / count if count else None
 
 
-def compare_motion(scene, baseline):
+def compare_motion(scene, baseline, one_pixel=False):
     original, cameras = read(f"{prefix}-{baseline}-{scene}")
     trained, views = read(f"{prefix}-{variant}-{scene}")
     if len(cameras) != len(views) or len(views) < 2:
@@ -77,7 +82,7 @@ def compare_motion(scene, baseline):
     for index in range(1, len(views)):
         current, previous = original[index], original[index - 1]
         other, prior = trained[index], trained[index - 1]
-        y, x, valid = matches(current, previous, cameras[index - 1])
+        y, x, valid = matches(current, previous, cameras[index - 1], one_pixel)
         valid &= (other[:, :, 0, 3] >= 1) & (prior[y, x, 0, 3] >= 1)
         valid &= np.all(current[:, :, 2:4] == other[:, :, 2:4], axis=(-1, -2))
         valid &= np.all(previous[y, x, 2:4] == prior[y, x, 2:4], axis=(-1, -2))
@@ -108,13 +113,15 @@ def compare_motion(scene, baseline):
     }
 
 
-def light_step(name):
+def light_step(name, moving):
     """Count frames until the central GI patch crosses a fixed level three times in a row."""
     frames, rows = read(name)
     if len(rows) != 161 or rows[0]["full"] != [828, 547] or any(
-        row["i"] != i or row["pos"] != rows[0]["pos"] for i, row in enumerate(rows)
+        row["i"] != i or row["primary_samples"] != 113436 or row["nonfinite"] for i, row in enumerate(rows)
     ):
-        raise ValueError("Expected a stationary 161-frame GITestScene light sweep at 828x547")
+        raise ValueError("Expected a valid quarter-rate 161-frame light sweep at 828x547")
+    if moving != any(row["pos"] != rows[0]["pos"] for row in rows):
+        raise ValueError("Camera motion does not match the selected light sweep")
     luminance = np.array([np.mean(frame[50:90, 85:121, 0, :3] @ L) for frame in frames])
     if not np.isfinite(luminance).all():
         raise ValueError("Non-finite GI in light sweep")
@@ -127,13 +134,18 @@ def light_step(name):
     return result
 
 
-if prefix == "--light-step":
+if prefix in ("--light-step", "--moving-light-step"):
     for name in sys.argv[3:]:
-        print(json.dumps(light_step(name)))
+        print(json.dumps(light_step(name, prefix == "--moving-light-step")))
     sys.exit(0)
 
 
 scenes = sys.argv[4:]
+one_pixel = "--one-pixel" in scenes
+if one_pixel:
+    scenes.remove("--one-pixel")
+    if "--baseline" not in scenes and "--frozen" not in scenes:
+        raise ValueError("--one-pixel requires a motion comparison")
 baseline = None
 if "--frozen" in scenes:
     scenes.remove("--frozen")
@@ -145,6 +157,6 @@ elif "--baseline" in scenes:
 
 for scene in scenes:
     if baseline:
-        print(json.dumps(compare_motion(scene, baseline)))
+        print(json.dumps(compare_motion(scene, baseline, one_pixel)))
     else:
         run(scene)

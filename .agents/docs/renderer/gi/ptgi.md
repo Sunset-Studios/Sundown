@@ -52,8 +52,8 @@ path tracer and not a radiance-cascade mode. Set the console variable
    reconstruct the output, weighting samples by valid frame support with a
    conservative final pass. The first two passes share their geometry and
    color neighborhoods in workgroup tiles, retaining the same filter taps.
-   Online mode uses five 3×3 passes at steps 1, 2, 4, 8 and 14. Only its
-   second pass uses the tiled kernel. The resolve writes the other ping-pong
+   Online mode skips step 1 and uses 3×3 passes at steps 2, 4, 8 and 14.
+   Step 2 reads the temporal output with separate bind-group keys. The resolve writes the other ping-pong
    image and stores recurrent light separately from the finite sample window.
    Separate bind-group keys are required for each ping-pong history slot.
 6. Deferred lighting applies the visible material. SSR uses its existing

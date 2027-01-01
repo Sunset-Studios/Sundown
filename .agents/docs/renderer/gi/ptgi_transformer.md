@@ -94,38 +94,72 @@ reference render, external training data or additional ray is needed.
   update run once per frame with learning rate 0.025. All 39 parameters
   and optimizer state reuse the adaptive layout. Reset and mode changes
   initialize weights and history. Resizing clears history.
-- The spatial mixture passes through the eight-frame window and five
-  3×3 wavelets at strides 1, 2, 4, 8 and 14. The smaller first kernel
-  uses its own pass name to avoid a cached 5×5 pipeline.
+- The spatial mixture passes through the eight-frame window and four
+  3×3 wavelets at strides 2, 4, 8 and 14. The dense estimate already has
+  local support. Start the tiled stride-two pass on the temporal output
+  with separate bind-group keys. Keep the original ping-pong parity.
   The otherwise unused full-size raw texture carries reprojected
   color and persistence around those filters. A quiet stationary receiver
   can refresh up to 16% per frame to follow indirect lighting convergence.
   Motion, variance or disagreement releases that constraint. The resolve
   caps learned persistence at 96.5% for ordinary
-  updates. At nine locations spaced 12 pixels apart, compare the filtered
+  updates. At the center and four diagonal offsets of 12 pixels per axis, compare the filtered
   RGB magnitude with reprojected radiance. Only receivers with history
   and at least seven samples vote. A sufficiently strong shared direction
   matching the center accelerates both display and feedback. Faster motion
   requires more agreement. Bound the fast update before interpolation.
   Small, isolated or moving changes can still respond slowly. A bound on the RGB update for young receivers
   fades out between two and six samples. Missing history bypasses it.
-- An 8×8 workgroup shares a 16×16 tile of blended light, position, speed
-  and normal. This uses 12 KiB of workgroup storage. Even partial groups
-  stage the entire tile before the barrier. The four-pixel border covers
-  all 24 taps, including the four immediate diagonals. Newly visible
+- An 8×8 workgroup shares a 14×14 tile of blended light, position, speed
+  and normal. This uses 9,408 bytes of workgroup storage. Even partial groups
+  stage the entire tile before the barrier. The three-pixel border covers
+  all 24 taps at offsets drawn from −3, −1, 0, 1 and 3. Newly visible
   receivers favor older neighbors and wider support. Bound the initial
-  RGB change to 0.105 times (0.2 plus prior RGB length). A second bound
+  RGB change to 0.09 times (0.2 plus prior RGB length). A second bound
   applies to the spatial result and fades between three and eight samples.
   Store most of the displayed light for young receivers and 12% of the
-  filtered estimate at maturity to soften the transition.
-- Contact strength varies from 0.24 to 0.15 over 1.5–9 pixels of motion.
+  filtered estimate at rest and maturity. During motion, progressively
+  limit unconfirmed changes to 0.00216 times (0.2 plus prior RGB length).
+  This bound reaches full strength at four pixels of motion, eight
+  samples and persistence 0.8. Feed the limited result back at the same
+  confidence. Coherent lighting changes mix in a separate faster update.
+  Small lighting changes during sustained motion may lag.
+- Contact strength varies from 0.26 to 0.175 over 1.5–9 pixels of motion.
   Reproject attenuation independently of lighting, using the fractional
   part of history alpha at increments of 1/128. The integer part is age.
   Only the final display multiplies by visibility. The contact response
   is slowest for young or inconsistent observations. The screen-space
   estimate can miss hidden occluders or trail a moving edge.
 
-### Lighting and motion validation
+### Motion and contact validation against 041ae71
+
+Use `PTGI_BASELINE_COMPACT=1` together with the prior resolve shader
+override for paired timings. The old first pass remains available for
+that comparison. Do not combine with `PTGI_BASELINE_WIDE`.
+Use the camera paths and timing protocol below. Add `--one-pixel` to
+the motion comparison to reject matches farther than one pixel from
+a sampled center on the four-pixel diagnostic grid.
+
+| Scene | RMS | Moving contrast | Short-history RMS |
+| --- | ---: | ---: | ---: |
+| Backrooms | 0.00660 → 0.00545 | 0.00563 → 0.00605 | 0.01240 → 0.01302 |
+| ShadowTest | 0.01164 → 0.01244 | 0.03502 → 0.03933 | 0.02485 → 0.02559 |
+| GITest | 0.02299 → 0.02368 | 0.04710 → 0.04821 | 0.04062 → 0.04059 |
+| Sponza | 0.01188 → 0.01071 | 0.00589 → 0.00619 | 0.02988 → 0.03018 |
+
+Backrooms RMS repeated at 0.00545. One change exceeded 0.5 on the first
+run and none on the repeat. One-pixel RMS fell from 0.00585 to 0.00427.
+Moving contrast increased on both runs across all scenes. The static
+192-spp pose-four RGB error changed from 0.06013 to 0.06207 in Backrooms
+and 0.05730 to 0.05695 in Sponza. Boundary profile MAE improved in both.
+
+At 1280×720 reconstruction medians changed from 7.98 to 6.89 ms in
+Backrooms and 10.37 to 9.19 ms in Sponza. Fixed light threshold crossings
+took 8/7 frames off/on versus 8/8 previously. For the same switch on the
+GITest camera path, use `LIGHT_STEP=moving` and `--moving-light-step`.
+Both versions took 8/7 frames. The central patch is screen fixed.
+
+### Earlier lighting and motion validation
 
 Run the capture tool with `LIGHT_STEP=1 CAPTURE_ALL=1`, scene
 `GITestScene`, mode `online` and count 160. The fixed camera warms up
