@@ -239,7 +239,13 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
 #else
             let irradiance = safe_clamp_vec3_max(radiance * compensation + guided + local_guide, 65504.0);
             let output_pixel = src_ray_pixel(batch.start + local_index, ptgi_sample_resolution(params).x);
-            textureStore(ray_output, output_pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), f32(valid)));
+            var coverage = f32(valid);
+            if params.primary_sampling == PTGI_HIT_DISTANCE && valid {
+                let emitter = any(radiance > reflected + vec3<f32>(1e-4));
+                let blocker = traced.a.x == RTGI_BACKFACE || (traced.a.x < RTGI_WORLD_INTERVAL_SKIP && !emitter);
+                coverage = select(65504.0, clamp(hit_distance, 0.0001, 65504.0), blocker);
+            }
+            textureStore(ray_output, output_pixel, vec4<f32>(select(vec3<f32>(0.0), irradiance, valid), coverage));
 #endif
 #else
             textureStore(ray_output, pixel, vec4<f32>(select(radiance, vec3<f32>(0.0), SRC_LIGHTING_VIEW == 2u), select(src_distance_rank(hit_distance),-2.0,traced.a.x == RTGI_WORLD_DEFERRED)));

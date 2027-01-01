@@ -15,6 +15,7 @@
 @group(1) @binding(8) var<storage, read_write> tickets: array<atomic<u32>>;
 @group(1) @binding(9) var<storage, read> cache_guides: array<vec4<f32>>;
 #include "gi/ptgi_guiding.wgsl"
+#include "gi/ptgi_blue_noise.wgsl"
 #include "gi/rtgi_emissive_common.wgsl"
 @group(1) @binding(10) var<storage, read_write> emissive_dispatch: array<u32>;
 #if PTGI_SPATIAL_PRIMARY
@@ -161,7 +162,7 @@ fn prepare_ray(local_index: u32) -> u32 {
     if batch.cache_mode == 0u {
 #if PTGI_MODE
         emitter_sequence = hash(source_index) + params.frame;
-        let sample_uv = min(src_r2(emitter_sequence), vec2<f32>(0.9999999));
+        let sample_uv = ptgi_primary_uv(pixel, emitter_sequence, params.frame, params.primary_sampling, receiver.planar);
         let packed_guide = pack4x8unorm(ptgi_guide_probabilities(ptgi_receiver_guide(position, normal)));
         let probability = ptgi_guide_decode(packed_guide);
         let proposal_normal = surface_cache_normal(surface_cache_pack_normal(normal));
@@ -169,7 +170,8 @@ fn prepare_ray(local_index: u32) -> u32 {
         ray_work[2u * batch.size + local_index].a.x = packed_guide;
         ray_work[2u * batch.size + local_index].a.y = bitcast<u32>(ptgi_guide_ratio(proposal_normal, direction, probability));
         light_sample = uint_to_normalized_float(hash(emitter_sequence ^ 0x2c1b3c6du));
-#else
+#endif
+#ifndef PTGI_MODE
         let packed_slot = ray_indices[source_index];
         if !world_overlap && packed_slot != INVALID_IDX && packed_slot != SRC_STRATIFIED_NO_SLOT {
             let slot = packed_slot & ~(SRC_ANGULAR_TICKET_FLAG | SRC_STRATIFIED_TICKET_FLAG);

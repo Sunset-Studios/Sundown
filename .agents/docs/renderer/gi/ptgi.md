@@ -10,7 +10,9 @@ path tracer and not a radiance-cascade mode. Set the console variable
 1. Use the visible G-buffer position, depth correction, geometric normal and
    stable receiver-plane position, as in RTGI.
 2. Launch one cosine-weighted hemisphere path per pixel by default through
-   the shared BVH. A temporally advancing R2 sequence supplies the directions.
+   the shared BVH. An advancing R2 sequence supplies the directions except
+   on reliable planes in hit-distance mode, where `ptgi_blue_noise.wgsl` stratifies the primary
+   direction with a four-frame spatiotemporal mask.
    The existing triangle emitter proposal and analytic-light sampling provide
    direct-light samples; forward and reverse MIS both use the same
    PDF-compensated cosine/learned-sector mixture. PTGI stores the current
@@ -37,11 +39,12 @@ path tracer and not a radiance-cascade mode. Set the console variable
    previous cache values for multibounce; compatible young cells can seed
    from the resolved visible estimate. No cascade buffers, probes, interval
    merge, or RC source-field visibility passes are allocated by PTGI.
-5. Reconstruct full or quarter-rate observations with the online model.
+5. Reconstruct full or quarter-rate observations with the online model
+   or use variance-guided filtering with optional hit distances at quarter rate.
    At 1 spp the model learns per-pixel anisotropic filtering.
    Reproject the finite history
    using motion, geometric normals, previous depth and position tests.
-   Online modes retain three prior RGBE estimates plus the current frame.
+   Online, variance and hit-distance modes retain three prior RGBE estimates plus the current frame.
    Other modes retain up to seven prior estimates. Each window expires one
    observation per frame. The spare word stores the previous raster depth
    correction, so reprojection compares the actual receiving planes and
@@ -146,7 +149,9 @@ optimization is independent of this option and runs in default mode too.
 ## Reconstruction modes
 
 `renderer.gi.ptgi.transformer` defaults to `online_full` (1 spp). Select `online`
-for the same self-supervised spatial and temporal kernel at ¼ spp. Select `adaptive` for local attention, `neural`
+for the same self-supervised spatial and temporal kernel at ¼ spp or
+`variance` for deterministic reconstruction of the same sparse ray lattice.
+Use `hit_distance` for blue-noise directions and visibility-weighted reuse. Select `adaptive` for local attention, `neural`
 for attention with a supervised gate or `off` for full-rate tracing without the model.
 The `off` and `adaptive` modes end at the finite temporal estimate. The
 [PTGI reconstruction guide](ptgi_transformer.md) documents the exact ray lattice,
@@ -168,6 +173,9 @@ reusable attention math, training, temporal ordering ablations and benchmarks.
   `ptgi_spatial_fused.wgsl`: opt-in reciprocal spatial proposal reuse.
 - `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_online_context.wgsl`:
   receiver-validated temporal and spatial reconstruction.
+- `assets/engine/shaders/gi/ptgi_variance.wgsl` estimates sparse signal
+  variance and short-hit attenuation. `ptgi_contact.wgsl` stabilizes short-hit
+  mass and confidence separately using packed history in moments.x. `ptgi_receiver_history.wgsl` shares reprojection with the online model.
 - `assets/engine/shaders/gi/ptgi_online.wgsl` and `ptgi_online_resolve.wgsl`:
   online kernel inference, self-supervision and tiled filtering with separately reprojected contact shading. Both
   attention paths use `ptgi_tokens.wgsl` and `ptgi_transformer_adaptive_update.wgsl`.
