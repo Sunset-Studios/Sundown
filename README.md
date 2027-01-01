@@ -150,10 +150,14 @@ and report details.
   later bounces, bringing new cells up to their first estimate over four frames.
   If a probe pool fills, RTGI retains the traced light in
   the last available interval or gathers compatible pixel samples.
-  PTGI defaults to `renderer.gi.ptgi.transformer=online`, tracing one primary
-  path per 2×2 tile (¼ spp). A GPU model learns upscaling, history weighting
-  and noise estimates during rendering without pretrained weights. It guides
-  a single spatial gather over an eight-frame sliding window. The resolve
+  PTGI defaults to `renderer.gi.ptgi.transformer=online_full`, tracing one
+  primary path per pixel (1 spp). The model learns per-pixel filter widths
+  from held-out rays. It filters along edges and widens the kernel on
+  newly visible surfaces. Select
+  `online` for one path per 2×2 tile (¼ spp) at lower GPU cost.
+  Both modes learn spatial reconstruction and history weighting
+  during rendering without pretrained weights. They use a single
+  spatial gather over a four-frame sliding window. The resolve
   tracks contact shadows separately and responds faster when nearby
   receivers brighten or darken together.
   PTGI shares the BVH, light samplers, world-space multibounce cache and
@@ -161,7 +165,7 @@ and report details.
   directions with a PDF-compensated proposal.
   Set the reconstruction mode to `off` for full-rate temporal reconstruction,
   `adaptive` for quarter-rate spatial attention or `neural` for the supervised gate.
-  See [quarter-sampled PTGI research](.agents/docs/renderer/gi/ptgi_transformer.md)
+  See [PTGI reconstruction benchmarks](.agents/docs/renderer/gi/ptgi_transformer.md)
   for quality/performance tradeoffs.
   PTGI skips emitter preparation when the current frame has no emitters.
   A GPU-built Morton light hierarchy provides the source clusters for

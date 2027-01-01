@@ -27,8 +27,8 @@ struct PtgiHistoryParams {
 @group(1) @binding(13) var previous_tail: texture_2d<u32>;
 @group(1) @binding(14) var output_tail: texture_storage_2d<rgba32uint, write>;
 
-// Seven packed chronological frame estimates plus the current frame form
-// the exact eight-frame window. A zero validity bit denotes missing history.
+// Online mode uses the three RGBE words beside the depth correction, avoiding
+// a second history fetch per reprojection tap. Other modes retain seven words.
 fn ptgi_pack_sample(record: vec4<f32>) -> u32 {
     if record.w < 0.5 { return 0u; }
     let rgb = max(record.rgb, vec3<f32>(0.0));
@@ -56,6 +56,8 @@ fn ptgi_reproject(uv: vec2<f32>, size: vec2<u32>, position: vec3<f32>, normal: v
     let view = u32(frame_info.view_index);
     let distance = length(position - view_buffer[view].view_position.xyz);
     let tolerance = max(0.015, distance * 0.0015);
+    let short_window = params.history_limit <= 4u;
+    let retained = select(7u, 3u, short_window);
     let camera = view_buffer[view];
     let look = select(safe_normalize(camera.view_position.xyz - position), -camera.view_direction.xyz, abs(camera.projection_matrix[3].w) >= 0.5);
     let footprint = max(abs(dot(normal, look)), 0.2);
@@ -76,14 +78,15 @@ fn ptgi_reproject(uv: vec2<f32>, size: vec2<u32>, position: vec3<f32>, normal: v
         let tail = textureLoad(previous_tail, p, 0);
         let delta = ptgi_previous_position(coord_to_uv(p, size), d, bitcast<f32>(tail.w), view) - position;
         if abs(dot(delta, normal)) > tolerance || dot(delta, delta) > radius * radius { continue; }
-        let words = textureLoad(previous_block, p, 0);
-        for (var j = 0u; j < 7u; j++) {
+        var words = tail;
+        if !short_window {words = textureLoad(previous_block, p, 0);}
+        for (var j = 0u; j < retained; j++) {
             let record = ptgi_unpack_sample(select(words[j & 3u], tail[j & 3u], j >= 4u));
             if record.w == 0.0 { continue; }
-            result[j]             += record * w;
+            result[j] = result[j] + (record * w);
         }
     }
-    for (var j = 0u; j < 7u; j++) {
+    for (var j = 0u; j < retained; j++) {
         if result[j].w >= 0.125 {
             result[j] = vec4<f32>(result[j].rgb / result[j].w, 1.0);
         } else {
@@ -118,8 +121,8 @@ fn ptgi_fresh_reconstruction(pixel: vec2<i32>, size: vec2<u32>, position: vec3<f
             let kernel = select(0.5, 0.8, x == 0 || y == 0);
             let w = kernel * exp(-gap / tolerance);
             let rgb = max(ray.rgb, vec3<f32>(0.0));
-            sum               += rgb * w;
-            total               += w;
+            sum = sum + (rgb * w);
+            total = total + (w);
         }
     }
     return max(sum / total, vec3<f32>(0.0));
@@ -162,10 +165,11 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var j = 0u; j < limit; j++) {
         let sample = samples[j];
         let sample_luma = ptgi_log_luminance(sample.rgb);
-        sum             += vec4<f32>(sample.rgb * sample.w, sample.w);
+        sum = sum + (vec4<f32>(sample.rgb * sample.w, sample.w));
         let delta = sample_luma - mean_luma;
-        mean_luma         += delta * sample.w / max(sum.w, 1e-6);
-        deviation         += delta * (sample_luma - mean_luma) * sample.w;
+        mean_luma = mean_luma + (delta * sample.w / max(sum.w, 1e-6));
+        deviation = deviation + (delta * (sample_luma - mean_luma) * sample.w);
+        if j + 1u >= limit {continue;}
         if j < 3u {
             words[j + 1u] = ptgi_pack_sample(sample);
         } else if j < 6u {
@@ -176,7 +180,11 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>) {
     // Store variance directly, rather than two half-float moments whose
     // subtraction loses small deviations on bright receivers.
     textureStore(output_moments, pixel, vec4<f32>(mean_luma, max(deviation / max(sum.w, 1e-6), 0.0), encode_octahedral_normalized(normal)));
-    textureStore(output_block, pixel, words);
+    if params.history_limit <= 4u {
+        tail = words;
+    } else {
+        textureStore(output_block, pixel, words);
+    }
     tail.w = bitcast<u32>(motion.z);
     textureStore(output_tail, pixel, tail);
 }

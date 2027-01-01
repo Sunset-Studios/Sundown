@@ -65,6 +65,17 @@ def motion_contrast(rows):
     return sum(row["moving_contrast"] for row in rows[1:]) / count if count else None
 
 
+def validate_sampling(rows):
+    """Require a fixed primary grid throughout a capture."""
+    width, height = rows[0]["full"]
+    count = rows[0]["primary_samples"]
+    if count not in (width * height, ((width + 1) // 2) * ((height + 1) // 2)):
+        raise ValueError("Expected full or quarter rate")
+    if any(row["full"] != [width, height] or row["primary_samples"] != count or row["nonfinite"] for row in rows):
+        raise ValueError("Inconsistent sampling or nonfinite results")
+    return count
+
+
 def compare_motion(scene, baseline, one_pixel=False):
     original, cameras = read(f"{prefix}-{baseline}-{scene}")
     trained, views = read(f"{prefix}-{variant}-{scene}")
@@ -73,10 +84,7 @@ def compare_motion(scene, baseline, one_pixel=False):
     for left, right in zip(cameras, views):
         if left["VP"] != right["VP"] or left["full"] != right["full"]:
             raise ValueError("Camera or resolution mismatch")
-        width, height = left["full"]
-        expected = ((width + 1) // 2) * ((height + 1) // 2)
-        if any(row["primary_samples"] != expected or row["nonfinite"] for row in (left, right)):
-            raise ValueError("Invalid quarter-rate capture")
+    counts = [validate_sampling(rows) for rows in (cameras, views)]
     changes = []
     short_history = []
     recovery = []
@@ -105,6 +113,7 @@ def compare_motion(scene, baseline, one_pixel=False):
     recovered = delta[:, np.concatenate(recovery)]
     return {
         "scene": scene,
+        "primary_samples": counts,
         "moving_contrast": [motion_contrast(rows) for rows in (cameras, views)],
         "first_pair_count": recovered.shape[1],
         "first_pair_rms": np.sqrt(np.mean(recovered**2, axis=1)).tolist() if recovered.size else None,
@@ -125,9 +134,10 @@ def light_step(name, moving):
     """Count frames until the central GI patch crosses a fixed level three times in a row."""
     frames, rows = read(name)
     if len(rows) != 161 or rows[0]["full"] != [828, 547] or any(
-        row["i"] != i or row["primary_samples"] != 113436 or row["nonfinite"] for i, row in enumerate(rows)
+        row["i"] != i for i, row in enumerate(rows)
     ):
-        raise ValueError("Expected a valid quarter-rate 161-frame light sweep at 828x547")
+        raise ValueError("Expected a valid 161-frame light sweep at 828x547")
+    validate_sampling(rows)
     if moving != any(row["pos"] != rows[0]["pos"] for row in rows):
         raise ValueError("Camera motion does not match the selected light sweep")
     luminance = np.array([np.mean(frame[50:90, 85:121, 0, :3] @ L) for frame in frames])

@@ -9,7 +9,7 @@ path tracer and not a radiance-cascade mode. Set the console variable
 
 1. Use the visible G-buffer position, depth correction, geometric normal and
    stable receiver-plane position, as in RTGI.
-2. Launch one cosine-weighted hemisphere path per 2×2 tile by default through
+2. Launch one cosine-weighted hemisphere path per pixel by default through
    the shared BVH. A temporally advancing R2 sequence supplies the directions.
    The existing triangle emitter proposal and analytic-light sampling provide
    direct-light samples; forward and reverse MIS both use the same
@@ -37,12 +37,13 @@ path tracer and not a radiance-cascade mode. Set the console variable
    previous cache values for multibounce; compatible young cells can seed
    from the resolved visible estimate. No cascade buffers, probes, interval
    merge, or RC source-field visibility passes are allocated by PTGI.
-5. Upscale fresh primary samples with the online model. Full-rate mode
-   uses a 3×3 neighborhood instead. Reproject the finite history
+5. Reconstruct full or quarter-rate observations with the online model.
+   At 1 spp the model learns per-pixel anisotropic filtering.
+   Reproject the finite history
    using motion, geometric normals, previous depth and position tests.
-   Seven chronological RGBE estimates plus the current frame form an exact
-   sliding eight-frame window, expiring one observation per frame rather than
-   two every other frame. The spare word stores the previous raster depth
+   Online modes retain three prior RGBE estimates plus the current frame.
+   Other modes retain up to seven prior estimates. Each window expires one
+   observation per frame. The spare word stores the previous raster depth
    correction, so reprojection compares the actual receiving planes and
    accounts for larger pixel footprints at grazing angles. Keep recurrent display feedback out of the
    chronological window. Accumulate the log-luminance deviation with a weighted
@@ -77,8 +78,8 @@ and four RGBA32Uint sample textures (120 bytes per pixel); the cascade
 allocations and source field do not exist in this strategy. The cache-guiding
 sidecar is four floats per existing cache cell (4 MiB). The shared surface
 cache keeps its original capacity and separate multibounce history: the
-eight-frame bound is on screen-space reconstruction, not recursive cache
-convergence. PTGI is software ray tracing and does not require hardware RT.
+window bounds chronological observations only. Reprojected display light,
+contact attenuation, model weights and cache state can persist longer. PTGI is software ray tracing and does not require hardware RT.
 
 ## Unified clustered emitter proposals
 
@@ -114,7 +115,7 @@ source hierarchy is rebuilt from the current compact emitters.
 
 ## Experimental spatial path reuse
 
-Use full-rate mode and set `renderer.gi.ptgi.spatial_reuse=true` to opt in. It remains off by
+Select `renderer.gi.ptgi.transformer=off` and set `renderer.gi.ptgi.spatial_reuse=true` to opt in. It remains off by
 default: initial tests lower raw transport variance but the remaining
 correlated final-image noise and GPU cost do not yet justify enabling it
 universally. The feature does not maintain temporal reservoirs.
@@ -142,13 +143,13 @@ receiver and endpoint RGBA32Uint, guide R32Uint, secondary and resolved
 RGBA16Float. No extra history is allocated. The zero-emitter dispatch
 optimization is independent of this option and runs in default mode too.
 
-## Quarter-rate attention
+## Reconstruction modes
 
-`renderer.gi.ptgi.transformer` defaults to `online` for a joint self-supervised
-spatial and temporal kernel. Select `adaptive` for local attention, `neural`
-for attention with a supervised gate or `off` for full-rate tracing. Full-rate
-and adaptive modes end at the finite temporal estimate. The [quarter-rate
-attention research guide](ptgi_transformer.md) documents the exact ray lattice,
+`renderer.gi.ptgi.transformer` defaults to `online_full` (1 spp). Select `online`
+for the same self-supervised spatial and temporal kernel at ¼ spp. Select `adaptive` for local attention, `neural`
+for attention with a supervised gate or `off` for full-rate tracing without the model.
+The `off` and `adaptive` modes end at the finite temporal estimate. The
+[PTGI reconstruction guide](ptgi_transformer.md) documents the exact ray lattice,
 reusable attention math, training, temporal ordering ablations and benchmarks.
 
 ## Source map and validation
