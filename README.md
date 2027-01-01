@@ -161,7 +161,8 @@ and report details.
   Set `renderer.gi.ptgi.transformer=online` with denoised PTGI for one primary
   sample per 2×2 tile. One GPU model learns spatial upscaling, history weighting
   and noise estimates during rendering without pretrained weights. A tiled
-  resolve uses nearby geometry for contact shadows and newly visible surfaces.
+  resolve tracks contact shadows separately from lighting during camera motion.
+  Nearby receivers that brighten or darken together trigger faster lighting updates.
   Use `neural` for the supervised temporal gate, `adaptive` for spatial attention or
   `off` for full rate (default).
   See [quarter-sampled PTGI research](.agents/docs/renderer/gi/ptgi_transformer.md)

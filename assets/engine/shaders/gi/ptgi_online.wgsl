@@ -33,12 +33,14 @@ struct OnlineEstimate {
     risk: f32,
     rgb: vec3<f32>,
     valid: f32,
+    shadow: f32,
 };
 
 struct OnlinePrior {
     rgb: vec3<f32>,
     count: f32,
     variance: f32,
+    shadow: f32,
 };
 
 // Thin edges can flip a depth-derived normal. Permit a closer shading-plane match
@@ -49,11 +51,13 @@ fn online_prior(query: ReceiverToken, pixel: vec2<i32>, distance: f32) -> Online
     let size = params.resolution;
     let motion = textureLoad(motion_texture, pixel, 0);
     let uv = coord_to_uv(pixel, size) + motion.xy * vec2<f32>(-0.5, 0.5);
-    if any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) {return prior;}
+    let border = 1.0 / vec2<f32>(size);
+    if any(uv < -border) || any(uv >= 1.0 + border) {return prior;}
     let surface = src_receiver(pixel, size, query.normal, textureLoad(depth_texture, pixel, 0).r, query.position, depth_texture, motion_texture);
     let texel = uv * vec2<f32>(size) - 0.5;
     let fraction = fract(texel);
     let tolerance = max(0.015, distance * 0.0015);
+    let look = safe_normalize(query.position - view_buffer[u32(frame_info.view_index)].view_position.xyz);
     var mass = 0.0;
     for (var i = 0u; i < 29u; i++) {
         if i == 4u {
@@ -72,24 +76,27 @@ fn online_prior(query: ReceiverToken, pixel: vec2<i32>, distance: f32) -> Online
         if sample.w < 1.0 {continue;}
         let previous_normal = decode_octahedral(state.zw);
         let geometric = dot(surface.normal, previous_normal) >= 0.95;
-        if !geometric && (!fallback || dot(query.normal, previous_normal) < 0.8) {continue;}
+        if !geometric && (!fallback || dot(query.normal, previous_normal) < 0.65) {continue;}
         let depth = textureLoad(previous_depth, p, 0).r;
         let delta = ptgi_previous_position(coord_to_uv(p, size), depth, bitcast<f32>(textureLoad(previous_tail, p, 0).w), u32(frame_info.view_index)) - query.position;
         let plane = select(query.normal, surface.normal, geometric);
-        let radius = select(3.0, 8.0, geometric);
+        let grazing = abs(dot(plane, look));
+        let radius = select(3.0, 8.0, geometric) / select(max(0.6, grazing), 1.0, geometric && !fallback);
         if abs(dot(delta, plane)) > tolerance || length(delta) > radius * tolerance {continue;}
         let factors = select(1.0 - fraction, fraction, offset != vec2<i32>(0));
         let displacement = vec2<f32>(p) - texel;
         let weight = select(factors.x * factors.y, 1.0 / (1.0 + dot(displacement, displacement)), fallback);
         prior.rgb = prior.rgb + weight * sample.rgb;
-        prior.count = prior.count + weight * min(sample.w, select(8.0, 2.0, fallback));
+        prior.count = prior.count + weight * min(floor(sample.w), select(8.0, 2.0, fallback));
         prior.variance = prior.variance + weight * state.y;
+        prior.shadow = prior.shadow + weight * fract(sample.w);
         mass = mass + weight;
     }
     if mass < 0.05 {return OnlinePrior();}
     prior.rgb = prior.rgb / mass;
     prior.count = clamp(prior.count / mass, 1.0, 8.0);
     prior.variance = prior.variance / mass;
+    prior.shadow = prior.shadow / mass;
     return prior;
 }
 
@@ -149,6 +156,7 @@ fn online_estimate(query: ReceiverToken, pixel: vec2<i32>, origin: vec2<i32>, ho
     result.weights = vec3<f32>(fraction, 1.0 - fraction, persistence);
     result.risk = scores.z;
     result.valid = 1.0;
+    result.shadow = prior.shadow;
     if !hold_out {
         let motion_pixels = length(textureLoad(motion_texture, pixel, 0).xy * vec2<f32>(params.resolution));
         let stability = 1.0 - smoothstep(0.018, 0.04, result.features.z);
@@ -208,6 +216,11 @@ fn online_gradient(estimate: OnlineEstimate, observation: vec4<f32>, slot: u32) 
     training[slot + 39u] = f32(valid);
 }
 
+// Positive integers through 2048 are exact in binary16. Reserve zero for missing predictions.
+fn online_metadata(risk: f32, shadow: f32) -> f32 {
+    return 1.0 + round(saturate(risk) * 31.0) + 32.0 * round(clamp(shadow * 128.0, 0.0, 63.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let origin = vec2<i32>(group.xy * 4u) - 2;
@@ -223,7 +236,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group
     let query = load_receiver(pixel, false);
     let result = online_estimate(query, pixel, origin, false);
     textureStore(skip_texture, pixel, result.skip);
-    let metadata = result.valid * (1.0 + clamp(result.risk, 0.0, 1.0));
+    let metadata = result.valid * online_metadata(result.risk, result.shadow);
     textureStore(reconstructed, pixel, vec4<f32>(result.rgb, metadata));
     if lane == 0u {
         let offset = vec2<i32>(i32((params.frame >> 2u) & 3u), i32((params.frame >> 4u) & 3u));

@@ -4028,6 +4028,11 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   const temporal = add();
   const online = passes.find((pass) => pass.name === "ptgi_online");
   const decoder = passes.find((pass) => pass.name === "ptgi_online_resolve");
+  assert.equal(passes.filter((pass) => pass.name.startsWith("ptgi_atrous_")).length, 5);
+  assert.ok(passes.some((pass) => pass.name === "ptgi_atrous_compact"));
+  assert.equal(strategy.filter_passes[4].data[0], 14);
+  assert.equal(decoder.inputs[0], "ptgi_filter_0");
+  assert.equal(decoder.outputs[1], "ptgi_filter_1");
   assert.equal(online.inputs[1], "ptgi_sparse_primary");
   assert.equal(strategy.primary_sample_count, 32);
   assert.equal(strategy.transformer_update_data[2], 0);
@@ -4052,6 +4057,8 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   strategy.set_accumulation("denoised");
   transformer_mode = 0;
   assert.equal(add().inputs[1], "ptgi_raw");
+  assert.ok(passes.some((pass) => pass.name === "ptgi_atrous_0"));
+  assert.equal(strategy.filter_passes[4].data[0], 16);
   assert.equal(strategy.history_params[0], 0);
   assert.equal(strategy.primary_sample_count, 128);
   assert.equal(strategy.history_configs[0].width, 16);
@@ -4399,10 +4406,7 @@ test("PTGI online limits early excursions and releases the limit as history matu
     new URL("../../assets/engine/shaders/gi/ptgi_online_resolve.wgsl", import.meta.url),
     "utf8"
   );
-  const blend = source.slice(
-    source.indexOf("fn online_blend"),
-    source.indexOf("fn online_tap")
-  );
+  const blend = source.slice(source.indexOf("fn online_blend"), source.indexOf("fn online_tap"));
   const shader = `
     ${blend}
     @group(0) @binding(0) var<storage, read_write> values: array<f32>;
@@ -4419,7 +4423,7 @@ test("PTGI online limits early excursions and releases the limit as history matu
   const values = new Float32Array(5).fill(NaN);
   new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
   assert.equal(values[0], 8);
-  assert.ok(Math.abs(values[1] - 1.264) < 1e-5);
+  assert.ok(Math.abs(values[1] - 1.126) < 1e-5);
   assert.equal(values[2], 2.75);
   assert.equal(values[3], 1);
   assert.equal(values[4], 0);
@@ -4434,7 +4438,7 @@ test("PTGI tiled contact shading rejects light across corners and ignores recedi
     ${source.slice(source.indexOf("struct OnlineTap"), source.indexOf("fn online_blend"))}
     struct View { view_position: vec4<f32>, };
     var<private> view_buffer: array<View, 1>;
-    ${source.slice(source.indexOf("fn online_spatial"), source.indexOf("@compute"))}
+    ${source.slice(source.indexOf("fn online_spatial"), source.indexOf("fn online_change"))}
     @group(0) @binding(0) var<storage, read_write> values: array<vec4<f32>>;
     @compute @workgroup_size(1) fn check() {
       tile[68].light = vec4<f32>(1,1,1,8);
@@ -4454,4 +4458,80 @@ test("PTGI tiled contact shading rejects light across corners and ignores recedi
   assert.ok(values[3] > 0.6 && values[3] < 0.9);
   assert.deepEqual(Array.from(values.subarray(0, 3)), [1, 1, 1]);
   assert.ok(values.subarray(4).every((v) => v === 1));
+});
+
+test("PTGI shadow history keeps risk and occlusion distinct and rejects stale receivers", () => {
+  const read = (name) =>
+    readFileSync(new URL("../../assets/engine/shaders/gi/" + name, import.meta.url), "utf8");
+  const kernel = read("ptgi_online.wgsl");
+  const resolve = read("ptgi_online_resolve.wgsl");
+  const shader = `
+    ${kernel.slice(kernel.indexOf("fn online_metadata"), kernel.indexOf("@compute"))}
+    ${resolve.slice(resolve.indexOf("fn online_shadow"), resolve.indexOf("fn online_change"))}
+    @group(0) @binding(0) var<storage, read_write> samples: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      samples[0] = online_metadata(0.0, 0.0);
+      samples[1] = online_metadata(1.0, 0.0);
+      samples[2] = online_metadata(1.0, 0.5);
+      samples[3] = online_shadow(0.2, 0.2, 0.9, 8.0);
+      samples[4] = online_shadow(0.0, 0.3, 0.0, 1.0);
+      samples[5] = online_shadow(0.3, 0.3, 0.9, 0.0);
+      samples[6] = online_shadow(0.3, 0.0, 0.9, 2.0);
+      samples[7] = online_shadow(0.3, 0.0, 0.9, 8.0);
+      samples[8] = online_metadata(0.5, 0.25);
+    }
+  `;
+  const samples = new Float32Array(9).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, {
+    0: { 0: samples },
+  });
+  assert.deepEqual(Array.from(samples.subarray(0, 3)), [1, 32, 2048]);
+  assert.equal(((samples[8] - 1) >> 5) / 128, 0.25);
+  assert.equal((samples[8] - 1) & 31, 16);
+  assert.ok(Math.abs(samples[3] - 0.2) < 1e-6);
+  assert.equal(samples[4], 0);
+  assert.equal(samples[5], 0);
+  assert.ok(samples[6] > 0 && samples[6] < samples[7] && samples[7] < 0.3);
+});
+
+test("PTGI lighting evidence requires mature, consistent changes over the footprint", () => {
+  const source = readFileSync(
+    new URL("../../assets/engine/shaders/gi/ptgi_online_resolve.wgsl", import.meta.url),
+    "utf8"
+  );
+  const change = source.slice(source.indexOf("fn online_change"), source.indexOf("@compute"));
+  const shader = `
+    const spatial = 0u;
+    const temporal = 1u;
+    var<private> age: f32;
+    var<private> level: f32;
+    var<private> isolated: bool;
+    fn load_sample(kind: u32, pixel: vec2<i32>, mip: i32) -> vec4<f32> {
+      if kind == temporal {return vec4<f32>(1.0);}
+      let value = select(level, 1.0, isolated && any(pixel != vec2<i32>(12)));
+      return vec4<f32>(vec3<f32>(value), age);
+    }
+    ${change.replaceAll("textureLoad(", "load_sample(")}
+    @group(0) @binding(0) var<storage, read_write> values: array<f32>;
+    @compute @workgroup_size(1) fn check() {
+      let p = vec2<i32>(12);
+      let size = vec2<u32>(25);
+      age = 8.0;
+      level = 3.0;
+      values[0] = online_change(p, size);
+      level = 0.25;
+      values[1] = online_change(p, size);
+      isolated = true;
+      values[2] = online_change(p, size);
+      isolated = false;
+      age = 3.0;
+      values[3] = online_change(p, size);
+    }
+  `;
+  const values = new Float32Array(4).fill(NaN);
+  new WgslExec(new WgslParser().parse(shader)).dispatchWorkgroups("check", 1, { 0: { 0: values } });
+  assert.equal(values[0], 1);
+  assert.equal(values[1], -1);
+  assert.ok(Math.abs(values[2]) < 0.5);
+  assert.equal(values[3], 0);
 });

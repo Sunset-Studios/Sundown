@@ -7,7 +7,15 @@ const [port, scene, out, mode = "interval", countArg = "120"] = process.argv.sli
 app.commandLine.appendSwitch("enable-unsafe-webgpu");
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
-async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_kernel) {
+async function prepare(
+  scene,
+  mode,
+  count,
+  ablate,
+  baseline_resolve,
+  baseline_kernel,
+  baseline_wide
+) {
   const resource = (s) =>
     performance.getEntriesByType("resource").find((e) => e.name.includes(s)).name;
   const { Renderer } = await import(resource("/renderer/renderer.js"));
@@ -157,6 +165,9 @@ async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_ke
     }[mode] ?? 0
   );
   r.render_strategy.gi.set_accumulation("denoised");
+  if (baseline_wide) {
+    r.render_strategy.gi.online_compact_filter = false;
+  }
   if (baseline_kernel) {
     r.render_strategy.gi.online_pass.shader_setup.pipeline_shaders.compute.path = baseline_kernel;
   }
@@ -202,6 +213,7 @@ async function prepare(scene, mode, count, ablate, baseline_resolve, baseline_ke
     mode,
     baseline_resolve,
     baseline_kernel,
+    compact: r.render_strategy.gi.online_compact_filter,
     strategy: "ptgi",
     render: r.render_resolution,
   };
@@ -242,13 +254,14 @@ async function main() {
     await new Promise((r) => setTimeout(r, 1000));
     const baseline = windows.length === 0 ? process.env.PTGI_BASELINE_RESOLVE : null;
     const kernel = windows.length === 0 ? process.env.PTGI_BASELINE_KERNEL : null;
-    const variant = windows.length === 0 && !baseline && !kernel ? "denoised" : mode;
+    const wide = windows.length === 0 && process.env.PTGI_BASELINE_WIDE === "1";
+    const variant = windows.length === 0 && !baseline && !kernel && !wide ? "denoised" : mode;
     cfg.push(
       await wc.executeJavaScript(
         "(" +
           prepare.toString() +
           ")(" +
-          [scene, variant, count, false, baseline || null, kernel || null]
+          [scene, variant, count, false, baseline || null, kernel || null, wide]
             .map(JSON.stringify)
             .join(",") +
           ")"
