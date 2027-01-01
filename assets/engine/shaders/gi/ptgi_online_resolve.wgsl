@@ -103,7 +103,7 @@ fn online_shadow(current: f32, previous: f32, persistence: f32, age: f32) -> f32
     let confidence = smoothstep(1.0, 3.0, age);
     let agreement = 1.0 - smoothstep(0.03, 0.15, abs(current - previous));
     let response = mix(0.04, 0.08 + 0.15 * agreement, confidence);
-    let initial = current * (0.45 + 0.55 * confidence);
+    let initial = current * (0.35 + 0.65 * confidence);
     return select(initial, mix(previous, current, response), persistence > 0.0);
 }
 
@@ -158,16 +158,16 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let deviation = candidate - previous.rgb;
     let limit = 0.135 * (0.2 + length(previous.rgb));
     let ratio = limit / max(length(deviation), 1e-5);
-    let clipped = previous.rgb + deviation * min(1.0, 0.05 * ratio);
+    let clipped = previous.rgb + deviation * min(1.0, 0.035 * ratio);
     let moving = smoothstep(0.5, 4.0, tile[index].speed);
     let confidence = moving * smoothstep(2.0, 4.0, result.w) * smoothstep(0.4, 0.8, previous.w);
-    let stable = previous.rgb + deviation * min(1.0, mix(0.036, 0.0034, smoothstep(6.0, 15.0, tile[index].speed)) * ratio);
-    let startup = select(0.0, 1.0 - smoothstep(2.0, 4.0, result.w), previous.w > 0.0);
+    let stable = previous.rgb + deviation * min(1.0, mix(0.030, 0.0028, smoothstep(6.0, 15.0, tile[index].speed)) * ratio);
+    let startup = select(0.0, 1.0 - smoothstep(3.0, 4.0, result.w), previous.w > 0.0);
     let steady = mix(mix(candidate, clipped, startup), stable, confidence);
     let step = current.rgb - previous.rgb;
     let responsive = previous.rgb + step * min(0.8, limit / max(length(step), 1e-5));
     let light = mix(steady, responsive, change);
-    let seed = mix(result, vec4<f32>(light, result.w), max(confidence, max(change, mix(0.80, 0.99, young))));
+    let seed = mix(result, vec4<f32>(light, result.w), max(confidence, max(change, mix(0.85, 1.0, young))));
     let packed_tail = pack2x16float(vec2<f32>(seed.z, seed.w + shadow));
     let rounded = vec4<f32>(unpack2x16float(pack2x16float(seed.xy)), unpack2x16float(packed_tail));
     textureStore(history, pixel, rounded);

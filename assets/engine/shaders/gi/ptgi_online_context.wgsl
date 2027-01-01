@@ -55,7 +55,7 @@ fn context_light(measured: vec4<f32>, total: vec4<f32>) -> vec3<f32> {
     let broad = total.rgb / total.w;
     let deficit = saturate((length(broad) - length(measured.rgb)) / (0.2 + length(broad)));
     let supported = smoothstep(2.0, 4.0, measured.w) * smoothstep(1.0, 5.0, total.w);
-    let correction = 0.14 * smoothstep(0.25, 0.8, deficit) * supported;
+    let correction = 0.44 * smoothstep(0.30, 0.8, deficit) * supported;
     return broad * (1.0 - correction);
 }
 
@@ -82,7 +82,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
         key.light = vec4<f32>(pooled.rgb / max(1.0, pooled.w), pooled.w * 0.5);
         if key.light.w > 0.0 {
             let prior = textureLoad(reprojected, p, 0);
-            key.correction = (prior.rgb - key.light.rgb) * smoothstep(0.65, 0.92, prior.w);
+            key.correction = (prior.rgb - key.light.rgb) * smoothstep(0.50, 0.82, prior.w);
         }
         keys[i] = key;
     }
@@ -96,19 +96,20 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let code = u32(max(textureLoad(prediction, pixel, 0).w - 1.0, 0.0));
     let risk = f32(code & 31u) / 31.0;
     let young = 1.0 - smoothstep(1.0, 4.0, query.light.w);
-    let learned_width = mix(4.5, 12.0, risk);
+    let learned_width = mix(3.5, 10.0, risk);
     let width = select(mix(12.0, 16.0, max(risk, young)), mix(learned_width, 13.0, young), dense);
     let tolerance = max(0.009, length(query.position - view_buffer[view].view_position.xyz) * 0.0009);
-    let base = (pixel + (spacing - 1) / 2) / spacing - 4;
+    let extent = select(4, 3, dense && query.light.w >= 4.0);
+    let base = (pixel + (spacing - 1) / 2) / spacing - extent;
     var axis = vec2<f32>(0.0);
     if dense {
-        let middle = base + 4 - origin;
+        let middle = base + extent - origin;
         axis = context_axis(query, middle.y * i32(pitch) + middle.x, i32(pitch), width, 1.0 - young);
     }
     let along = 1.0 - 0.45 * saturate(dot(axis, axis));
     var total = vec4<f32>(query.light.rgb, 1.0) * max(0.125, query.light.w * 0.05);
-    for (var y = 0; y < 8; y++) {
-        for (var x = 0; x < 8; x++) {
+    for (var y = 0; y < 2 * extent; y++) {
+        for (var x = 0; x < 2 * extent; x++) {
             let cell = base + vec2<i32>(x, y);
             let local = cell - origin;
             let key = keys[local.y * i32(pitch) + local.x];
@@ -121,7 +122,8 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
             let across = dot(offset, axis);
             let metric = dot(offset, offset) * along + across * across;
             let radial = saturate(1.0 - metric / (width * width * 3.5));
-            let weight = radial * radial / (1.0 + gap / tolerance + 16.0 * (1.0 - alignment));
+            let stability = mix(1.0, key.light.w, young);
+            let weight = stability * radial * radial / (1.0 + gap / tolerance + 16.0 * (1.0 - alignment));
             let value = key.light.rgb + young * key.correction;
             total = total + vec4<f32>(value, 1.0) * (weight * key.light.w * 0.125);
         }
