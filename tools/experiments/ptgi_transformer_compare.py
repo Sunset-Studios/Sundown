@@ -3,6 +3,7 @@ Requires NumPy. Inputs are produced by ptgi_transformer_capture.cjs.
 Usage: python3 ptgi_transformer_compare.py OUTPUT_DIR PREFIX VARIANT SceneName [SceneName...]
 Add --frozen to compare motion on common receivers with PREFIX-online_frozen-SceneName.
 Use --baseline NAME for matched captures of another online revision.
+For LIGHT_STEP=1 use OUTPUT_DIR --light-step CAPTURE_DIR [CAPTURE_DIR...]
 PREFIX is e.g. audit, folders PREFIX-denoised-SceneName and PREFIX-VARIANT-SceneName.
 """
 import numpy as np
@@ -51,6 +52,14 @@ def run(scene):
  print(json.dumps({k:v for k,v in out.items() if not k.endswith('by_frame')}),flush=True);json.dump(out,open(P/('evaluation-'+prefix+'-'+variant+'-'+scene+'.json'),'w'),indent=2)
 
 
+def motion_contrast(rows):
+    """Mean boundary contrast for receivers moving at least 0.9 pixels per frame."""
+    if "moving_edges" not in rows[0]:
+        return None
+    count = sum(row["moving_edges"] for row in rows[1:])
+    return sum(row["moving_contrast"] for row in rows[1:]) / count if count else None
+
+
 def compare_motion(scene, baseline):
     original, cameras = read(f"{prefix}-{baseline}-{scene}")
     trained, views = read(f"{prefix}-{variant}-{scene}")
@@ -86,6 +95,7 @@ def compare_motion(scene, baseline):
     young = delta[:, np.concatenate(short_history)]
     return {
         "scene": scene,
+        "moving_contrast": [motion_contrast(rows) for rows in (cameras, views)],
         "short_history": young.shape[1],
         "short_rms": np.sqrt(np.mean(young**2, axis=1)).tolist() if young.size else None,
         "short_jumps": np.sum(young > 0.5, axis=1).tolist(),
@@ -96,6 +106,31 @@ def compare_motion(scene, baseline):
         "p99": np.percentile(delta, 99, axis=1).tolist(),
         "jumps_above_50pct": np.sum(delta > 0.5, axis=1).tolist(),
     }
+
+
+def light_step(name):
+    """Count frames until the central GI patch crosses a fixed level three times in a row."""
+    frames, rows = read(name)
+    if len(rows) != 161 or rows[0]["full"] != [828, 547] or any(
+        row["i"] != i or row["pos"] != rows[0]["pos"] for i, row in enumerate(rows)
+    ):
+        raise ValueError("Expected a stationary 161-frame GITestScene light sweep at 828x547")
+    luminance = np.array([np.mean(frame[50:90, 85:121, 0, :3] @ L) for frame in frames])
+    if not np.isfinite(luminance).all():
+        raise ValueError("Non-finite GI in light sweep")
+    threshold = 2.55
+    result = {"capture": name, "threshold": threshold}
+    for label, start, end, direction in (("off", 10, 90, -1), ("on", 90, 161, 1)):
+        crossed = (luminance[start:end] - threshold) * direction >= 0
+        sustained = np.flatnonzero(crossed[:-2] & crossed[1:-1] & crossed[2:])
+        result[label] = int(sustained[0]) + 1 if sustained.size else None
+    return result
+
+
+if prefix == "--light-step":
+    for name in sys.argv[3:]:
+        print(json.dumps(light_step(name)))
+    sys.exit(0)
 
 
 scenes = sys.argv[4:]

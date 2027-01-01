@@ -68,9 +68,10 @@ reference render, external training data or additional ray is needed.
   taps are validated against the geometric normal and corrected previous
   position. If valid bilinear mass falls below 0.125, discard the
   partial result and search a 5×5 neighborhood. If the geometric
-  normal disagrees, a shading-normal match (dot at least 0.8) can recover
-  a tap within three plane tolerances instead of the usual eight. Keep
-  the plane-distance test to reject separated layers.
+  normal disagrees, a shading-normal match (dot at least 0.65) can recover
+  a nearby tap. Expand the replacement radius up to 1.67× at grazing
+  angles without relaxing the plane-distance test. A one-pixel viewport
+  margin allows in-bounds taps to support receivers crossing the border.
   Distance-weighted replacement taps contribute at most two frames of age.
   Invalid history has zero weight.
 - A 5 → 4 tanh → 3 kernel predictor uses relative color disagreement,
@@ -78,7 +79,9 @@ reference render, external training data or additional ray is needed.
   normalized history age. Two logits adjust the initial fine-to-broad
   odds of 1:3 and history-to-current odds of 2.5 times accepted age.
   The third output estimates reconstruction risk. Valid predictions
-  store one plus bounded risk in alpha. Zero denotes missing data.
+  encode 5 bits of risk and 6 bits of reprojected contact attenuation
+  in alpha. Add one to reserve zero for missing data. The resulting
+  integers through 2048 are exact in binary16.
 - One rotating anchor per 8×8 group is excluded from a second forward
   pass. The held-out irradiance supplies detached targets. Its residual
   relative to the broad kernel must agree with the fine correction to
@@ -92,25 +95,114 @@ reference render, external training data or additional ray is needed.
   and optimizer state reuse the adaptive layout. Reset and mode changes
   initialize weights and history. Resizing clears history.
 - The spatial mixture passes through the eight-frame window and five
-  wavelets. The otherwise unused full-size raw texture carries reprojected
+  3×3 wavelets at strides 1, 2, 4, 8 and 14. The smaller first kernel
+  uses its own pass name to avoid a cached 5×5 pipeline.
+  The otherwise unused full-size raw texture carries reprojected
   color and persistence around those filters. A quiet stationary receiver
   can refresh up to 16% per frame to follow indirect lighting convergence.
   Motion, variance or disagreement releases that constraint. The resolve
-  caps persistence at 96.5%. A bound on the RGB update for young receivers
+  caps learned persistence at 96.5% for ordinary
+  updates. At nine locations spaced 12 pixels apart, compare the filtered
+  RGB magnitude with reprojected radiance. Only receivers with history
+  and at least seven samples vote. A sufficiently strong shared direction
+  matching the center accelerates both display and feedback. Faster motion
+  requires more agreement. Bound the fast update before interpolation.
+  Small, isolated or moving changes can still respond slowly. A bound on the RGB update for young receivers
   fades out between two and six samples. Missing history bypasses it.
 - An 8×8 workgroup shares a 16×16 tile of blended light, position, speed
   and normal. This uses 12 KiB of workgroup storage. Even partial groups
   stage the entire tile before the barrier. The four-pixel border covers
   all 24 taps, including the four immediate diagonals. Newly visible
-  receivers favor older neighbors and wider support. History retains
-  some of that estimate until age five. The maximum initial RGB step
-  with valid history is 0.22 times (0.2 plus prior RGB length).
-- Near corners, the strongest facing surface adds contact attenuation
-  with distance and screen-radius falloff. This correction only affects
-  the displayed resolve. Strength decreases with screen velocity to limit
-  flicker. It can miss offscreen occluders and weaken during motion.
+  receivers favor older neighbors and wider support. Bound the initial
+  RGB change to 0.105 times (0.2 plus prior RGB length). A second bound
+  applies to the spatial result and fades between three and eight samples.
+  Store most of the displayed light for young receivers and 12% of the
+  filtered estimate at maturity to soften the transition.
+- Contact strength varies from 0.24 to 0.15 over 1.5–9 pixels of motion.
+  Reproject attenuation independently of lighting, using the fractional
+  part of history alpha at increments of 1/128. The integer part is age.
+  Only the final display multiplies by visibility. The contact response
+  is slowest for young or inconsistent observations. The screen-space
+  estimate can miss hidden occluders or trail a moving edge.
 
-### Online measurements
+### Lighting and motion validation
+
+Run the capture tool with `LIGHT_STEP=1 CAPTURE_ALL=1`, scene
+`GITestScene`, mode `online` and count 160. The fixed camera warms up
+for 120 frames. Disable the central ceiling light at frame 10 and restore
+it at 90. Run `python3 tools/experiments/ptgi_transformer_compare.py OUTPUT_DIR --light-step BEFORE AFTER`.
+The central 36×40 diagnostic samples must cross linear luminance 2.55
+for three consecutive frames. Count from the switch frame through the first
+crossing. This common midrange threshold measures response, not convergence.
+
+Against the preceding online version, the off/on crossings moved from
+30/26 to 8/8 frames. The switch still shows uneven settling. On matched
+61-frame camera paths at 828×547 with 113,436 primary rays per frame,
+short history means at most two samples after the first two transitions.
+
+| Scene | Short-history RMS | Overall RMS | Moving contrast | Changes over 0.5 |
+| --- | ---: | ---: | ---: | ---: |
+| ShadowTest | 0.03070 → 0.02485 | 0.01460 → 0.01164 | 0.03841 → 0.03502 | 3 → 3 |
+| GITest | 0.04694 → 0.04062 | 0.02425 → 0.02299 | 0.04444 → 0.04710 | 9 → 5 |
+| Backrooms | 0.01441 → 0.01240 | 0.00688 → 0.00660 | 0.00713 → 0.00563 | 0 → 0 |
+| Sponza | 0.03097 → 0.02988 | 0.01224 → 0.01188 | 0.00631 → 0.00589 | 7 → 6 |
+
+Backrooms p99 fell from 0.02688 to 0.02285. Mean absolute change rose
+from 0.00428 to 0.00439. RMS remains above the older 0.00589 result.
+Some moving contacts are softer. These are tuning paths.
+
+Set `PTGI_BASELINE_WIDE=1` with both baseline shader overrides for the
+timing tool to run the previous filter in the first window. Paired
+1280×720 GPU medians after 120 warm-up frames and 60 samples per window,
+alternating order. Reconstruction sums the model, optimizer, temporal,
+wavelet and resolve passes per frame before taking the median.
+
+| Scene | Reconstruction ms | GI ms | Frame ms |
+| --- | ---: | ---: | ---: |
+| Backrooms | 8.78 → 7.80 | 15.95 → 15.02 | 20.13 → 19.16 |
+| Sponza | 10.08 → 9.17 | 18.02 → 17.08 | 26.90 → 25.93 |
+
+On the saved 192-spp pose-four references, normalized RGB error changed
+from 0.06504 to 0.06013 in Backrooms and 0.05476 to 0.05730 in Sponza.
+The references served only for evaluation.
+
+
+### Earlier motion validation
+
+Compared with commit `9a94fd9` on the same 61-frame paths and ray budgets
+described below. The capture harness measures contrast for samples moving
+at least 0.9 pixels per frame. At an adjacent normal break, compare the
+light with a point five pixels inward on a similar normal, normalized by
+0.12 plus the receiver's RMS RGB. This measures apparent edge contrast,
+including silhouettes. It is not a reference accuracy score.
+
+| Scene | Moving contrast | Short history RMS | All matched RMS | Changes over 0.5 |
+| --- | ---: | ---: | ---: | ---: |
+| ShadowTest | 0.03467 → 0.03841 | 0.03131 → 0.03070 | 0.01452 → 0.01460 | 3 → 3 |
+| GITest | 0.02877 → 0.04444 | 0.05518 → 0.04694 | 0.02551 → 0.02425 | 15 → 9 |
+| Backrooms | 0.00484 → 0.00713 | 0.01457 → 0.01441 | 0.00589 → 0.00688 | 0 → 0 |
+| Sponza | 0.00573 → 0.00631 | 0.03612 → 0.03097 | 0.01272 → 0.01224 | 14 → 7 |
+
+The largest gains in short-history stability are in GITest and Sponza.
+Backrooms has higher overall RMS with stronger moving contacts. Static
+192-spp pose-four normalized RGB error was 0.06504 in Backrooms and
+0.05476 in Sponza. These paths were used for tuning. A repeat produced
+24 large changes versus 19 in the first run and 32 in the baseline.
+Moving contrast increased again in every scene. Short-history RMS fell
+in GITest and Sponza but rose slightly in ShadowTest and Backrooms.
+
+Paired GPU timestamp medians at 1280×720 over two runs of 60 measured
+frames per branch after 120 warm-up frames per window, alternating window
+order. Sum online reconstruction, optimizer and resolve per frame before
+taking the median. Whole-frame timings fluctuated substantially between
+runs. Treat these as local measurements.
+
+| Scene | Reconstruction ms | Frame ms |
+| --- | ---: | ---: |
+| Backrooms | 4.33 → 5.29 | 45.06 → 47.38 |
+| Sponza | 3.91 → 4.09 | 49.17 → 51.66 |
+
+### Earlier online measurements
 
 Compared to the preceding online revision, with 61 frames at 828×547
 and 113,436 primary samples per frame. ShadowTest and GITest started at
@@ -145,7 +237,7 @@ and run `python3 tools/experiments/ptgi_transformer_compare.py OUTPUT_DIR PREFIX
 The separate `--frozen` option retains the original shared scaling using
 the frozen run. Use `ONLINE_PAIRS=1` with `pairs` for reference evaluation.
 
-### Paired GPU timings
+### Earlier paired GPU timings
 
 With 120 warm-up and 60 measured frames at 1280×720, alternating two
 online windows on the same camera path, median GPU timestamp spans in ms

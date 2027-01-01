@@ -127,8 +127,19 @@ async function prepare(scene, mode, count, strategy, training) {
   SharedFrameInfoBuffer.set_frame_index = function () {
     return oldSet.call(this, audit_index++);
   };
+  let ceiling = null;
+  if (new URLSearchParams(location.search).has("light_step")) {
+    if (scene !== "GITestScene") throw Error("LIGHT_STEP requires GITestScene");
+    const room = SimulationCore.simulation_layers.find((layer) => layer.name === scene);
+    ceiling = room?.pick_shapes.find((shape) => shape.light && shape.position[0] === 0)?.light;
+    if (!ceiling) throw Error("Missing center ceiling light");
+  }
   SimulationCore.update = function () {
     if (budget > 0) {
+      if (ceiling && (i === 10 || i === 90)) {
+        ceiling.enabled = i === 90;
+        ceiling.material.set_emission(ceiling.enabled ? 100 : 0);
+      }
       pose(i);
       i++;
       return oldUpdate.call(this, 1 / 60);
@@ -319,6 +330,26 @@ async function prepare(scene, mode, count, strategy, training) {
   let ray=(vec4<f32>(camera_ray,0.0)*v.view).xyz;
   let pos=v.camera.xyz+ray*(v.projection[3].z/(dep+v.projection[2].z)+motion.z);
   out[idx]=textureLoad(gi_tex,p,0);out[idx+1u]=textureLoad(taa_tex,p,0);out[idx+2u]=vec4<f32>(pos,select(0.0,1.0,dep<1.0&&norm.w>0.0));out[idx+3u]=norm;out[idx+4u]=textureLoad(raw_tex,p,0);
+  let moving = length(motion.xy * vec2<f32>(sz) * 0.5) >= 0.9;
+  var profile = vec2<f32>(0.0);
+  if moving && all(p >= vec2<i32>(5)) && all(p + 5 < vec2<i32>(sz)) && out[idx].w > 0.0 {
+    let normal = out[idx+1u].zw;
+    let light = length(out[idx].rgb) * 0.57735027;
+    for (var k = 0; k < 4; k++) {
+      let axis = select(vec2<i32>(1,0), vec2<i32>(0,1), k >= 2);
+      let offset = select(axis, -axis, k % 2 == 0);
+      let adjacent = textureLoad(taa_tex, p + offset, 0).zw;
+      let inner = textureLoad(taa_tex, p - 5 * offset, 0).zw;
+      let sample = textureLoad(gi_tex, p - 5 * offset, 0);
+      if length(normal - adjacent) > 0.212132 && length(normal - inner) < 0.014142 &&
+          sample.w > 0.0 && textureLoad(gi_tex, p + offset, 0).w > 0.0 {
+        let contrast = (length(sample.rgb) * 0.57735027 - light) / (0.12 + light);
+        profile = profile + vec2<f32>(contrast, 1.0);
+      }
+    }
+  }
+  let pixels = ((sz.x + 3u) / 4u) * ((sz.y + 3u) / 4u);
+  out[5u * pixels + idx / 5u] = vec4<f32>(profile, 0.0, 0.0);
  }`;
   const module = d.createShaderModule({ code: shader });
   const ci = await module.getCompilationInfo();
@@ -342,7 +373,7 @@ async function prepare(scene, mode, count, strategy, training) {
       depth = tex(f.depth);
     const w = Math.ceil(gi.width / 4),
       h = Math.ceil(gi.height / 4),
-      size = w * h * 80;
+      size = w * h * 96;
     const uniform = d.createBuffer({
       size: 144,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -384,7 +415,15 @@ async function prepare(scene, mode, count, strategy, training) {
     }
     d.queue.submit([enc.finish()]);
     await read.mapAsync(GPUMapMode.READ);
-    const arr = new Uint8Array(read.getMappedRange()).toBase64();
+    const mapped = read.getMappedRange();
+    const arr = new Uint8Array(mapped, 0, w * h * 80).toBase64();
+    const profiles = new Float32Array(mapped, w * h * 80);
+    let moving_contrast = 0;
+    let moving_edges = 0;
+    for (let k = 0; k < profiles.length; k += 4) {
+      moving_contrast += profiles[k];
+      moving_edges += profiles[k + 1];
+    }
     read.destroy();
     buf.destroy();
     uniform.destroy();
@@ -412,6 +451,8 @@ async function prepare(scene, mode, count, strategy, training) {
       budget,
       parentBudget,
       weights,
+      moving_contrast,
+      moving_edges,
       data: arr,
     };
   }
@@ -449,6 +490,7 @@ async function main() {
           ? "&online"
           : "") +
       (process.env.COLD ? "&cold" : "") +
+      (process.env.LIGHT_STEP ? "&fixed&light_step" : "") +
       (process.env.STATIC ? "&fixed" : "") +
       (process.env.NO_SSS ? "&noSSS" : "") +
       (scene === "BackroomsScene"

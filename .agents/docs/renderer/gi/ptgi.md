@@ -52,8 +52,10 @@ path tracer and not a radiance-cascade mode. Set the console variable
    reconstruct the output, weighting samples by valid frame support with a
    conservative final pass. The first two passes share their geometry and
    color neighborhoods in workgroup tiles, retaining the same filter taps.
-   Separate
-   bind-group keys are required for each ping-pong history slot.
+   Online mode uses five 3×3 passes at steps 1, 2, 4, 8 and 14. Only its
+   second pass uses the tiled kernel. The resolve writes the other ping-pong
+   image and stores recurrent light separately from the finite sample window.
+   Separate bind-group keys are required for each ping-pong history slot.
 6. Deferred lighting applies the visible material. SSR uses its existing
    ray-traced fallback, with the same world cache and visible diffuse result.
    Broad glossy reflections of distant, untextured large emitter triangles
@@ -168,7 +170,7 @@ reusable attention math, training, temporal ordering ablations and benchmarks.
 - `assets/engine/shaders/gi/ptgi_temporal.wgsl` and `ptgi_atrous.wgsl`:
   receiver-validated temporal and spatial reconstruction.
 - `assets/engine/shaders/gi/ptgi_online.wgsl` and `ptgi_online_resolve.wgsl`:
-  online kernel inference, self-supervision and tiled risk-guided filtering with contact shading. Both
+  online kernel inference, self-supervision and tiled filtering with separately reprojected contact shading. Both
   attention paths use `ptgi_tokens.wgsl` and `ptgi_transformer_adaptive_update.wgsl`.
 - `assets/engine/shaders/gi/ptgi_neural.wgsl` and `ptgi_reprojection.wgsl`:
   learned history response and shared previous-position reconstruction.

@@ -178,6 +178,7 @@ export class PTGI {
       inputs: Array(15),
       outputs: Array(4),
     };
+    this.online_compact_filter = true;
     this.filter_passes = [1, 2, 4, 8, 16].map((step, index) => ({
       data: new Uint32Array([step, 0, 0, 0]),
       keys: [`ptgi_atrous_${index}_0`, `ptgi_atrous_${index}_1`],
@@ -474,6 +475,9 @@ export class PTGI {
       this.resize_image(this.filter_configs[i], frame.force_recreate);
       filter_images[i] = graph.create_image(this.filter_configs[i]);
     }
+    const compact = this.transformer === online_mode && this.online_compact_filter;
+    this.filter_passes[0].shader_setup = compact ? ptgi_filter_shader : ptgi_filter_first_shader;
+    this.filter_passes[4].data[0] = compact ? 14 : 16;
     for (let i = 0; i < this.filter_passes.length; ++i) {
       const filter = this.filter_passes[i];
       const output = filter_images[i & 1];
@@ -492,7 +496,12 @@ export class PTGI {
       filter.inputs[4] = frame.normal;
       filter.inputs[5] = frame.motion;
       filter.inputs[6] = filter.outputs[0] = output;
-      graph.add_pass(`ptgi_atrous_${i}`, RenderPassFlags.Compute, filter, this.dispatch);
+      graph.add_pass(
+        compact && i === 0 ? "ptgi_atrous_compact" : `ptgi_atrous_${i}`,
+        RenderPassFlags.Compute,
+        filter,
+        this.dispatch
+      );
       diffuse = output;
     }
     if (this.transformer === online_mode) {

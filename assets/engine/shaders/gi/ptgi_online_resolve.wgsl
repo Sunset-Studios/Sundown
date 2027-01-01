@@ -27,7 +27,7 @@ fn online_blend(current: vec4<f32>, prior: vec4<f32>) -> vec3<f32> {
     let persistence = clamp(prior.w, 0.0, 0.965);
     if persistence == 0.0 || current.w <= 0.0 {return current.rgb;}
     let innovation = (current.rgb - prior.rgb) * (1.0 - persistence);
-    let limit = 0.22 * (0.2 + length(prior.rgb));
+    let limit = 0.105 * (0.2 + length(prior.rgb));
     let robust = min(1.0, limit / max(length(innovation), 1e-5));
     return prior.rgb + innovation * mix(robust, 1.0, smoothstep(2.0, 6.0, current.w));
 }
@@ -41,8 +41,9 @@ fn online_tap(pixel: vec2<i32>, size: vec2<u32>, view: u32) -> OnlineTap {
     let depth = textureLoad(depth_texture, pixel, 0).r;
     tap.position = visibility_reconstruct_corrected_position(coord_to_uv(pixel, size), depth, motion.z, view);
     tap.speed = length(motion.xy * vec2<f32>(size) * 0.5);
+    let prior = textureLoad(temporal, pixel, 0);
     tap.normal = decode_octahedral(textureLoad(moments, pixel, 0).zw);
-    tap.light = vec4<f32>(online_blend(current, textureLoad(temporal, pixel, 0)), current.w);
+    tap.light = vec4<f32>(online_blend(current, prior), current.w);
     return tap;
 }
 
@@ -75,7 +76,7 @@ fn online_spatial(index: i32, view: u32, risk: f32) -> vec4<f32> {
                 let facing = saturate(-dot(n, delta) / distance);
                 let proximity = 1.0 - smoothstep(2.0, 9.0, distance / tolerance);
                 let corner = sqrt(saturate(elevation / distance) * facing);
-                horizon = max(horizon, corner * proximity * (1.0 - smoothstep(2.0, 18.0, radius)));
+                horizon = max(horizon, corner * proximity * (1.0 - smoothstep(2.0, 23.0, radius)));
                 continue;
             }
             if abs(elevation) > tolerance || distance > 16.0 * tolerance {continue;}
@@ -85,8 +86,36 @@ fn online_spatial(index: i32, view: u32, risk: f32) -> vec4<f32> {
         }
     }
     let gain = mix(min(0.82, 1.8 * risk), 1.0, young);
-    let contact = 1.0 - mix(0.34, 0.035, smoothstep(0.0, 0.9, center.speed)) * horizon;
+    let contact = 1.0 - mix(0.24, 0.15, smoothstep(1.5, 9.0, center.speed)) * horizon;
     return vec4<f32>(mix(current.rgb, total.rgb / total.w, gain), contact);
+}
+
+// Store occlusion in the fractional part of the integer history age. Keep radiance independent.
+fn online_shadow(current: f32, previous: f32, persistence: f32, age: f32) -> f32 {
+    if age <= 0.0 {return 0.0;}
+    let confidence = smoothstep(1.0, 5.0, age);
+    let agreement = 1.0 - smoothstep(0.03, 0.15, abs(current - previous));
+    let response = mix(0.05, 0.11 + 0.17 * agreement, confidence);
+    let initial = current * (0.08 + 0.92 * confidence);
+    return select(initial, mix(previous, current, response), persistence > 0.0);
+}
+
+// Require a consistent direction over a wide footprint before releasing temporal inertia.
+fn online_change(pixel: vec2<i32>, size: vec2<u32>) -> f32 {
+    var evidence = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let p = pixel + vec2<i32>(x, y) * 12;
+            if any(vec2<u32>(p) >= size) {continue;}
+            let current = textureLoad(spatial, p, 0);
+            let prior = textureLoad(temporal, p, 0);
+            let a = length(current.rgb);
+            let b = length(prior.rgb);
+            let delta = (a - b) / (0.2 + a + b);
+            evidence = evidence + select(0.0, sign(delta) * smoothstep(0.045, 0.15, abs(delta)), current.w >= 7.0 && prior.w > 0.0);
+        }
+    }
+    return evidence / 9.0;
 }
 
 // Seed young histories with filtered light. Keep contact darkening out of recurrent color.
@@ -103,10 +132,31 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let pixel = vec2<i32>(id.xy);
     let index = i32(lane % 8u + (lane / 8u) * 16u) + 68;
     let result = tile[index].light;
-    let risk = max(textureLoad(prediction, pixel, 0).w - 1.0, 0.0);
+    let code = u32(max(textureLoad(prediction, pixel, 0).w - 1.0, 0.0));
+    let risk = f32(code & 31u) / 31.0;
+    let previous_shadow = f32(code >> 5u) / 128.0;
     let filtered = online_spatial(index, view, risk);
-    let seed = mix(result, vec4<f32>(filtered.rgb, result.w), 0.9 * (1.0 - smoothstep(1.0, 5.0, result.w)));
-    let rounded = vec4<f32>(unpack2x16float(pack2x16float(seed.xy)), unpack2x16float(pack2x16float(seed.zw)));
+    let previous = textureLoad(temporal, pixel, 0);
+    let shadow = online_shadow(1.0 - filtered.w, previous_shadow, previous.w, result.w);
+    let young = 1.0 - smoothstep(1.0, 5.0, result.w);
+    let trust = min(previous.w, 0.65) * (1.0 - smoothstep(1.0, 7.0, result.w));
+    let current = textureLoad(spatial, pixel, 0);
+    let evidence = online_change(pixel, size);
+    let direction = sign(length(current.rgb) - length(previous.rgb));
+    let motion_penalty = 0.49 * smoothstep(0.0, 2.0, tile[index].speed);
+    let agreement = smoothstep(0.42, 0.76, evidence * direction - motion_penalty);
+    let change = select(0.0, agreement * smoothstep(5.0, 8.0, result.w), previous.w > 0.0);
+    let candidate = mix(filtered.rgb, result.rgb, trust);
+    let deviation = candidate - previous.rgb;
+    let limit = 0.135 * (0.2 + length(previous.rgb));
+    let clipped = previous.rgb + deviation * min(1.0, limit / max(length(deviation), 1e-5));
+    let steady = mix(candidate, clipped, select(0.0, 1.0 - smoothstep(3.0, 8.0, result.w), previous.w > 0.0));
+    let step = current.rgb - previous.rgb;
+    let responsive = previous.rgb + step * min(0.8, limit / max(length(step), 1e-5));
+    let light = mix(steady, responsive, change);
+    let seed = mix(result, vec4<f32>(light, result.w), max(change, mix(0.12, 0.96, young)));
+    let packed_tail = pack2x16float(vec2<f32>(seed.z, seed.w + shadow));
+    let rounded = vec4<f32>(unpack2x16float(pack2x16float(seed.xy)), unpack2x16float(packed_tail));
     textureStore(history, pixel, rounded);
-    textureStore(resolved, pixel, vec4<f32>(filtered.rgb * filtered.w, result.w));
+    textureStore(resolved, pixel, vec4<f32>(light * (1.0 - shadow), result.w));
 }
