@@ -73,9 +73,9 @@ fn online_spatial(index: i32, view: u32, risk: f32) -> vec4<f32> {
             let radius = f32(tap.x * tap.x + tap.y * tap.y);
             if dot(n, normal) < 0.97 {
                 let facing = saturate(-dot(n, delta) / distance);
-                let proximity = 1.0 - smoothstep(2.0, 9.0, distance / tolerance);
+                let proximity = 1.0 - smoothstep(2.0, 12.0, distance / tolerance);
                 let corner = sqrt(saturate(elevation / distance) * facing);
-                horizon = max(horizon, corner * proximity * (1.0 - smoothstep(2.0, 19.0, radius)));
+                horizon = max(horizon, corner * proximity * (1.0 - smoothstep(1.0, 12.0, radius)));
                 continue;
             }
             if abs(elevation) > tolerance || distance > 16.0 * tolerance {continue;}
@@ -85,7 +85,7 @@ fn online_spatial(index: i32, view: u32, risk: f32) -> vec4<f32> {
         }
     }
     let gain = mix(min(0.82, 1.8 * risk), 1.0, young);
-    let contact = 1.0 - mix(0.26, 0.175, smoothstep(1.5, 9.0, center.speed)) * horizon;
+    let contact = 1.0 - mix(0.275, 0.23, smoothstep(1.5, 9.0, center.speed)) * horizon;
     return vec4<f32>(mix(current.rgb, total.rgb / total.w, gain), contact);
 }
 
@@ -94,8 +94,8 @@ fn online_shadow(current: f32, previous: f32, persistence: f32, age: f32) -> f32
     if age <= 0.0 {return 0.0;}
     let confidence = smoothstep(1.0, 5.0, age);
     let agreement = 1.0 - smoothstep(0.03, 0.15, abs(current - previous));
-    let response = mix(0.05, 0.11 + 0.17 * agreement, confidence);
-    let initial = current * (0.08 + 0.92 * confidence);
+    let response = mix(0.05, 0.17 + 0.23 * agreement, confidence);
+    let initial = current * (0.22 + 0.78 * confidence);
     return select(initial, mix(previous, current, response), persistence > 0.0);
 }
 
@@ -139,7 +139,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let previous = textureLoad(temporal, pixel, 0);
     let shadow = online_shadow(1.0 - filtered.w, previous_shadow, previous.w, result.w);
     let young = 1.0 - smoothstep(1.0, 5.0, result.w);
-    let trust = min(previous.w, 0.65) * (1.0 - smoothstep(1.0, 7.0, result.w));
+    let trust = min(previous.w, 0.5) * (1.0 - smoothstep(1.0, 7.0, result.w));
     let current = textureLoad(spatial, pixel, 0);
     let evidence = online_change(pixel, size);
     let direction = sign(length(current.rgb) - length(previous.rgb));
@@ -150,7 +150,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let deviation = candidate - previous.rgb;
     let limit = 0.135 * (0.2 + length(previous.rgb));
     let ratio = limit / max(length(deviation), 1e-5);
-    let clipped = previous.rgb + deviation * min(1.0, ratio);
+    let clipped = previous.rgb + deviation * min(1.0, 0.19 * ratio);
     let moving = smoothstep(0.5, 4.0, tile[index].speed);
     let confidence = moving * smoothstep(4.0, 8.0, result.w) * smoothstep(0.4, 0.8, previous.w);
     let stable = previous.rgb + deviation * min(1.0, 0.016 * ratio);

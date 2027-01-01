@@ -7,21 +7,6 @@ import {
   SurfaceRadianceCache,
 } from "./radiance_caches/surface_cache.js";
 
-const ptgi_filter_shader = {
-  pipeline_shaders: { compute: { path: "gi/ptgi_atrous.wgsl" } },
-};
-const ptgi_filter_first_shader = {
-  pipeline_shaders: {
-    compute: { path: "gi/ptgi_atrous_tiled.wgsl", defines: { PTGI_TILED_FIRST: true } },
-  },
-};
-
-const ptgi_filter_second_shader = {
-  pipeline_shaders: {
-    compute: { path: "gi/ptgi_atrous_tiled.wgsl", defines: { PTGI_TILED_SECOND: true } },
-  },
-};
-
 const online_mode = 6;
 
 const ptgi_transformer_adaptive_shader = {
@@ -40,7 +25,7 @@ export class PTGI {
     this.batches = [];
     this.reuse_batches = [];
     this.spatial_reuse = null;
-    this.transformer = 0;
+    this.transformer = online_mode;
     this.debug_level = -1;
     this.accumulation = "denoised";
     this.history_index = 0;
@@ -146,7 +131,14 @@ export class PTGI {
     this.block_configs = [image("ptgi_block_0"), image("ptgi_block_1")];
     this.tail_configs = [image("ptgi_tail_0"), image("ptgi_tail_1")];
     for (const block of [...this.block_configs, ...this.tail_configs]) block.format = "rgba32uint";
-    this.filter_configs = [image("ptgi_filter_0"), image("ptgi_filter_1")];
+    this.context_config = image("ptgi_context");
+    this.resolved_config = image("ptgi_resolved");
+    this.online_context = {
+      shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_online_context.wgsl" } } },
+      keys: ["ptgi_context_0", "ptgi_context_1"],
+      inputs: Array(7),
+      outputs: Array(1),
+    };
     this.black_config = {
       name: "ptgi_black",
       width: 1,
@@ -165,7 +157,12 @@ export class PTGI {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     };
     this.history_params = new Uint32Array([0, 8, 0, 0]);
-    this.history_pass_keys = ["ptgi_temporal_0", "ptgi_temporal_1"];
+    this.history_pass_keys = [
+      "ptgi_temporal_0",
+      "ptgi_temporal_1",
+      "ptgi_neural_temporal_0",
+      "ptgi_neural_temporal_1",
+    ];
     this.seed_keys = ["ptgi_seed_0", "ptgi_seed_1", "ptgi_seed_filtered"];
     this.neural_pass = {
       shader_setup: { pipeline_shaders: { compute: { path: "gi/ptgi_neural.wgsl" } } },
@@ -178,35 +175,12 @@ export class PTGI {
       inputs: Array(15),
       outputs: Array(4),
     };
-    this.online_compact_filter = true;
-    this.online_first_filter = 1;
-    this.online_start_keys = ["ptgi_atrous_start_0", "ptgi_atrous_start_1"];
-    this.filter_passes = [1, 2, 4, 8, 16].map((step, index) => ({
-      data: new Uint32Array([step, 0, 0, 0]),
-      keys: [`ptgi_atrous_${index}_0`, `ptgi_atrous_${index}_1`],
-      config: {
-        name: `ptgi_filter_params_${index}`,
-        size: 4,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      },
-      shader_setup:
-        index === 0
-          ? ptgi_filter_first_shader
-          : index === 1
-            ? ptgi_filter_second_shader
-            : ptgi_filter_shader,
-      inputs: Array(7),
-      outputs: Array(1),
-    }));
     this.dispatch = (g, f) =>
       g
         .get_physical_pass(f.current_pass)
         .dispatch(Math.ceil(this.width / 8), Math.ceil(this.height / 8), 1);
     this.upload_history_params = (g) =>
       g.get_physical_buffer(this.history_buffer).write_raw(this.history_params);
-    this.upload_filter_params = this.filter_passes.map(
-      (pass) => (g) => g.get_physical_buffer(pass.uniform).write_raw(pass.data)
-    );
     this.reset();
   }
 
@@ -257,7 +231,7 @@ export class PTGI {
     }
     this.width = width;
     this.height = height;
-    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, 0);
+    const mode = CVarSystem.get(EngineCVars.Renderer.PTGITransformer, online_mode);
     if (mode !== this.transformer) {
       this.transformer = mode;
       this.transformer_init = true;
@@ -392,7 +366,11 @@ export class PTGI {
       diffuse = this.add_denoise(graph, frame);
       // Only resolved estimates can bootstrap compatible, young visible cells.
       this.radiance_cache.seed_pass.bind_group_cache_key =
-        this.seed_keys[this.accumulation === "temporal" ? frame.history_slot : 2];
+        this.seed_keys[
+          this.accumulation === "temporal" || (mode !== online_mode && mode !== 5)
+            ? frame.history_slot
+            : 2
+        ];
       this.radiance_cache.add_seed_pass(graph, frame, diffuse);
     }
     this.final_gi_texture_direct = black;
@@ -449,7 +427,9 @@ export class PTGI {
       this.upload_history_params
     );
     const pass = this.history_pass;
-    pass.bind_group_cache_key = this.history_pass_keys[frame.history_slot];
+    const neural_resolve = this.transformer === 5 && this.accumulation === "denoised";
+    pass.bind_group_cache_key =
+      this.history_pass_keys[frame.history_slot + (neural_resolve ? 2 : 0)];
     const inputs = pass.inputs;
     inputs[0] = this.history_buffer;
     inputs[1] = frame.output;
@@ -460,7 +440,10 @@ export class PTGI {
     inputs[6] = frame.normal;
     inputs[7] = frame.prev_normal;
     inputs[8] = frame.motion;
-    inputs[9] = pass.outputs[0] = frame.next_history;
+    if (neural_resolve) this.resize_image(this.context_config, frame.force_recreate);
+    inputs[9] = pass.outputs[0] = neural_resolve
+      ? graph.create_image(this.context_config)
+      : frame.next_history;
     inputs[10] = pass.outputs[1] = frame.next_moments;
     inputs[11] = frame.previous_block;
     inputs[12] = pass.outputs[2] = frame.next_block;
@@ -471,63 +454,38 @@ export class PTGI {
     this.history_valid = true;
     if (this.accumulation === "temporal") return frame.next_history;
 
-    let diffuse = frame.next_history;
-    const filter_images = (this.filter_images ??= Array(2));
-    for (let i = 0; i < 2; ++i) {
-      this.resize_image(this.filter_configs[i], frame.force_recreate);
-      filter_images[i] = graph.create_image(this.filter_configs[i]);
-    }
-    const compact = this.transformer === online_mode && this.online_compact_filter;
-    this.filter_passes[0].shader_setup = compact ? ptgi_filter_shader : ptgi_filter_first_shader;
-    this.filter_passes[4].data[0] = compact ? 14 : 16;
-    const first = compact ? this.online_first_filter : 0;
-    for (let i = first; i < this.filter_passes.length; ++i) {
-      const filter = this.filter_passes[i];
-      const output = filter_images[i & 1];
-      filter.bind_group_cache_key = (first === 1 && i === 1 ? this.online_start_keys : filter.keys)[
-        frame.history_slot
-      ];
-      filter.uniform = graph.create_buffer(filter.config);
-      graph.add_pass(
-        filter.config.name,
-        RenderPassFlags.GraphLocal,
-        {},
-        this.upload_filter_params[i]
-      );
-      filter.inputs[0] = filter.uniform;
-      filter.inputs[1] = diffuse;
-      filter.inputs[2] = frame.next_moments;
-      filter.inputs[3] = frame.depth;
-      filter.inputs[4] = frame.normal;
-      filter.inputs[5] = frame.motion;
-      filter.inputs[6] = filter.outputs[0] = output;
-      graph.add_pass(
-        compact && i === 0 ? "ptgi_atrous_compact" : `ptgi_atrous_${i}`,
-        RenderPassFlags.Compute,
-        filter,
-        this.dispatch
-      );
-      diffuse = output;
-    }
+    if (this.transformer !== online_mode && !neural_resolve) return frame.next_history;
+    this.resize_image(this.resolved_config, frame.force_recreate);
+    const resolved = graph.create_image(this.resolved_config);
     if (this.transformer === online_mode) {
+      this.resize_image(this.context_config, frame.force_recreate);
+      const context = this.online_context;
+      context.bind_group_cache_key = context.keys[frame.history_slot];
+      context.inputs[0] = frame.next_history;
+      context.inputs[1] = frame.next_moments;
+      context.inputs[2] = frame.depth;
+      context.inputs[3] = frame.motion;
+      context.inputs[4] = frame.output;
+      context.inputs[5] = frame.online_skip;
+      context.inputs[6] = context.outputs[0] = graph.create_image(this.context_config);
+      graph.add_pass("ptgi_online_context", RenderPassFlags.Compute, context, this.dispatch);
       const resolve = this.online_resolve;
       resolve.bind_group_cache_key = resolve.keys[frame.history_slot];
-      resolve.inputs[0] = diffuse;
+      resolve.inputs[0] = context.outputs[0];
       resolve.inputs[1] = frame.online_skip;
       resolve.inputs[2] = resolve.outputs[0] = frame.next_history;
-      resolve.inputs[3] = resolve.outputs[1] = filter_images[1];
+      resolve.inputs[3] = resolve.outputs[1] = resolved;
       resolve.inputs[4] = frame.output;
       resolve.inputs[5] = frame.next_moments;
       resolve.inputs[6] = frame.depth;
       resolve.inputs[7] = frame.motion;
       graph.add_pass("ptgi_online_resolve", RenderPassFlags.Compute, resolve, this.dispatch);
-      return filter_images[1];
+      return resolved;
     }
-    if (this.transformer !== 5) return diffuse;
     const neural = this.neural_pass;
     neural.bind_group_cache_key = neural.keys[frame.history_slot];
     neural.inputs[0] = this.history_buffer;
-    neural.inputs[1] = diffuse;
+    neural.inputs[1] = pass.outputs[0];
     neural.inputs[2] = frame.history;
     neural.inputs[3] = frame.next_moments;
     neural.inputs[4] = frame.previous_moments;
@@ -536,9 +494,9 @@ export class PTGI {
     neural.inputs[7] = frame.motion;
     neural.inputs[8] = frame.previous_tail;
     neural.inputs[9] = neural.outputs[0] = frame.next_history;
-    neural.inputs[10] = neural.outputs[1] = filter_images[1];
+    neural.inputs[10] = neural.outputs[1] = resolved;
     graph.add_pass("ptgi_neural", RenderPassFlags.Compute, neural, this.dispatch);
-    return filter_images[1];
+    return resolved;
   }
 
   /** Reconstruct sparse primary observations with geometry-masked local attention. */

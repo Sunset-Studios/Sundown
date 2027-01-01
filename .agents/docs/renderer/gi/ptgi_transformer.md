@@ -1,8 +1,7 @@
-# Quarter-sampled PTGI attention reconstruction (research)
+# Quarter-sampled PTGI reconstruction
 
-This is an opt-in experiment, not the default GI pipeline. The opt-in mode leaves
-the normal full-rate PTGI estimator, eight-frame chronological history and
-five-wavelet reconstruction unchanged when `off`.
+PTGI defaults to `online` (6). Select `off` for full-rate tracing and the
+eight-frame temporal estimator. No mode schedules à-trous passes.
 
 ## Reusable ML primitives
 
@@ -15,7 +14,7 @@ shape-preserving self-attention as a layer. See [GPU ML](../../ml/gpu.md).
 The general tape materializes a quadratic probability matrix per window (and
 a score-gradient matrix during backward); bounded windows are recommended.
 
-The renderer uses a specialized fused attention dispatch with the exact same
+The adaptive variant uses a specialized fused attention dispatch with the exact same
 scaled-dot-product helper (`ml/attention_common.wgsl`). This avoids staging
 full-screen Q/K/V matrices or dispatching one generic training tape per
 window. It is a small attention reconstruction block, rather than a full
@@ -49,8 +48,7 @@ multi-layer transformer with a feed-forward backbone.
   deliberately robust normalized residual is not a high-spp teaching signal.
   The renderer never reads these weights to the CPU; the audit harness can
   take optional diagnostic snapshots.
-- `adaptive` uses attention before the existing finite temporal window and
-  five wavelets. Earlier frozen, geometry-only, reduced-filter and
+- `adaptive` uses attention before the finite temporal window. Earlier frozen, geometry-only, reduced-filter and
   temporal-first controls were evaluated but are not included as renderer
   modes in this PR.
 
@@ -94,12 +92,16 @@ reference render, external training data or additional ray is needed.
   update run once per frame with learning rate 0.025. All 39 parameters
   and optimizer state reuse the adaptive layout. Reset and mode changes
   initialize weights and history. Resizing clears history.
-- The spatial mixture passes through the eight-frame window and four
-  3×3 wavelets at strides 2, 4, 8 and 14. The dense estimate already has
-  local support. Start the tiled stride-two pass on the temporal output
-  with separate bind-group keys. Keep the original ping-pong parity.
-  The otherwise unused full-size raw texture carries reprojected
-  color and persistence around those filters. A quiet stationary receiver
+- The spatial mixture feeds the eight-frame window. One context pass
+  gathers an 8×8 neighborhood on a global five-pixel lattice. Each 8×8
+  workgroup shares 100 keys (6,400 bytes) including a two-cell margin
+  for differences in lattice phase. Each key pools a diagonal pair on
+  the same surface, weighted by sample count. Reject incompatible planes
+  and normals. Noise risk and short histories widen the footprint.
+  Young receivers draw on the reprojected color of confident neighbors,
+  fading that contribution to zero by age seven. The center sample always
+  contributes, even on thin features. The full-size raw texture carries
+  reprojected light and persistence. A quiet stationary receiver
   can refresh up to 16% per frame to follow indirect lighting convergence.
   Motion, variance or disagreement releases that constraint. The resolve
   caps learned persistence at 96.5% for ordinary
@@ -124,18 +126,23 @@ reference render, external training data or additional ray is needed.
   samples and persistence 0.8. Feed the limited result back at the same
   confidence. Coherent lighting changes mix in a separate faster update.
   Small lighting changes during sustained motion may lag.
-- Contact strength varies from 0.26 to 0.175 over 1.5–9 pixels of motion.
+- Contact strength varies from 0.275 to 0.23 over 1.5–9 pixels of motion.
   Reproject attenuation independently of lighting, using the fractional
   part of history alpha at increments of 1/128. The integer part is age.
   Only the final display multiplies by visibility. The contact response
   is slowest for young or inconsistent observations. The screen-space
   estimate can miss hidden occluders or trail a moving edge.
 
-### Motion and contact validation against 041ae71
+### Motion and contact checks
 
-Use `PTGI_BASELINE_COMPACT=1` together with the prior resolve shader
-override for paired timings. The old first pass remains available for
-that comparison. Do not combine with `PTGI_BASELINE_WIDE`.
+The motion tool reports `first_pair_rms` and `first_pair_p99` for
+reprojected receivers progressing from age one to two after the first two
+transitions. This is a proxy for disocclusion stability. Moving boundary
+contrast measures the signed difference between an edge and its interior.
+
+### Historical wavelet results against 041ae71
+
+The following historical comparisons used pass configurations since removed.
 Use the camera paths and timing protocol below. Add `--one-pixel` to
 the motion comparison to reject matches farther than one pixel from
 a sampled center on the four-pixel diagnostic grid.
@@ -185,8 +192,6 @@ Backrooms p99 fell from 0.02688 to 0.02285. Mean absolute change rose
 from 0.00428 to 0.00439. RMS remains above the older 0.00589 result.
 Some moving contacts are softer. These are tuning paths.
 
-Set `PTGI_BASELINE_WIDE=1` with both baseline shader overrides for the
-timing tool to run the previous filter in the first window. Paired
 1280×720 GPU medians after 120 warm-up frames and 60 samples per window,
 alternating order. Reconstruction sums the model, optimizer, temporal,
 wavelet and resolve passes per frame before taking the median.
@@ -291,9 +296,9 @@ the selected mode. The comparison shaders are scratch assets.
 ## Neural mode
 
 With denoised accumulation, `neural` (5) adds one full-resolution compute
-pass after the adaptive upscaler and five wavelets. Raw and temporal debug
+pass after the adaptive upscaler and finite temporal estimate. Raw and temporal debug
 modes still expose the sparse samples and the finite eight-frame estimate.
-Full-rate and `adaptive` (4) retain their previous behavior.
+Full-rate and `adaptive` (4) stop at the temporal estimate.
 
 ### Supervised temporal response
 
@@ -348,10 +353,9 @@ Young histories borrow coplanar neighbors for the first three frames.
 Reprojection rejects incompatible previous depth and normals and weights
 the remaining bilinear taps by radiance agreement. Strong predicted
 changes refresh quickly. Low gains are damped with a minimum refresh
-of 5.5%. The packed chronological records stay independent. After the
-wavelets consume their mean, the neural pass reuses the next history
-texture for recurrent color and the other filter texture for downstream
-bindings. Mode changes, resets and resizes invalidate history.
+of 5.5%. The packed chronological records stay independent. The temporal pass writes its mean to
+`ptgi_context`. The neural pass writes recurrent color to the next history
+texture and display color to `ptgi_resolved`. Mode changes, resets and resizes invalidate history.
 
 The 61-frame sweeps used 120 warm-up frames and 113,436 primary samples
 per 828×547 frame in both neural versions. Run capture with

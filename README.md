@@ -150,21 +150,17 @@ and report details.
   later bounces, bringing new cells up to their first estimate over four frames.
   If a probe pool fills, RTGI retains the traced light in
   the last available interval or gathers compatible pixel samples.
-  The default PTGI replaces cascade transport with one cosine-weighted path
-  ray per visible G-buffer pixel. PTGI
-  shares the same BVH, emitter and analytic-light samplers, world-space
-  multibounce surface cache, and SSR/BVH reflection fallback. A geometry-aware
-  fresh-sample spatial reconstruction, exact sliding eight-frame temporal window,
-  and variance-guided wavelet filtering resolve the diffuse estimate.
-  Mature world-space surface-cache cells guide the primary cosine samples
-  with a fully supported and PDF-compensated directional proposal.
-  Set `renderer.gi.ptgi.transformer=online` with denoised PTGI for one primary
-  sample per 2×2 tile. One GPU model learns spatial upscaling, history weighting
-  and noise estimates during rendering without pretrained weights. A tiled
-  resolve tracks contact shadows separately from lighting during camera motion.
-  Nearby receivers that brighten or darken together trigger faster lighting updates.
-  Use `neural` for the supervised temporal gate, `adaptive` for spatial attention or
-  `off` for full rate (default).
+  PTGI defaults to `renderer.gi.ptgi.transformer=online`, tracing one primary
+  path per 2×2 tile (¼ spp). A GPU model learns upscaling, history weighting
+  and noise estimates during rendering without pretrained weights. It guides
+  a single spatial gather over an eight-frame sliding window. The resolve
+  tracks contact shadows separately and responds faster when nearby
+  receivers brighten or darken together.
+  PTGI shares the BVH, light samplers, world-space multibounce cache and
+  SSR/BVH reflection fallback with RTGI. Mature cache cells guide path
+  directions with a PDF-compensated proposal.
+  Set the reconstruction mode to `off` for full-rate temporal reconstruction,
+  `adaptive` for quarter-rate spatial attention or `neural` for the supervised gate.
   See [quarter-sampled PTGI research](.agents/docs/renderer/gi/ptgi_transformer.md)
   for quality/performance tradeoffs.
   PTGI skips emitter preparation when the current frame has no emitters.
@@ -173,7 +169,7 @@ and report details.
   compact adaptive hierarchy cut; coarse nodes are sampled conditionally,
   rather than switching to exhaustive per-pixel traversal. Selection and
   primary-hit MIS share the same PDFs, with receiver-local visibility.
-  Opt in to experimental current-frame spatial path reuse with
+  In full-rate mode, opt in to experimental current-frame spatial path reuse with
   `renderer.gi.ptgi.spatial_reuse=true` (off by default).
   RTGI remains selectable for comparison.
   Use the `gi_diffuse` and `gi_surface_cache` debug views to
