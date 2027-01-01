@@ -51,11 +51,12 @@ fn context_key(pixel: vec2<i32>, size: vec2<u32>, view: u32) -> ContextKey {
 }
 
 // Restore bounded shadow detail only when the receiver and its neighborhood have enough samples.
-fn context_light(measured: vec4<f32>, total: vec4<f32>) -> vec3<f32> {
+fn context_light(measured: vec4<f32>, total: vec4<f32>, risk: f32) -> vec3<f32> {
     let broad = total.rgb / total.w;
     let deficit = saturate((length(broad) - length(measured.rgb)) / (0.2 + length(broad)));
     let supported = smoothstep(2.0, 4.0, measured.w) * smoothstep(1.0, 5.0, total.w);
-    let correction = 0.44 * smoothstep(0.30, 0.8, deficit) * supported;
+    let detail = 1.0 - smoothstep(0.18, 0.76, risk);
+    let correction = mix(0.08, 0.48, detail) * smoothstep(0.32, 0.8, deficit) * supported;
     return broad * (1.0 - correction);
 }
 
@@ -96,7 +97,7 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
     let code = u32(max(textureLoad(prediction, pixel, 0).w - 1.0, 0.0));
     let risk = f32(code & 31u) / 31.0;
     let young = 1.0 - smoothstep(1.0, 4.0, query.light.w);
-    let learned_width = mix(3.5, 10.0, risk);
+    let learned_width = mix(3.2, 11.5, risk);
     let width = select(mix(12.0, 16.0, max(risk, young)), mix(learned_width, 13.0, young), dense);
     let tolerance = max(0.009, length(query.position - view_buffer[view].view_position.xyz) * 0.0009);
     let extent = select(4, 3, dense && query.light.w >= 4.0);
@@ -128,5 +129,5 @@ fn cs(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_in
             total = total + vec4<f32>(value, 1.0) * (weight * key.light.w * 0.125);
         }
     }
-    textureStore(context_output, pixel, vec4<f32>(context_light(query.light, total), query.light.w));
+    textureStore(context_output, pixel, vec4<f32>(context_light(query.light, total, risk), query.light.w));
 }
