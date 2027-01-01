@@ -280,7 +280,7 @@ async function prepare(scene, mode, count, strategy, training) {
       if (reference) enc.copyBufferToBuffer(sums, 0, read, 0, size);
       else {
         const handles = [
-          gi.filter_images[0],
+          gi.transformer === 6 ? gi.online_context.outputs[0] : gi.neural_pass.inputs[1],
           gi.frame.history,
           gi.frame.next_moments,
           gi.final_gi_texture_indirect_diffuse,

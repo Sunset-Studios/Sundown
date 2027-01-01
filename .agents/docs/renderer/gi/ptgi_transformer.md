@@ -97,7 +97,8 @@ reference render, external training data or additional ray is needed.
   workgroup shares 100 keys (6,400 bytes) including a two-cell margin
   for differences in lattice phase. Each key pools a diagonal pair on
   the same surface, weighted by sample count. Reject incompatible planes
-  and normals. Noise risk and short histories widen the footprint.
+  and normals. Noise risk and short histories widen the footprint from 12 to 16 pixels
+  in the radial weight. The center contributes 0.05 times age, floored at 0.125.
   Young receivers draw on the reprojected color of confident neighbors,
   fading that contribution to zero by age seven. The center sample always
   contributes, even on thin features. The full-size raw texture carries
@@ -119,14 +120,17 @@ reference render, external training data or additional ray is needed.
   receivers favor older neighbors and wider support. Bound the initial
   RGB change to 0.09 times (0.2 plus prior RGB length). A second bound
   applies to the spatial result and fades between three and eight samples.
-  Store most of the displayed light for young receivers and 12% of the
-  filtered estimate at rest and maturity. During motion, progressively
-  limit unconfirmed changes to 0.00216 times (0.2 plus prior RGB length).
-  This bound reaches full strength at four pixels of motion, eight
-  samples and persistence 0.8. Feed the limited result back at the same
-  confidence. Coherent lighting changes mix in a separate faster update.
-  Small lighting changes during sustained motion may lag.
-- Contact strength varies from 0.275 to 0.23 over 1.5–9 pixels of motion.
+  Give the compatible neighborhood at least 65% weight in the spatial
+  result. Store 96% of the displayed light for young receivers and 65% at
+  rest and maturity. Confidence in motion limiting reaches one at four
+  pixels per frame, eight samples and persistence 0.8. Tighten the limit
+  on unconfirmed RGB changes from 0.006075 to 0.00054 times (0.2 plus
+  prior RGB length) between six and fifteen pixels per frame. This lets
+  slow pans correct noise without large excursions during fast reveals.
+  Feed the limited result back at the same confidence. Coherent lighting
+  changes mix in a separate faster update. Small changes can still lag.
+- Contact strength varies from 0.275 to 0.228 over 1.5–9 pixels of motion.
+  Initialize from half the measured attenuation at age one.
   Reproject attenuation independently of lighting, using the fractional
   part of history alpha at increments of 1/128. The integer part is age.
   Only the final display multiplies by visibility. The contact response
@@ -139,6 +143,13 @@ The motion tool reports `first_pair_rms` and `first_pair_p99` for
 reprojected receivers progressing from age one to two after the first two
 transitions. This is a proxy for disocclusion stability. Moving boundary
 contrast measures the signed difference between an edge and its interior.
+
+On 61-frame 828×547 sweeps against e03fff9, relative luminance RMS fell
+from 0.00644 to 0.00561 in Backrooms and 0.01343 to 0.01237 in ShadowTest.
+Moving boundary contrast changed from 0.00697 to 0.00681 and from 0.06492
+to 0.06816 respectively. Backrooms used 120 warm-up frames. ShadowTest
+started cold. The GITest switch took eight frames off and seven on in
+both static and moving sweeps. These are tuning paths.
 
 ### Historical wavelet results against 041ae71
 
@@ -288,9 +299,10 @@ were as follows.
 | Sponza | 1.719 → 1.037 | 17.583 → 16.833 | 26.224 → 25.446 |
 
 To compare compatible shaders in the same build, register the previous
-kernel and resolve under distinct cooked paths. Set `PTGI_BASELINE_KERNEL`
-and `PTGI_BASELINE_RESOLVE` to those shader paths when running the timing
-tool with mode `online`. Without either override it compares full rate to
+kernel, context and resolve under distinct cooked paths. Set the corresponding
+`PTGI_BASELINE_KERNEL`, `PTGI_BASELINE_CONTEXT` or `PTGI_BASELINE_RESOLVE`
+when running the timing tool with mode `online`. The tool recreates cached
+pipelines after changing shader paths. With no overrides it compares full rate to
 the selected mode. The comparison shaders are scratch assets.
 
 ## Neural mode
