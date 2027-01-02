@@ -529,7 +529,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
       g
         .get_physical_pass(f.current_pass)
         .dispatch_indirect(g.get_physical_buffer(far_args), offset);
-    if (!this.data[3]) {
+    if (!this.cache_mode) {
       far_args = graph.create_buffer(this.far_dispatch_config);
       this.far_dispatch_pass.inputs = [this.uniform, cache.ray_work, far_args];
       this.far_dispatch_pass.outputs[0] = far_args;
@@ -556,7 +556,7 @@ export class SurfaceCacheTraceBatch extends RayTraceBatch {
     emissive[12] = frame.prev_normal;
     emissive[13] = frame.history;
     this.emissive_pass.outputs[0] = cache.ray_work;
-    if (!this.data[3]) {
+    if (!this.cache_mode) {
       emissive[14] = far_args;
       this.far_emissive_pass.inputs = [...emissive];
       this.far_emissive_pass.outputs = [...this.emissive_pass.outputs];

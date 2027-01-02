@@ -508,7 +508,7 @@ export class Renderer {
    * @returns {GIStrategyType} - The GI strategy type
    */
   get_gi_strategy_type() {
-    return CVarSystem.get(EngineCVars.Renderer.GIStrategy, GIStrategyType.PTGI);
+    return CVarSystem.get(EngineCVars.Renderer.GIStrategy, GIStrategyType.RTGI);
   }
 
   /**

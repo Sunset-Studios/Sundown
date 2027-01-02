@@ -79,7 +79,7 @@ export const engine_cvar_config = Object.freeze({
     {
       name: EngineCVars.Renderer.GIStrategy,
       type: CVarType.Enum,
-      default_value: GIStrategyType.PTGI,
+      default_value: GIStrategyType.RTGI,
       values: {
         ddgi: GIStrategyType.DDGI,
         rtgi: GIStrategyType.RTGI,

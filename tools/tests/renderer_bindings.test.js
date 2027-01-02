@@ -3461,6 +3461,33 @@ test("Hybrid reflection prepare and trace share the exact indirect dispatch buff
   ]);
 });
 
+test("RTGI cache updates dispatch emissive work without far-ray buffers", () => {
+  const source = readFileSync(
+    new URL(
+      "../../engine/src/renderer/global_illumination/radiance_caches/surface_cache.js",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  const Batch = runInNewContext(
+    source.slice(source.indexOf("const CELL_COUNT")).replaceAll("export ", "") +
+      "\nSurfaceCacheTraceBatch;",
+    { GPUBufferUsage: {}, RenderPassFlags: {} }
+  );
+  const batch = new Batch("surface_cache_update", 0, true);
+  const passes = new Map();
+  const graph = {
+    create_buffer: (config) => config.name,
+    add_pass: (name, flags, desc, execute) => passes.set(name, { desc, execute }),
+  };
+  batch.add_passes(graph, { lighting: {}, materials: {}, textures: {} }, {});
+  const emissive = passes.get(batch.emissive_name);
+  assert.equal(emissive.execute, batch.execute_trace);
+  assert.equal(emissive.desc.inputs.length, 14);
+  assert.ok(!passes.has(batch.prepare_name + "_select"));
+  assert.ok(!passes.has(batch.emissive_name + "_far"));
+});
+
 test("Reflection shade consumes compact misses and current irradiance without writing GI state", () => {
   const source = readFileSync(
     new URL(
@@ -4134,22 +4161,22 @@ test("PTGI constructs an independent trace and reconstruction pipeline with corr
   assert.ok(!passes.some((pass) => pass.name === "ptgi_transformer_update"));
 });
 
-test("PTGI defaults to hit-distance reconstruction and RTGI remains selectable", () => {
+test("RTGI is the default and PTGI remains selectable with hit-distance reconstruction", () => {
   const name = EngineCVars.Renderer.GIStrategy;
   const reconstruction = EngineCVars.Renderer.PTGITransformer;
   assert.equal(CVarSystem.get_definition(reconstruction).default_value, 9);
   assert.equal(CVarSystem.get(reconstruction), 9);
   assert.equal(CVarSystem.get_definition(reconstruction).values.variance, 8);
   assert.equal(CVarSystem.get_definition(reconstruction).values.hit_distance, 9);
-  assert.equal(CVarSystem.get_definition(name).default_value, GIStrategyType.PTGI);
-  assert.equal(CVarSystem.get(name), GIStrategyType.PTGI);
+  assert.equal(CVarSystem.get_definition(name).default_value, GIStrategyType.RTGI);
+  assert.equal(CVarSystem.get(name), GIStrategyType.RTGI);
   try {
     assert.equal(CVarSystem.set(reconstruction, "online_full"), 7);
     assert.equal(CVarSystem.set(name, "rtgi"), GIStrategyType.RTGI);
     assert.equal(CVarSystem.set(name, "ptgi"), GIStrategyType.PTGI);
   } finally {
     CVarSystem.set(reconstruction, "hit_distance");
-    CVarSystem.set(name, GIStrategyType.PTGI);
+    CVarSystem.set(name, GIStrategyType.RTGI);
   }
 });
 

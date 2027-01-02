@@ -1,6 +1,6 @@
 # PTGI: per-pixel path tracing with a persistent surface cache
 
-PTGI is the default deferred-renderer GI strategy, not the offline/reference
+PTGI is an opt-in deferred-renderer GI strategy, not the offline/reference
 path tracer and not a radiance-cascade mode. Set the console variable
 `renderer.gi.strategy=ptgi` with `renderer.gi.enabled=true`; switch to
 `rtgi` for an A/B comparison.

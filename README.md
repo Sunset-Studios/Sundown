@@ -125,11 +125,11 @@ and report details.
   ray casting. The reference tracer checks sky visibility at the last shaded
   bounce, but does not continue through additional surfaces.
   Set `renderer.gi.enabled=true` to use the default strategy
-  (`renderer.gi.strategy=ptgi`). Point and spot intensity uses inverse-square
+  (`renderer.gi.strategy=rtgi`). Point and spot intensity uses inverse-square
   falloff (bounded at 0.1 world units); radius controls the smooth cutoff,
   with nonpositive values meaning unlimited reach. To match an older light
   at half its radius, multiply intensity by `0.16 * radius * radius`.
-  Select `renderer.gi.strategy=rtgi` to use Split Radiance Cascades instead.
+  Select `renderer.gi.strategy=ptgi` to use path-traced GI instead.
   RTGI traces a hemisphere ray per visible pixel each frame. Nearby receivers share emissive
   triangle candidates within 6 m per axis (32 m for triangles of at least 3 m²)
   using deterministic physical-cell admission and stable triangle identities,
